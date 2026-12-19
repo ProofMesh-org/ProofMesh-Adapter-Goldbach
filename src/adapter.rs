@@ -8,12 +8,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::io;
-use std::path::Path;
+mod facts;
+mod store;
 
 const STATE_SCHEMA: u32 = 1;
-const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+
+// Legacy replay fixtures omit this field. They can only describe the first attempt.
+fn first_attempt() -> u32 {
+    1
+}
+
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+struct Retraction {
+    through_version: u64,
+    through_position: u64,
+}
 
 fn valid_id(value: &str) -> bool {
     (1..=128).contains(&value.len())
@@ -95,6 +104,7 @@ pub struct EventEnvelope {
 pub enum IgnoreReason {
     NotAcceptedDelivery,
     RetractionWithoutTrackedIntent,
+    Retracted,
     NotRootDelivery,
     NotFinalEvidence,
     ZeroMergeVersion,
@@ -128,6 +138,7 @@ pub enum SubmissionStatus {
     Dispatching,
     RetryScheduled,
     UncertainAwaitingQuery,
+    Paused,
     Reconciled,
     FailedTerminal,
     Superseded,
@@ -226,6 +237,7 @@ pub enum Effect {
     },
     QueryGateway {
         key: String,
+        attempt: u32,
         reason: QueryReason,
     },
     RetryScheduled {
@@ -274,14 +286,20 @@ pub enum GatewayFact {
     },
     OutcomeUnknown {
         key: String,
+        #[serde(default = "first_attempt")]
+        attempt: u32,
     },
     ConfirmedAbsent {
         key: String,
+        #[serde(default = "first_attempt")]
+        attempt: u32,
         http_status: u16,
         retry_after_ms: Option<u64>,
     },
     StatusNotFound {
         key: String,
+        #[serde(default = "first_attempt")]
+        attempt: u32,
     },
     Receipt {
         key: String,
@@ -347,6 +365,10 @@ pub struct Adapter {
     pub projects: BTreeMap<String, ProjectGrant>,
     pub final_versions: BTreeMap<String, FinalVersion>,
     pub submissions: BTreeMap<String, Submission>,
+    #[serde(skip)]
+    store: Option<store::Checkpoint>,
+    #[serde(default)]
+    retractions: BTreeMap<String, BTreeMap<String, Retraction>>,
     event_receipts: BTreeMap<String, SeenEvent>,
     positions: BTreeMap<u64, String>,
     pub contiguous_position: u64,
@@ -366,6 +388,8 @@ impl Adapter {
             projects: BTreeMap::new(),
             final_versions: BTreeMap::new(),
             submissions: BTreeMap::new(),
+            store: None,
+            retractions: BTreeMap::new(),
             event_receipts: BTreeMap::new(),
             positions: BTreeMap::new(),
             contiguous_position: 0,
@@ -381,7 +405,22 @@ impl Adapter {
         self
     }
 
+    fn check_settings(&self) -> Result<(), AdapterError> {
+        Writer::new(self.writer.id.clone(), self.writer.epoch)?;
+        let config = &self.config;
+        if config.backoff_base_ms == 0
+            || config.backoff_max_ms < config.backoff_base_ms
+            || config.max_attempts == 0
+            || config.circuit_failure_threshold == 0
+            || config.circuit_cooldown_ms == 0
+        {
+            return Err(AdapterError::InvalidInput("invalid adapter configuration"));
+        }
+        Ok(())
+    }
+
     fn ensure_writer(&self, actor: &Writer) -> Result<(), AdapterError> {
+        self.check_settings()?;
         if self.schema_version != STATE_SCHEMA || self.writer != *actor {
             return Err(AdapterError::Fenced);
         }
@@ -407,6 +446,17 @@ impl Adapter {
         if !valid_id(&grant.project_id) || grant.authorization_version == 0 {
             return Err(AdapterError::InvalidInput("invalid project grant"));
         }
+        if grant.authorized {
+            for sub in self.submissions.values_mut() {
+                if sub.project_id == grant.project_id
+                    && sub.authorization_version == grant.authorization_version
+                    && sub.status == SubmissionStatus::Paused
+                {
+                    sub.status = SubmissionStatus::AwaitingRecheck;
+                    sub.updated_at_ms = now_ms;
+                }
+            }
+        }
         self.projects.insert(grant.project_id.clone(), grant);
         self.updated_at_ms = now_ms;
         Ok(())
@@ -425,51 +475,10 @@ impl Adapter {
         if next.epoch <= self.writer.epoch {
             return Err(AdapterError::InvalidInput("writer epoch must increase"));
         }
+        Writer::new(next.id.clone(), next.epoch)?;
         self.writer = next;
         self.updated_at_ms = now_ms;
         Ok(())
-    }
-
-    pub fn persist(&self, actor: &Writer, path: &Path) -> Result<(), AdapterError> {
-        self.ensure_writer(actor)?;
-        if path.exists() {
-            let on_disk = Self::load(path)?;
-            if on_disk.writer != self.writer && self.writer.epoch <= on_disk.writer.epoch {
-                return Err(AdapterError::Fenced);
-            }
-        }
-        let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|e| AdapterError::Persistence(e.to_string()))?;
-        if bytes.len() as u64 > MAX_STATE_BYTES {
-            return Err(AdapterError::Persistence("state exceeds size limit".into()));
-        }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, &bytes).map_err(|e| AdapterError::Persistence(e.to_string()))?;
-        match fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                fs::remove_file(path).map_err(|e| AdapterError::Persistence(e.to_string()))?;
-                fs::rename(&tmp, path).map_err(|e| AdapterError::Persistence(e.to_string()))
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                Err(AdapterError::Persistence(e.to_string()))
-            }
-        }
-    }
-
-    pub fn load(path: &Path) -> Result<Self, AdapterError> {
-        let metadata = fs::metadata(path).map_err(|e| AdapterError::Persistence(e.to_string()))?;
-        if metadata.len() > MAX_STATE_BYTES {
-            return Err(AdapterError::Persistence("state exceeds size limit".into()));
-        }
-        let bytes = fs::read(path).map_err(|e| AdapterError::Persistence(e.to_string()))?;
-        let adapter: Self = serde_json::from_slice(&bytes)
-            .map_err(|e| AdapterError::Persistence(format!("invalid state: {e}")))?;
-        if adapter.schema_version != STATE_SCHEMA {
-            return Err(AdapterError::Persistence("unsupported state schema".into()));
-        }
-        Ok(adapter)
     }
 
     fn authorized_for(&self, sub: &Submission) -> bool {
@@ -516,7 +525,12 @@ impl Adapter {
                 .map_err(|e| AdapterError::InvalidEvent(e.to_string()))?,
         );
         let event = &envelope.event;
-        if let Some(previous) = self.event_receipts.get(&event.event_id) {
+        let ledger = store::Ledger::open(self.store.as_ref())?;
+        let seen = match self.event_receipts.get(&event.event_id) {
+            Some(previous) => Some(previous.clone()),
+            None => ledger.receipt(&event.event_id)?,
+        };
+        if let Some(previous) = seen {
             if previous.fingerprint != fingerprint {
                 return Err(AdapterError::EventIdConflict(event.event_id.clone()));
             }
@@ -524,10 +538,21 @@ impl Adapter {
             receipt.deduplicated = true;
             return Ok(receipt);
         }
-        if self.positions.contains_key(&envelope.position) {
+        if self.positions.contains_key(&envelope.position) || ledger.contains(envelope.position)? {
             return Err(AdapterError::PositionCollision(envelope.position));
         }
-        let disposition = self.classify_event(event, now_ms)?;
+        // Finish all fallible reads before mutating the intent or the cursor.
+        let mut cursor = self.contiguous_position;
+        if cursor.checked_add(1) == Some(envelope.position) {
+            cursor = envelope.position;
+            while let Some(next) = cursor.checked_add(1) {
+                if !self.positions.contains_key(&next) && !ledger.contains(next)? {
+                    break;
+                }
+                cursor = next;
+            }
+        }
+        let disposition = self.classify_event(event, envelope.position, now_ms)?;
         let receipt = EventReceipt {
             event_id: event.event_id.clone(),
             position: envelope.position,
@@ -543,9 +568,7 @@ impl Adapter {
         );
         self.positions
             .insert(envelope.position, event.event_id.clone());
-        while self.positions.contains_key(&(self.contiguous_position + 1)) {
-            self.contiguous_position += 1;
-        }
+        self.contiguous_position = cursor;
         self.updated_at_ms = now_ms;
         Ok(receipt)
     }
@@ -553,6 +576,7 @@ impl Adapter {
     fn classify_event(
         &mut self,
         event: &GatewayEvent,
+        position: u64,
         now_ms: u64,
     ) -> Result<Disposition, AdapterError> {
         let grant = self.projects.get(&event.project_id);
@@ -567,6 +591,17 @@ impl Adapter {
             });
         }
         if event.kind == "delivery.retracted" {
+            let marker = self
+                .retractions
+                .entry(event.project_id.clone())
+                .or_default()
+                .entry(event.delivery_id.clone())
+                .or_default();
+            if event.merge_version == 0 {
+                marker.through_position = marker.through_position.max(position);
+            } else {
+                marker.through_version = marker.through_version.max(event.merge_version);
+            }
             return Ok(self.withdraw_delivery(event, now_ms));
         }
         if event.kind != "delivery.accepted" {
@@ -615,6 +650,18 @@ impl Adapter {
             };
         }
 
+        if self
+            .retractions
+            .get(&event.project_id)
+            .and_then(|by_delivery| by_delivery.get(&event.delivery_id))
+            .is_some_and(|r| {
+                event.merge_version <= r.through_version || position <= r.through_position
+            })
+        {
+            return Ok(Disposition::Ignored {
+                reason: IgnoreReason::Retracted,
+            });
+        }
         for other in self.submissions.values_mut() {
             if other.project_id == event.project_id
                 && other.key != key
@@ -625,6 +672,7 @@ impl Adapter {
                 match other.status {
                     SubmissionStatus::AwaitingRecheck
                     | SubmissionStatus::Pending
+                    | SubmissionStatus::Paused
                     | SubmissionStatus::RetryScheduled => {
                         other.status = SubmissionStatus::Superseded;
                         other.next_retry_at_ms = None;
@@ -683,6 +731,7 @@ impl Adapter {
             match submission.status {
                 SubmissionStatus::AwaitingRecheck
                 | SubmissionStatus::Pending
+                | SubmissionStatus::Paused
                 | SubmissionStatus::RetryScheduled => {
                     submission.status = SubmissionStatus::Withdrawn;
                     submission.next_retry_at_ms = None;
@@ -701,350 +750,5 @@ impl Adapter {
                 reason: IgnoreReason::RetractionWithoutTrackedIntent,
             },
         }
-    }
-
-    fn submission_mut(&mut self, key: &str) -> Result<&mut Submission, AdapterError> {
-        self.submissions
-            .get_mut(key)
-            .ok_or_else(|| AdapterError::UnknownSubmission(key.to_string()))
-    }
-
-    fn invalid_transition(&self, key: &str) -> AdapterError {
-        AdapterError::InvalidTransition {
-            key: key.to_string(),
-            status: self
-                .submissions
-                .get(key)
-                .map(|s| s.status)
-                .unwrap_or(SubmissionStatus::FailedTerminal),
-        }
-    }
-
-    fn retry_delay_ms(&self, attempt: u32) -> Option<u64> {
-        let policy = Backoff {
-            base_seconds: self.config.backoff_base_ms as f64 / 1000.,
-            max_seconds: self.config.backoff_max_ms as f64 / 1000.,
-            jitter_ratio: 0.25,
-        };
-        // Offline replay fixes the jitter sample; production jitter is owned by the transport.
-        let seconds = policy.delay(u64::from(attempt), 0.5)?;
-        Some((seconds * 1000.).round() as u64)
-    }
-
-    fn schedule_retry(
-        &mut self,
-        key: &str,
-        now_ms: u64,
-        retry_after_ms: Option<u64>,
-    ) -> Result<Effect, AdapterError> {
-        let attempts = self
-            .submissions
-            .get(key)
-            .ok_or_else(|| AdapterError::UnknownSubmission(key.to_string()))?
-            .attempts;
-        let delay = self
-            .retry_delay_ms(attempts)
-            .ok_or(AdapterError::InvalidInput("invalid retry policy"))?;
-        let retry_floor = now_ms.saturating_add(retry_after_ms.unwrap_or(0));
-        let until_ms = now_ms.saturating_add(delay).max(retry_floor);
-        let sub = self.submission_mut(key)?;
-        sub.status = SubmissionStatus::RetryScheduled;
-        sub.next_retry_at_ms = Some(until_ms);
-        sub.updated_at_ms = now_ms;
-        self.consecutive_retryable_failures = self.consecutive_retryable_failures.saturating_add(1);
-        if self.consecutive_retryable_failures >= self.config.circuit_failure_threshold {
-            self.circuit_open_until_ms =
-                Some(now_ms.saturating_add(self.config.circuit_cooldown_ms));
-        }
-        Ok(Effect::RetryScheduled {
-            key: key.to_string(),
-            at_ms: until_ms,
-            attempt: attempts,
-        })
-    }
-
-    pub fn record_fact(
-        &mut self,
-        actor: &Writer,
-        fact: GatewayFact,
-        now_ms: u64,
-    ) -> Result<Effect, AdapterError> {
-        self.ensure_writer(actor)?;
-        self.check_clock(now_ms)?;
-        let effect = match fact {
-            GatewayFact::GatewayOffline { until_ms } => {
-                if until_ms < now_ms {
-                    return Err(AdapterError::InvalidInput("offline deadline precedes now"));
-                }
-                self.gateway_offline_until_ms =
-                    Some(self.gateway_offline_until_ms.unwrap_or(0).max(until_ms));
-                Effect::GatewayOffline { until_ms }
-            }
-            GatewayFact::GatewayOnline => {
-                self.gateway_offline_until_ms = None;
-                Effect::None
-            }
-            GatewayFact::RecheckConfirmed {
-                key,
-                delivery_id,
-                merge_version,
-                source_sha256,
-            } => {
-                let current = self
-                    .submissions
-                    .get(&key)
-                    .ok_or_else(|| AdapterError::UnknownSubmission(key.clone()))?;
-                if current.delivery_id != delivery_id
-                    || current.merge_version != merge_version
-                    || current.source_sha256 != source_sha256
-                {
-                    return Err(AdapterError::SourceMismatch(key));
-                }
-                if current.status != SubmissionStatus::AwaitingRecheck
-                    && current.status != SubmissionStatus::Pending
-                {
-                    return Err(self.invalid_transition(&key));
-                }
-                let authorized = self.projects.get(&current.project_id).is_some_and(|grant| {
-                    grant.authorized && grant.authorization_version == current.authorization_version
-                });
-                if !authorized {
-                    return Ok(Effect::BlockedByAuthorization { key });
-                }
-                let sub = self.submission_mut(&key)?;
-                sub.status = SubmissionStatus::Pending;
-                sub.updated_at_ms = now_ms;
-                Effect::GatewaySendReady { key }
-            }
-            GatewayFact::DispatchStarted { key } => {
-                let current = self
-                    .submissions
-                    .get(&key)
-                    .ok_or_else(|| AdapterError::UnknownSubmission(key.clone()))?;
-                if current.withdrawn {
-                    return Ok(Effect::Withdrawn { key });
-                }
-                if let Some(by_version) = current.superseded_by_version {
-                    return Ok(Effect::Superseded { key, by_version });
-                }
-                if !matches!(
-                    current.status,
-                    SubmissionStatus::Pending | SubmissionStatus::RetryScheduled
-                ) {
-                    return Err(self.invalid_transition(&key));
-                }
-                if !self.authorized_for(current) {
-                    return Ok(Effect::BlockedByAuthorization { key });
-                }
-                if self
-                    .gateway_offline_until_ms
-                    .is_some_and(|until| now_ms >= until)
-                {
-                    self.gateway_offline_until_ms = None;
-                }
-                if let Some(until_ms) = self.gateway_offline_until_ms {
-                    return Ok(Effect::Deferred { key, until_ms });
-                }
-                if self
-                    .circuit_open_until_ms
-                    .is_some_and(|until| now_ms >= until)
-                {
-                    self.circuit_open_until_ms = None;
-                    self.consecutive_retryable_failures = 0;
-                }
-                if let Some(until_ms) = self.circuit_open_until_ms {
-                    return Ok(Effect::Deferred { key, until_ms });
-                }
-                if let Some(at_ms) = current.next_retry_at_ms.filter(|at| now_ms < *at) {
-                    return Ok(Effect::Deferred {
-                        key,
-                        until_ms: at_ms,
-                    });
-                }
-                if current.attempts >= self.config.max_attempts {
-                    self.submission_mut(&key)?.status = SubmissionStatus::FailedTerminal;
-                    self.submission_mut(&key)?.last_error = Some("retry_budget_exhausted".into());
-                    return Ok(Effect::DeadLettered {
-                        key,
-                        reason: "retry_budget_exhausted".into(),
-                    });
-                }
-                let sub = self.submission_mut(&key)?;
-                sub.status = SubmissionStatus::Dispatching;
-                sub.attempts += 1;
-                sub.next_retry_at_ms = None;
-                sub.last_error = None;
-                sub.updated_at_ms = now_ms;
-                Effect::DispatchRecorded {
-                    key,
-                    attempt: sub.attempts,
-                }
-            }
-            GatewayFact::OutcomeUnknown { key } => {
-                let sub = self.submission_mut(&key)?;
-                if sub.status != SubmissionStatus::Dispatching {
-                    return Err(self.invalid_transition(&key));
-                }
-                sub.status = SubmissionStatus::UncertainAwaitingQuery;
-                sub.last_error = Some("outcome_unknown_query_before_retry".into());
-                sub.updated_at_ms = now_ms;
-                Effect::QueryGateway {
-                    key,
-                    reason: QueryReason::OutcomeUnknown,
-                }
-            }
-            GatewayFact::ConfirmedAbsent {
-                key,
-                http_status,
-                retry_after_ms,
-            } => {
-                let status = self
-                    .submissions
-                    .get(&key)
-                    .ok_or_else(|| AdapterError::UnknownSubmission(key.clone()))?
-                    .status;
-                if status != SubmissionStatus::Dispatching {
-                    return Err(self.invalid_transition(&key));
-                }
-                let Some(class) = classify_http_error(http_status) else {
-                    return Err(AdapterError::InvalidInput("unclassified HTTP status"));
-                };
-                let current = self.submissions.get(&key).expect("submission exists");
-                if current.withdrawn {
-                    self.submission_mut(&key)?.status = SubmissionStatus::Withdrawn;
-                    self.submission_mut(&key)?.last_error =
-                        Some("confirmed_absent_after_retraction".into());
-                    return Ok(Effect::Withdrawn { key });
-                }
-                if let Some(by_version) = current.superseded_by_version {
-                    self.submission_mut(&key)?.status = SubmissionStatus::Superseded;
-                    self.submission_mut(&key)?.last_error =
-                        Some("confirmed_absent_after_supersede".into());
-                    return Ok(Effect::Superseded { key, by_version });
-                }
-                if !self.authorized_for(current) {
-                    return Ok(Effect::BlockedByAuthorization { key });
-                }
-                if class == ErrorClass::Terminal || current.attempts >= self.config.max_attempts {
-                    let reason = if class == ErrorClass::Terminal {
-                        format!("terminal_http_{http_status}")
-                    } else {
-                        "retry_budget_exhausted".into()
-                    };
-                    let sub = self.submission_mut(&key)?;
-                    sub.status = SubmissionStatus::FailedTerminal;
-                    sub.last_error = Some(reason.clone());
-                    sub.next_retry_at_ms = None;
-                    sub.updated_at_ms = now_ms;
-                    Effect::DeadLettered { key, reason }
-                } else {
-                    let sub = self.submission_mut(&key)?;
-                    sub.last_error = Some(format!("confirmed_absent_http_{http_status}"));
-                    sub.updated_at_ms = now_ms;
-                    self.schedule_retry(&key, now_ms, retry_after_ms)?
-                }
-            }
-            GatewayFact::StatusNotFound { key } => {
-                let status = self
-                    .submissions
-                    .get(&key)
-                    .ok_or_else(|| AdapterError::UnknownSubmission(key.clone()))?
-                    .status;
-                if !matches!(
-                    status,
-                    SubmissionStatus::UncertainAwaitingQuery | SubmissionStatus::Dispatching
-                ) {
-                    return Err(self.invalid_transition(&key));
-                }
-                let current = self.submissions.get(&key).expect("submission exists");
-                if current.withdrawn {
-                    let sub = self.submission_mut(&key)?;
-                    sub.status = SubmissionStatus::Withdrawn;
-                    sub.last_error = Some("confirmed_absent_after_retraction".into());
-                    sub.updated_at_ms = now_ms;
-                    return Ok(Effect::Withdrawn { key });
-                }
-                if let Some(by_version) = current.superseded_by_version {
-                    let sub = self.submission_mut(&key)?;
-                    sub.status = SubmissionStatus::Superseded;
-                    sub.last_error = Some("confirmed_absent_after_supersede".into());
-                    sub.updated_at_ms = now_ms;
-                    return Ok(Effect::Superseded { key, by_version });
-                }
-                if current.attempts >= self.config.max_attempts {
-                    let sub = self.submission_mut(&key)?;
-                    sub.status = SubmissionStatus::FailedTerminal;
-                    sub.last_error = Some("retry_budget_exhausted".into());
-                    sub.updated_at_ms = now_ms;
-                    return Ok(Effect::DeadLettered {
-                        key,
-                        reason: "retry_budget_exhausted".into(),
-                    });
-                }
-                let sub = self.submission_mut(&key)?;
-                sub.last_error = Some("confirmed_absent_after_query".into());
-                sub.updated_at_ms = now_ms;
-                self.schedule_retry(&key, now_ms, None)?
-            }
-            GatewayFact::Receipt {
-                key,
-                receipt_id,
-                source_sha256,
-            } => {
-                if receipt_id.is_empty()
-                    || receipt_id.len() > 200
-                    || receipt_id
-                        .chars()
-                        .any(|c| c.is_control() || c.is_whitespace())
-                {
-                    return Err(AdapterError::InvalidInput("invalid official receipt id"));
-                }
-                let current = self
-                    .submissions
-                    .get(&key)
-                    .ok_or_else(|| AdapterError::UnknownSubmission(key.clone()))?;
-                if current.source_sha256 != source_sha256 {
-                    return Err(AdapterError::SourceMismatch(key));
-                }
-                if let Some(receipt) = &current.official_receipt {
-                    return if receipt.receipt_id == receipt_id
-                        && current.status == SubmissionStatus::Reconciled
-                    {
-                        Ok(Effect::Reconciled {
-                            key,
-                            receipt_id: receipt.receipt_id.clone(),
-                        })
-                    } else {
-                        Err(AdapterError::ReceiptConflict(key))
-                    };
-                }
-                if current.attempts == 0
-                    || !matches!(
-                        current.status,
-                        SubmissionStatus::Dispatching
-                            | SubmissionStatus::UncertainAwaitingQuery
-                            | SubmissionStatus::RetryScheduled
-                            | SubmissionStatus::FailedTerminal
-                    )
-                {
-                    return Err(self.invalid_transition(&key));
-                }
-                let sub = self.submission_mut(&key)?;
-                sub.status = SubmissionStatus::Reconciled;
-                sub.last_error = None;
-                sub.next_retry_at_ms = None;
-                sub.updated_at_ms = now_ms;
-                sub.official_receipt = Some(OfficialReceipt {
-                    receipt_id: receipt_id.clone(),
-                    source_sha256,
-                    observed_at_ms: now_ms,
-                });
-                self.consecutive_retryable_failures = 0;
-                self.circuit_open_until_ms = None;
-                Effect::Reconciled { key, receipt_id }
-            }
-        };
-        self.updated_at_ms = now_ms;
-        Ok(effect)
     }
 }

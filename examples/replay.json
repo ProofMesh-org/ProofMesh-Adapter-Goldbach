@@ -79,6 +79,7 @@
       "at_ms": 900,
       "fact": {
         "fact": "outcome_unknown",
+        "attempt": 1,
         "key": "submit:root-proof:e6be7ff15fc7bb34b6e1ee1dcf8f17b9"
       }
     },

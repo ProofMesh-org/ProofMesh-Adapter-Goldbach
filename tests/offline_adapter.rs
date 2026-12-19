@@ -508,12 +508,14 @@ fn retraction_cancels_pending_and_only_queries_an_inflight_intent() {
             .record_fact(
                 &actor,
                 GatewayFact::OutcomeUnknown {
+                    attempt: 1,
                     key: inflight.key.clone()
                 },
                 204
             )
             .unwrap(),
         Effect::QueryGateway {
+            attempt: 1,
             key: inflight.key.clone(),
             reason: QueryReason::OutcomeUnknown
         }
@@ -523,6 +525,7 @@ fn retraction_cancels_pending_and_only_queries_an_inflight_intent() {
             .record_fact(
                 &actor,
                 GatewayFact::StatusNotFound {
+                    attempt: 1,
                     key: inflight.key.clone()
                 },
                 205
@@ -669,11 +672,15 @@ fn unknown_outcome_requires_query_and_confirmed_absence_uses_retry_budget() {
         adapter
             .record_fact(
                 &actor,
-                GatewayFact::OutcomeUnknown { key: key.clone() },
+                GatewayFact::OutcomeUnknown {
+                    attempt: 1,
+                    key: key.clone()
+                },
                 103
             )
             .unwrap(),
         Effect::QueryGateway {
+            attempt: 1,
             key: key.clone(),
             reason: QueryReason::OutcomeUnknown
         }
@@ -690,6 +697,7 @@ fn unknown_outcome_requires_query_and_confirmed_absence_uses_retry_budget() {
         adapter.record_fact(
             &actor,
             GatewayFact::ConfirmedAbsent {
+                attempt: 1,
                 key: key.clone(),
                 http_status: 503,
                 retry_after_ms: None
@@ -703,7 +711,10 @@ fn unknown_outcome_requires_query_and_confirmed_absence_uses_retry_budget() {
         adapter
             .record_fact(
                 &actor,
-                GatewayFact::StatusNotFound { key: key.clone() },
+                GatewayFact::StatusNotFound {
+                    attempt: 1,
+                    key: key.clone()
+                },
                 105
             )
             .unwrap(),
@@ -762,6 +773,7 @@ fn confirmed_errors_obey_terminal_retry_after_and_exhaustion_rules() {
         adapter.record_fact(
             &actor,
             GatewayFact::ConfirmedAbsent {
+                attempt: 1,
                 key: key.clone(),
                 http_status: 399,
                 retry_after_ms: None
@@ -779,6 +791,7 @@ fn confirmed_errors_obey_terminal_retry_after_and_exhaustion_rules() {
             .record_fact(
                 &actor,
                 GatewayFact::ConfirmedAbsent {
+                    attempt: 1,
                     key: key.clone(),
                     http_status: 503,
                     retry_after_ms: Some(5_000)
@@ -804,6 +817,7 @@ fn confirmed_errors_obey_terminal_retry_after_and_exhaustion_rules() {
             .record_fact(
                 &actor,
                 GatewayFact::ConfirmedAbsent {
+                    attempt: 2,
                     key: key.clone(),
                     http_status: 429,
                     retry_after_ms: None
@@ -829,6 +843,7 @@ fn confirmed_errors_obey_terminal_retry_after_and_exhaustion_rules() {
             .record_fact(
                 &actor,
                 GatewayFact::ConfirmedAbsent {
+                    attempt: 3,
                     key: key.clone(),
                     http_status: 500,
                     retry_after_ms: None
@@ -861,6 +876,7 @@ fn confirmed_errors_obey_terminal_retry_after_and_exhaustion_rules() {
             .record_fact(
                 &actor,
                 GatewayFact::ConfirmedAbsent {
+                    attempt: 1,
                     key: terminal.key.clone(),
                     http_status: 403,
                     retry_after_ms: None
@@ -907,6 +923,7 @@ fn circuit_breaker_defers_dispatch_then_allows_a_probe_after_cooldown() {
         .record_fact(
             &actor,
             GatewayFact::ConfirmedAbsent {
+                attempt: 1,
                 key: key.clone(),
                 http_status: 503,
                 retry_after_ms: None,
@@ -927,6 +944,7 @@ fn circuit_breaker_defers_dispatch_then_allows_a_probe_after_cooldown() {
         .record_fact(
             &actor,
             GatewayFact::ConfirmedAbsent {
+                attempt: 2,
                 key: key.clone(),
                 http_status: 502,
                 retry_after_ms: None,
@@ -968,7 +986,10 @@ fn circuit_breaker_defers_dispatch_then_allows_a_probe_after_cooldown() {
     adapter
         .record_fact(
             &actor,
-            GatewayFact::OutcomeUnknown { key: key.clone() },
+            GatewayFact::OutcomeUnknown {
+                attempt: 3,
+                key: key.clone(),
+            },
             32_203,
         )
         .unwrap();
@@ -1032,7 +1053,10 @@ fn gateway_offline_preserves_uncertain_intent_until_compensating_receipt() {
     adapter
         .record_fact(
             &actor,
-            GatewayFact::OutcomeUnknown { key: key.clone() },
+            GatewayFact::OutcomeUnknown {
+                attempt: 1,
+                key: key.clone(),
+            },
             5_001,
         )
         .unwrap();
@@ -1107,7 +1131,10 @@ fn single_writer_takeover_fences_old_instance_and_rollback_needs_fresh_epoch() {
     assert!(matches!(
         successor.record_fact(
             &actor_a,
-            GatewayFact::OutcomeUnknown { key: key.clone() },
+            GatewayFact::OutcomeUnknown {
+                attempt: 1,
+                key: key.clone()
+            },
             201
         ),
         Err(AdapterError::Fenced)
@@ -1115,7 +1142,10 @@ fn single_writer_takeover_fences_old_instance_and_rollback_needs_fresh_epoch() {
     successor
         .record_fact(
             &actor_b,
-            GatewayFact::OutcomeUnknown { key: key.clone() },
+            GatewayFact::OutcomeUnknown {
+                attempt: 1,
+                key: key.clone(),
+            },
             201,
         )
         .unwrap();
@@ -1135,7 +1165,10 @@ fn single_writer_takeover_fences_old_instance_and_rollback_needs_fresh_epoch() {
         after_restart
             .record_fact(
                 &actor_b,
-                GatewayFact::StatusNotFound { key: key.clone() },
+                GatewayFact::StatusNotFound {
+                    attempt: 1,
+                    key: key.clone()
+                },
                 300
             )
             .unwrap(),
@@ -1166,3 +1199,6 @@ fn single_writer_takeover_fences_old_instance_and_rollback_needs_fresh_epoch() {
     assert_eq!(reread.submissions[&key].next_retry_at_ms, Some(2_300));
     std::fs::remove_file(path).ok();
 }
+
+#[path = "regression/adapter_recovery.rs"]
+mod recovery;
