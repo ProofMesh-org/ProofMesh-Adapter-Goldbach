@@ -86,9 +86,32 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 - **正常运行**时始终使用同一个数据库路径。快照包含授权、意图、撤回记录和连续游标。历史事件 ID 与位置独立存表，保留缺口和精确去重信息。定期提交可释放内存中的事件缓冲。历史表随事件数增长，需要监控磁盘用量。尚无保留期约定，当前不自动清理。
 - **备份与回滚**使用 SQLite 一致性备份，或停止写入并关闭连接后复制整个数据库。单独序列化内存对象会缺失已提交的事件索引。旧二进制无法读取新格式，回滚前必须停止写入，核对迁移后的新增事实与正式回执，并由兼容版本以更高 epoch 接管。
 
-## 边界与尚未接入的部分
+## 边界与在线 Cutover-2A 运行时
 
-- SQLite 仅用于本地检查点。没有连接 PM 数据库、调用 HTTP 或官方 Goldbach CLI，也没有读取凭据或生成 KProof。
-- `RecheckConfirmed`、回执与状态查询都是调用方注入的合成事实。真实接入前必须由受控网关完成身份认证、来源验证、权威状态重读、官方回执验真，并把本状态机放进唯一的受控写入路径。
-- 本仓不负责 Goldbach 外联目录同步、发送策略选择或官方材料上传；这些仍归受控网关。此处仅覆盖网关前的事件过滤、提交意图幂等、退避/熔断与回执对账。
-- PM 主仓 v3 写入路径未改动；旧 `725-dev` 不参与本迁移。主仓集成测试只在后续评审通过真实受控网关后用合成租户启用。
+在保留原有 `preview` / `replay` 离线状态机与单文件 SQLite fencing 检查点的前提下，Cutover-2A 迁入了主仓 Goldbach 抓题同步、出站提交对账、拥塞/熔断监测与 `#507/#949` 签名结算冲销闭环，并严守**零 ProofMesh 主库直连**边界：
+
+| 本仓模块 | 主仓来源 | 职责与接线 |
+| --- | --- | --- |
+| `src/goldbach_gap.rs` | `pm-domain/src/goldbach_gap.rs` | 题目公有契约规范化与文本守卫，接线至 `sync_tick` 导入前校验 |
+| `src/goldbach_sync.rs` | `pm-domain/src/goldbach_sync.rs` | 双层 `Full` / `Priority` 调度与 429 退避，经 SQLite CAS 持久化 |
+| `src/gateway_catalogue.rs` | `pm-domain/src/gateway_catalogue.rs` + `pm-service/src/goldbach/catalogue.rs` | 两遍扫描确认与目录合并，接线至 `sync_tick` |
+| `src/problem_pass.rs` | `pm-data/src/problem_pass.rs` | 过题分占比冻结（`ratio_vector`）与 `frozen_uid_members` 捕获 |
+| `src/goldbach_report.rs` + `src/goldbach_report/settlement.rs` | `pm-data/src/goldbach_report/*` | `UNIT_SCALE` 权重守恒、HMAC-SHA256 签名、`{desk}:{submission_id}:settle:{member}`、`:g2/:g3` 更正代次与 `reversal:{event_id}` 冲销 |
+| `src/reflux_congestion.rs` / `src/task_breaker.rs` | `pm-data/src/reflux_congestion.rs` / `task_breaker.rs` | 拥塞接管清单与毒题熔断快照，持久化至本地 SQLite |
+| `src/cutover_store.rs` | 扩展 `dev` 本地 SQLite 存储 | 共享适配器 SQLite 库（`BEGIN IMMEDIATE` + `synchronous=FULL` + append-only 触发器） |
+| `src/http_client.rs` + `src/runtime.rs` | 对齐 `pm-router/src/routes/projects.rs`、`host_sync.rs`、`proofmesh_report.rs` | 仅调用真实 `/api/v4/projects`、`/api/task`、`/api/internal/proofmesh/distributions` 与受控 `goldbach` CLI；严禁跨信任域回退 Token、严禁自动重试 POST |
+
+### 在线 CLI / Daemon 命令
+
+```sh
+pm-goldbach-adapter status
+pm-goldbach-adapter sync
+pm-goldbach-adapter ingest
+pm-goldbach-adapter reconcile   # 先对账所有 Dispatching / UncertainAwaitingQuery，再派发
+pm-goldbach-adapter settle [--recheck <desk>:<receipt_key>]
+pm-goldbach-adapter congestion
+pm-goldbach-adapter once
+pm-goldbach-adapter daemon      # 支持 SIGINT / SIGTERM 优雅停机
+```
+
+完整环境变量映射、公开 HTTP API 契约清单、停服切流与回滚步骤见 [docs/CUTOVER_AND_ROLLBACK.md](docs/CUTOVER_AND_ROLLBACK.md)。
