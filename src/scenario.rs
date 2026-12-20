@@ -43,7 +43,7 @@ pub fn run_scenario(scenario: Scenario) -> Result<ReplayReport, AdapterError> {
     let mut actor = scenario.writer.clone();
     let mut adapter = Adapter::new(actor.id.clone(), actor.epoch)?;
     if let Some(config) = scenario.config {
-        adapter = adapter.with_config(config);
+        adapter = adapter.try_with_config(config)?;
     }
     let mut outputs = Vec::with_capacity(scenario.steps.len());
     for step in scenario.steps {

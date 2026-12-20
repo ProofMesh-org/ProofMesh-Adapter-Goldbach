@@ -4,6 +4,15 @@ use super::*;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct PersistedHeader {
+    writer: Writer,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Checkpoint {
@@ -22,6 +31,7 @@ fn invalid(e: impl fmt::Display) -> AdapterError {
 }
 fn reader(path: &Path) -> Result<Connection, AdapterError> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     db.execute_batch("BEGIN")?;
     Ok(db)
 }
@@ -77,6 +87,7 @@ impl Adapter {
         };
         let mut db = Connection::open(path)?;
         let path = std::fs::canonicalize(path).map_err(invalid)?;
+        db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         db.execute_batch("PRAGMA synchronous=FULL;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
@@ -87,13 +98,21 @@ impl Adapter {
             event_id TEXT PRIMARY KEY, position TEXT NOT NULL UNIQUE, data BLOB NOT NULL
         );",
         )?;
-        let current: Option<i64> = tx
-            .query_row("SELECT revision FROM checkpoint WHERE id=1", [], |row| {
-                row.get(0)
-            })
+        let current: Option<(i64, Vec<u8>)> = tx
+            .query_row(
+                "SELECT revision, data FROM checkpoint WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .optional()?;
-        if current != self.store.as_ref().map(|s| s.revision) {
+        if current.as_ref().map(|(rev, _)| *rev) != self.store.as_ref().map(|s| s.revision) {
             return Err(AdapterError::Fenced);
+        }
+        if let Some((_, on_disk_data)) = current {
+            let header: PersistedHeader = serde_json::from_slice(&on_disk_data).map_err(invalid)?;
+            if header.writer.epoch > self.writer.epoch {
+                return Err(AdapterError::Fenced);
+            }
         }
         let revision = expected
             .checked_add(1)
@@ -116,10 +135,14 @@ impl Adapter {
         let payload = serde_json::to_vec(&self);
         self.event_receipts = pending;
         self.positions = positions;
+        let payload = payload.map_err(invalid)?;
+        if payload.len() > MAX_CHECKPOINT_BYTES {
+            return Err(invalid("checkpoint exceeds size limit"));
+        }
         tx.execute(
             "INSERT INTO checkpoint(id,revision,data) VALUES(1,?1,?2)
             ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,data=excluded.data",
-            params![revision, payload.map_err(invalid)?],
+            params![revision, payload],
         )?;
         tx.commit()?;
         self.store = Some(Checkpoint { path, revision });
@@ -139,6 +162,12 @@ impl Adapter {
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            if revision < 1 {
+                return Err(invalid("invalid checkpoint revision"));
+            }
+            if data.len() > MAX_CHECKPOINT_BYTES {
+                return Err(invalid("checkpoint exceeds size limit"));
+            }
             let mut state: Self = serde_json::from_slice(&data).map_err(invalid)?;
             state.store = Some(Checkpoint {
                 path: std::fs::canonicalize(path).map_err(invalid)?,
@@ -159,12 +188,18 @@ impl Adapter {
         };
         state.check_settings()?;
         if state.schema_version != STATE_SCHEMA
-            || state
-                .submissions
-                .values()
-                .any(|s| s.updated_at_ms > state.updated_at_ms)
+            || state.submissions.iter().any(|(key, s)| {
+                key != &s.key
+                    || s.created_at_ms > s.updated_at_ms
+                    || s.updated_at_ms > state.updated_at_ms
+            })
+            || state.projects.iter().any(|(project_id, grant)| {
+                project_id != &grant.project_id
+                    || !valid_id(&grant.project_id)
+                    || grant.authorization_version == 0
+            })
         {
-            return Err(invalid("invalid snapshot schema or timestamp"));
+            return Err(invalid("invalid snapshot schema or invariant"));
         }
         Ok(state)
     }

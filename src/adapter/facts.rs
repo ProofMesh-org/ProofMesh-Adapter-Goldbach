@@ -124,10 +124,7 @@ impl Adapter {
                 {
                     return Err(self.invalid_transition(&key));
                 }
-                let authorized = self.projects.get(&current.project_id).is_some_and(|grant| {
-                    grant.authorized && grant.authorization_version == current.authorization_version
-                });
-                if !authorized {
+                if !self.authorized_for(current) {
                     return Ok(Effect::BlockedByAuthorization { key });
                 }
                 let sub = self.submission_mut(&key)?;
@@ -140,17 +137,23 @@ impl Adapter {
                     .submissions
                     .get(&key)
                     .ok_or_else(|| AdapterError::UnknownSubmission(key.clone()))?;
+                match current.status {
+                    SubmissionStatus::Withdrawn => return Ok(Effect::Withdrawn { key }),
+                    SubmissionStatus::Superseded => {
+                        return if let Some(by_version) = current.superseded_by_version {
+                            Ok(Effect::Superseded { key, by_version })
+                        } else {
+                            Err(self.invalid_transition(&key))
+                        };
+                    }
+                    SubmissionStatus::Pending | SubmissionStatus::RetryScheduled => {}
+                    _ => return Err(self.invalid_transition(&key)),
+                }
                 if current.withdrawn {
                     return Ok(Effect::Withdrawn { key });
                 }
                 if let Some(by_version) = current.superseded_by_version {
                     return Ok(Effect::Superseded { key, by_version });
-                }
-                if !matches!(
-                    current.status,
-                    SubmissionStatus::Pending | SubmissionStatus::RetryScheduled
-                ) {
-                    return Err(self.invalid_transition(&key));
                 }
                 if !self.authorized_for(current) {
                     return Ok(Effect::BlockedByAuthorization { key });
@@ -234,8 +237,13 @@ impl Adapter {
                 self.confirm_absent(key, now_ms, Some(http_status), class, retry_after_ms)?
             }
             GatewayFact::StatusNotFound { key, .. } => {
+                let status = self
+                    .submissions
+                    .get(&key)
+                    .ok_or_else(|| AdapterError::UnknownSubmission(key.clone()))?
+                    .status;
                 if !matches!(
-                    self.submissions[&key].status,
+                    status,
                     SubmissionStatus::UncertainAwaitingQuery | SubmissionStatus::Dispatching
                 ) {
                     return Err(self.invalid_transition(&key));

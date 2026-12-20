@@ -196,12 +196,27 @@ struct SeenEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdapterConfig {
     pub max_attempts: u32,
     pub backoff_base_ms: u64,
     pub backoff_max_ms: u64,
     pub circuit_failure_threshold: u32,
     pub circuit_cooldown_ms: u64,
+}
+
+impl AdapterConfig {
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        if self.backoff_base_ms == 0
+            || self.backoff_max_ms < self.backoff_base_ms
+            || self.max_attempts == 0
+            || self.circuit_failure_threshold == 0
+            || self.circuit_cooldown_ms == 0
+        {
+            return Err(AdapterError::InvalidInput("invalid adapter configuration"));
+        }
+        Ok(())
+    }
 }
 
 impl Default for AdapterConfig {
@@ -405,18 +420,52 @@ impl Adapter {
         self
     }
 
+    pub fn try_with_config(mut self, config: AdapterConfig) -> Result<Self, AdapterError> {
+        config.validate()?;
+        self.config = config;
+        Ok(self)
+    }
+
     fn check_settings(&self) -> Result<(), AdapterError> {
         Writer::new(self.writer.id.clone(), self.writer.epoch)?;
-        let config = &self.config;
-        if config.backoff_base_ms == 0
-            || config.backoff_max_ms < config.backoff_base_ms
-            || config.max_attempts == 0
-            || config.circuit_failure_threshold == 0
-            || config.circuit_cooldown_ms == 0
-        {
-            return Err(AdapterError::InvalidInput("invalid adapter configuration"));
+        self.config.validate()
+    }
+
+    /// Return all in-flight or uncertain submissions that require an
+    /// authoritative gateway status query before any further transition.
+    pub fn pending_queries(&self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for sub in self.submissions.values() {
+            let reason = match sub.status {
+                SubmissionStatus::UncertainAwaitingQuery => {
+                    if sub.withdrawn {
+                        Some(QueryReason::WithdrawnWhileInFlight)
+                    } else if sub.superseded_by_version.is_some() {
+                        Some(QueryReason::SupersededWhileInFlight)
+                    } else {
+                        Some(QueryReason::OutcomeUnknown)
+                    }
+                }
+                SubmissionStatus::Dispatching => {
+                    if sub.withdrawn {
+                        Some(QueryReason::WithdrawnWhileInFlight)
+                    } else if sub.superseded_by_version.is_some() {
+                        Some(QueryReason::SupersededWhileInFlight)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                effects.push(Effect::QueryGateway {
+                    key: sub.key.clone(),
+                    attempt: sub.attempts,
+                    reason,
+                });
+            }
         }
-        Ok(())
+        effects
     }
 
     fn ensure_writer(&self, actor: &Writer) -> Result<(), AdapterError> {
