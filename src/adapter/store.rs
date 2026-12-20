@@ -76,6 +76,21 @@ impl Adapter {
     /// Import legacy JSON with load(), then save to a new SQLite path.
     /// A live checkpoint must stay with its own receipt ledger.
     pub fn persist(&mut self, actor: &Writer, path: &Path) -> Result<(), AdapterError> {
+        self.persist_with(actor, path, |_| Ok(()))
+    }
+
+    /// Persist checkpoint + receipts and execute `extra_writes` inside the
+    /// exact same `BEGIN IMMEDIATE` SQLite transaction so cutover tables
+    /// (`ingested_events`, `staged_passes`) cannot diverge on crash.
+    pub(crate) fn persist_with<F>(
+        &mut self,
+        actor: &Writer,
+        path: &Path,
+        extra_writes: F,
+    ) -> Result<(), AdapterError>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> Result<(), rusqlite::Error>,
+    {
         self.ensure_writer(actor)?;
         let expected = if let Some(saved) = &self.store {
             if std::fs::canonicalize(path).map_err(invalid)? != saved.path {
@@ -88,7 +103,7 @@ impl Adapter {
         let mut db = Connection::open(path)?;
         let path = std::fs::canonicalize(path).map_err(invalid)?;
         db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-        db.execute_batch("PRAGMA synchronous=FULL;")?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS checkpoint (
@@ -144,6 +159,7 @@ impl Adapter {
             ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,data=excluded.data",
             params![revision, payload],
         )?;
+        extra_writes(&tx)?;
         tx.commit()?;
         self.store = Some(Checkpoint { path, revision });
         self.event_receipts.clear();

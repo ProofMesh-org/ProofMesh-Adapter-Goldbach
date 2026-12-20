@@ -28,7 +28,7 @@
 - `GOLDBACH_TOKEN`（可选）：仅发往 `GOLDBACH_SITE`。
 - `PROOFMESH_REPORT_SIGNER_UID`：对应 `X-PM-Uid` 签名头。
 - `PROOFMESH_PROJECT_ID` / `PROOFMESH_BENCH_ID` / `PROOFMESH_MANIFEST_VERSION` / `PROOFMESH_WORK_KIND`：映射 `/api/v4/projects/{project}/work` 的 `NewWork` 契约字段。
-- `PROOFMESH_SETTLEMENT_SINK_URL`（可选）：ProofMesh Host 公开积分回流接口地址（见第 2 节契约缺口说明）。
+- `PROOFMESH_SETTLEMENT_SINK_URL`（可选）：ProofMesh Host 公开积分回流接口地址（必须与 `PROOFMESH_BASE_URL` 同源，防止 `PROOFMESH_TOKEN` 跨源泄露；见第 2 节契约缺口说明）。
 
 ---
 
@@ -39,7 +39,7 @@
 - `GET /api/v4/projects/{project}/work?limit=50&after=...`：分页列出已有工单，保障导入幂等与拥塞扫描。
 - `POST /api/v4/projects/{project}/work`：按 `pm_domain::projects::NewWork` 契约创建经 `public_gap()` 规范化校验的 Goldbach 证明工单。
 - `GET /api/v4/projects/{project}/deliveries?limit=50&after=...`：分页轮询已接受根交付。
-- `GET /api/v4/projects/{project}/deliveries/{delivery}`：权威复核交付的 `status`、`evidence_level`、`version` 与 `content_sha256`。
+- `GET /api/v4/projects/{project}/deliveries/{delivery}`：权威复核交付的 `review_status`、`evidence_level`、`version` 与 `content_sha256`。
 
 ### 外部 Goldbach 主站契约（严格对齐上游）
 - `GET /api/task?lemma=<gap_id>`：公开题目详情读取（尊重 `429 Retry-After`，1 MiB 流式响应上限，禁止重定向）。
@@ -83,7 +83,7 @@
 - `sync`：成功将合法 gap 通过 `POST /api/v4/projects/{project}/work` 导入，重复执行保持幂等且不重复建单。
 - `ingest` + `dispatch`：仅对已授权项目的 `accepted` + `l2_merged` 根交付且经 `GET /deliveries/{id}` 权威复核通过后，先落 SQLite `Dispatching` 再调用受控提交；网络超时/模糊失败进入 `UncertainAwaitingQuery` 而不盲目重发。
 - `settle`：首次 `posted` 生成 `{desk}:{submission_id}:settle:{member_id}`；主站 `reversed` 后生成 `reversal:{event_id}` 冲销事件使净额归零；后续更正 `posted` 生成 `:g2`、`:g3` 代次键，且成员解绑后仍凭 `frozen_uid_members` 精确归属与冲销；不同 `desk` 同 `receipt_key` 严格隔离。
-- `congestion` / `status`：输出健康 JSON 且不含任何 Token 或 HMAC 密钥。
+- `congestion` / `breaker` / `status`：输出健康 JSON 且不含任何 Token 或 HMAC 密钥。
 
 ---
 

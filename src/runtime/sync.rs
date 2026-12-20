@@ -5,9 +5,9 @@ use super::{AdapterRuntime, RuntimeError};
 use crate::cutover_store::{CachedGap, SyncCheckpoint};
 use crate::gateway_catalogue::{self, DeskSnapshot, ReadError};
 use crate::goldbach_gap::public_gap;
-use crate::goldbach_sync::{Decision, Source, Tier, Update};
+use crate::goldbach_sync::{Decision, Detail, ExternalState, Source, Tier, Update};
 use crate::http_client::{GatewayBridge, NewWorkRequest, TransportError};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
 impl AdapterRuntime {
@@ -50,7 +50,7 @@ impl AdapterRuntime {
         let mut known_imported = self.store.imported_gap_ids(&self.config.project_id)?;
         known_imported.extend(existing_work.iter().cloned());
 
-        let (manifest, registry, active_rows) = match bridge.read_catalogue("goldbach") {
+        let (manifest, registry, active_rows) = match bridge.read_catalogue("goldbach").await {
             Ok(data) => data,
             Err(TransportError::RateLimited { retry_after_secs }) => {
                 let until = now + retry_after_secs;
@@ -93,10 +93,12 @@ impl AdapterRuntime {
             active: &confirmed_rows,
             available: Some(confirmed_rows.len()),
         };
-        let merged = gateway_catalogue::merge(&[desk], &known_imported, &Value::Null, now)
+        let previous_history = self.store.load_catalogue_history()?;
+        let merged = gateway_catalogue::merge(&[desk], &known_imported, &previous_history, now)
             .map_err(|e| RuntimeError::Catalogue(e.to_string()))?;
 
         let mut cached_batch = Vec::new();
+        let mut next_catalogue_doc = merged.retained.clone();
         let mut imported = 0usize;
         let mut checked = 0u64;
 
@@ -123,6 +125,23 @@ impl AdapterRuntime {
                 }
             }
             let validated_gap = raw_gap.as_ref().and_then(|g| public_gap(g).ok());
+            let stored_gap_value = raw_gap
+                .clone()
+                .filter(|g| g["id"].as_str() == Some(task_id.as_str()))
+                .unwrap_or_else(|| json!({"id": task_id}));
+            next_catalogue_doc.insert(
+                task_id.clone(),
+                json!({
+                    "problem": item.problem,
+                    "revision": item.revision,
+                    "listed": item.listed,
+                    "points": item.points,
+                    "readiness": item.readiness,
+                    "first_seen_at": item.first_seen_at,
+                    "generated": item.metadata["generated"],
+                    "gap": stored_gap_value,
+                }),
+            );
             cached_batch.push(CachedGap {
                 task_id: task_id.clone(),
                 problem: item.problem.clone(),
@@ -172,6 +191,11 @@ impl AdapterRuntime {
         }
 
         self.store.upsert_catalogue_items(&cached_batch)?;
+        let history_doc = json!({
+            "catalogue": Value::Object(next_catalogue_doc),
+            "first_seen": Value::Object(merged.first_seen),
+        });
+        self.store.save_catalogue_history(&history_doc, now)?;
         let next_progress = checkpoint
             .progress
             .advance(Update::Finished {
@@ -203,10 +227,53 @@ impl AdapterRuntime {
     ) -> Result<Value, RuntimeError> {
         let cached = self.store.load_catalogue_cache()?;
         let mut checked = 0u64;
-        for (task_id, _) in cached.iter().filter(|(_, g)| g.listed).take(32) {
+        let mut grace_pauses = 0u64;
+        let mut retirements = 0u64;
+        let mut updated_batch = Vec::new();
+        for (task_id, entry) in cached.iter().filter(|(_, g)| g.listed).take(32) {
             match self.site.fetch_task_detail(task_id).await {
-                Ok(_) => checked = checked.saturating_add(1),
+                Ok(raw) => {
+                    checked = checked.saturating_add(1);
+                    let state = Detail::parse(task_id, &raw)
+                        .map(|d| d.state)
+                        .or_else(|| ExternalState::parse(&raw));
+                    let mut next_entry = entry.clone();
+                    next_entry.updated_at = now;
+                    if let Ok(parsed_gap) = public_gap(&raw) {
+                        next_entry.gap = Some(parsed_gap);
+                    }
+                    if let Some(obj) = raw.as_object() {
+                        let mut merged_meta = next_entry
+                            .metadata
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_else(Map::new);
+                        for (k, v) in obj {
+                            merged_meta.insert(k.clone(), v.clone());
+                        }
+                        next_entry.metadata = Value::Object(merged_meta);
+                    }
+                    match state {
+                        Some(ExternalState::Solved) => {
+                            next_entry.listed = false;
+                            retirements = retirements.saturating_add(1);
+                        }
+                        Some(
+                            ExternalState::Grace
+                            | ExternalState::Review
+                            | ExternalState::ClosedClaims,
+                        ) => {
+                            next_entry.listed = false;
+                            grace_pauses = grace_pauses.saturating_add(1);
+                        }
+                        Some(ExternalState::Open | ExternalState::Unknown) | None => {}
+                    }
+                    updated_batch.push(next_entry);
+                }
                 Err(TransportError::RateLimited { retry_after_secs }) => {
+                    if !updated_batch.is_empty() {
+                        self.store.upsert_catalogue_items(&updated_batch)?;
+                    }
                     let until = now + retry_after_secs;
                     if let Some(next) = checkpoint.progress.advance(Update::RateLimited { until }) {
                         let _ = self.store.save_sync_checkpoint_cas(
@@ -220,14 +287,17 @@ impl AdapterRuntime {
                 Err(_) => {}
             }
         }
+        if !updated_batch.is_empty() {
+            self.store.upsert_catalogue_items(&updated_batch)?;
+        }
         let next_progress = checkpoint
             .progress
             .advance(Update::Finished {
                 tier: Tier::Priority,
                 at: now,
                 checked,
-                grace_pauses: 0,
-                retirements: 0,
+                grace_pauses,
+                retirements,
             })
             .ok_or_else(|| RuntimeError::Catalogue("invalid priority progress".into()))?;
         let new_version = self.store.save_sync_checkpoint_cas(
@@ -239,7 +309,9 @@ impl AdapterRuntime {
             "state": "ok",
             "tier": "priority",
             "version": new_version,
-            "checked": checked
+            "checked": checked,
+            "grace_pauses": grace_pauses,
+            "retirements": retirements
         }))
     }
 

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 pub const DEFAULT_THRESHOLD_SECONDS: f64 = 7200.;
 const SNAPSHOT_SCHEMA_VERSION: u64 = 1;
-const COMPLETED_STATUSES: [&str; 3] = ["MERGED", "PREFLIGHT_PASSED", "GOLDBACH_PROVED"];
+const COMPLETED_STATUSES: [&str; 4] = ["ACCEPTED", "MERGED", "PREFLIGHT_PASSED", "GOLDBACH_PROVED"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

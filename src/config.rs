@@ -143,6 +143,14 @@ impl RuntimeConfig {
                 "writer_id must be non-empty and writer_epoch >= 1",
             ));
         }
+        if let Some(sink) = &self.settlement_sink_url {
+            if sink.origin() != self.proofmesh_base_url.origin() {
+                return Err(ConfigError::Invalid(
+                    "PROOFMESH_SETTLEMENT_SINK_URL",
+                    "must share origin with PROOFMESH_BASE_URL to prevent token leakage",
+                ));
+            }
+        }
         if let Some(cli) = &self.goldbach_cli {
             if !cli.is_absolute() {
                 return Err(ConfigError::Invalid(
@@ -381,5 +389,49 @@ mod tests {
         assert!(!rendered.contains("gb_super_secret_site_token"));
         assert!(!rendered.contains("hmac_super_secret"));
         assert!(rendered.contains("[redacted]"));
+    }
+
+    #[test]
+    fn settlement_sink_rejects_cross_origin_url() {
+        let mut cfg = RuntimeConfig {
+            db_path: PathBuf::from("/tmp/test.sqlite3"),
+            proofmesh_base_url: Url::parse("https://pm.example").unwrap(),
+            proofmesh_token: Some("pmt_secret".into()),
+            settlement_sink_url: Some(
+                Url::parse("https://evil.example/api/v4/projects/goldbach/settlements").unwrap(),
+            ),
+            goldbach_site: Url::parse("https://www.goldbach.tech").unwrap(),
+            goldbach_token: None,
+            goldbach_cli: None,
+            gateway_state_dir: None,
+            report_secret: None,
+            report_signer_uid: None,
+            project_id: "goldbach".into(),
+            bench_id: "lean4".into(),
+            manifest_version: "0.1.0".into(),
+            work_kind: "theorem".into(),
+            desk: "goldbach".into(),
+            writer_id: "w1".into(),
+            writer_epoch: 1,
+            full_sync_interval_secs: 300.,
+            priority_sync_interval_secs: 15.,
+            import_max: 25,
+            import_min_points: 0,
+            daemon_interval_secs: 15,
+            congestion_threshold_secs: 7200.,
+            breaker_false_threshold: 10,
+            breaker_lease_threshold: 5,
+            breaker_auto_pause: false,
+        };
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::Invalid(
+                "PROOFMESH_SETTLEMENT_SINK_URL",
+                "must share origin with PROOFMESH_BASE_URL to prevent token leakage",
+            ))
+        );
+        cfg.settlement_sink_url =
+            Some(Url::parse("https://pm.example/api/v4/projects/goldbach/settlements").unwrap());
+        assert!(cfg.validate().is_ok());
     }
 }

@@ -19,11 +19,28 @@ use crate::http_client::{
 };
 use crate::problem_pass::{ratio_vector, StagedProblemPass};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::time::MissedTickBehavior;
 
 pub const MAX_REPORT_ATTEMPTS: u32 = 10;
+
+/// Stable `Adapter` stream-track identifier for one work item within a ProofMesh
+/// project so independent gaps at `version = 1` never collide in `Adapter::final_versions`.
+pub(crate) fn work_track_id(project_id: &str, work_id: &str) -> String {
+    let candidate = format!("{project_id}:{work_id}");
+    let valid = (1..=128).contains(&candidate.len())
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'));
+    if valid {
+        candidate
+    } else {
+        let digest = format!("{:x}", Sha256::digest(candidate.as_bytes()));
+        format!("track:{}", &digest[..32])
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -114,17 +131,17 @@ impl AdapterRuntime {
     }
 
     /// Poll `/api/v4/projects/{project}/deliveries`, ingest accepted root
-    /// deliveries into `Adapter` using stable SQLite-assigned event positions
-    /// (idempotent across repeated ticks), and perform authoritative recheck via
-    /// `GET /api/v4/projects/{project}/deliveries/{delivery}`.
+    /// deliveries into `Adapter` using per-work tracks and stable SQLite-assigned
+    /// event positions (idempotent & atomic across ticks), and perform
+    /// authoritative recheck via `GET /api/v4/projects/{project}/deliveries/{delivery}`.
     pub async fn ingest_deliveries_tick(&mut self, now: u64) -> Result<Value, RuntimeError> {
         let ts = now.max(self.adapter.updated_at_ms);
-        let auth_version = self
-            .adapter
-            .projects
-            .get(&self.config.project_id)
+        let project_grant = self.adapter.projects.get(&self.config.project_id).cloned();
+        let auth_version = project_grant
+            .as_ref()
             .map(|g| g.authorization_version)
             .unwrap_or(1);
+        let project_authorized = project_grant.as_ref().is_some_and(|g| g.authorized);
 
         let mut ingested = 0usize;
         let mut rechecked = 0usize;
@@ -157,12 +174,33 @@ impl AdapterRuntime {
                     continue;
                 };
                 last_id = Some(delivery_id.to_string());
-                let status = item["status"].as_str().unwrap_or("");
-                let kind = match status {
+                // Real ProofMesh `/api/v4/projects/{project}/deliveries` returns
+                // `review_status` (`pending | accepted | needs_revision`).
+                let review_status = item["review_status"].as_str().unwrap_or("");
+                let kind = match review_status {
                     "accepted" => "delivery.accepted",
                     "retracted" | "withdrawn" => "delivery.retracted",
                     _ => continue,
                 };
+                let work_id = item["work_id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(delivery_id);
+                let track_id = work_track_id(&self.config.project_id, work_id);
+                if self.adapter.projects.get(&track_id).is_none_or(|g| {
+                    g.authorized != project_authorized || g.authorization_version != auth_version
+                }) {
+                    self.adapter.authorize_project(
+                        &self.writer,
+                        ProjectGrant {
+                            project_id: track_id.clone(),
+                            authorization_version: auth_version,
+                            authorized: project_authorized,
+                        },
+                        ts,
+                    )?;
+                }
+
                 let merge_version = item["version"].as_u64().unwrap_or(0);
                 let source_sha256 = item["content_sha256"]
                     .as_str()
@@ -183,7 +221,7 @@ impl AdapterRuntime {
                     event: GatewayEvent {
                         schema_version: 1,
                         event_id: event_id.clone(),
-                        project_id: self.config.project_id.clone(),
+                        project_id: track_id,
                         delivery_id: delivery_id.to_string(),
                         kind: kind.to_string(),
                         root,
@@ -239,14 +277,14 @@ impl AdapterRuntime {
                 .host
                 .get_delivery(&self.config.project_id, &delivery_id)
                 .await?;
-            let status = detail["status"].as_str().unwrap_or("");
+            let review_status = detail["review_status"].as_str().unwrap_or("");
             let evidence = detail["evidence_level"].as_str().unwrap_or("");
             let version = detail["version"].as_u64().unwrap_or(0);
             let sha = detail["content_sha256"]
                 .as_str()
                 .or_else(|| detail["source_sha256"].as_str())
                 .unwrap_or("");
-            if status == "accepted"
+            if review_status == "accepted"
                 && evidence == "l2_merged"
                 && version == merge_version
                 && sha == expected_sha
@@ -267,10 +305,13 @@ impl AdapterRuntime {
             }
         }
 
-        self.adapter.persist(&self.writer, &self.config.db_path)?;
-        for (event_id, position) in newly_assigned {
-            self.store.record_event_position(&event_id, position)?;
-        }
+        // Persist Adapter checkpoint/receipts and `ingested_events` atomically in
+        // a single SQLite `BEGIN IMMEDIATE` transaction so crashes can never wedge
+        // event positions with `EventIdConflict`.
+        self.adapter
+            .persist_with(&self.writer, &self.config.db_path, |tx| {
+                CutoverStore::record_event_positions_in_tx(tx, &newly_assigned)
+            })?;
         Ok(json!({
             "ingested": ingested,
             "rechecked": rechecked,
@@ -318,7 +359,7 @@ impl AdapterRuntime {
             let Some(target) = self.build_dispatch_target(&key).await? else {
                 continue;
             };
-            match bridge.query_status(&target) {
+            match bridge.query_status(&target).await {
                 QueryStatusOutcome::Found {
                     receipt_id,
                     source_sha256,
@@ -335,12 +376,12 @@ impl AdapterRuntime {
                         },
                         ts,
                     )?;
-                    self.adapter.persist(&self.writer, &self.config.db_path)?;
-                    self.capture_reconciled_pass(
+                    self.persist_reconciled_with_staged_pass(
                         &target.task_id,
                         &receipt_id,
                         run_id,
-                        version,
+                        version
+                            .or_else(|| (target.merge_version > 0).then_some(target.merge_version)),
                         total_points,
                         ts as f64 / 1000.0,
                     )?;
@@ -396,7 +437,7 @@ impl AdapterRuntime {
             // Persist `Dispatching` to SQLite BEFORE performing any external submit.
             self.adapter.persist(&self.writer, &self.config.db_path)?;
 
-            match bridge.submit(&target) {
+            match bridge.submit(&target).await {
                 SubmitOutcome::Accepted {
                     receipt_id,
                     source_sha256,
@@ -413,12 +454,12 @@ impl AdapterRuntime {
                         },
                         ts,
                     )?;
-                    self.adapter.persist(&self.writer, &self.config.db_path)?;
-                    self.capture_reconciled_pass(
+                    self.persist_reconciled_with_staged_pass(
                         &target.task_id,
                         &receipt_id,
                         run_id,
-                        version,
+                        version
+                            .or_else(|| (target.merge_version > 0).then_some(target.merge_version)),
                         total_points,
                         ts as f64 / 1000.0,
                     )?;
@@ -497,8 +538,11 @@ impl AdapterRuntime {
         }))
     }
 
-    fn capture_reconciled_pass(
-        &self,
+    /// Atomically commit `Adapter` (`SubmissionStatus::Reconciled`) together with
+    /// inserting the newly captured `StagedProblemPass` into `staged_passes` in
+    /// one SQLite `BEGIN IMMEDIATE` transaction.
+    fn persist_reconciled_with_staged_pass(
+        &mut self,
         task_id: &str,
         receipt_key: &str,
         run_id: Option<u64>,
@@ -535,7 +579,20 @@ impl AdapterRuntime {
             frozen_request_body: None,
             frozen_uid_members: None,
         };
-        self.store.stage_pass(&pass, now)?;
+        let (desk, data_json) = CutoverStore::prepare_staged_pass_row(&pass)?;
+        let desk = desk.to_string();
+        self.adapter
+            .persist_with(&self.writer, &self.config.db_path, |tx| {
+                CutoverStore::insert_staged_pass_row(
+                    tx,
+                    &desk,
+                    &pass.receipt_key,
+                    &pass.task_id,
+                    &data_json,
+                    now,
+                )
+                .map(|_| ())
+            })?;
         Ok(())
     }
 
@@ -594,6 +651,9 @@ impl AdapterRuntime {
                     }
                     if let Err(err) = self.congestion_tick(s).await {
                         eprintln!("congestion tick failed (will retry): {err}");
+                    }
+                    if let Err(err) = self.breaker_tick_from_host(s).await {
+                        eprintln!("breaker tick failed (will retry): {err}");
                     }
                 }
             }

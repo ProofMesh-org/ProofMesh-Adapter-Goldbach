@@ -110,6 +110,21 @@ fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
                     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
                 );
             }
+            "breaker" => {
+                let out = runtime
+                    .breaker_tick_from_host(now_secs())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "alerts": out.alerts,
+                        "paused_now": out.paused_now,
+                        "snapshot": out.snapshot,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            }
             "once" => {
                 let bridge = require_cli_bridge(&runtime.config)?;
                 let s = now_secs();
@@ -134,12 +149,21 @@ fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
                     .congestion_tick(s)
                     .await
                     .map_err(|e| e.to_string())?;
+                let breaker = runtime
+                    .breaker_tick_from_host(s)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let report = serde_json::json!({
                     "sync": sync,
                     "ingest": ingest,
                     "dispatch": dispatch,
                     "settle": settle,
                     "congestion": congestion,
+                    "breaker": {
+                        "alerts": breaker.alerts,
+                        "paused_now": breaker.paused_now,
+                        "records": breaker.snapshot.records.len(),
+                    },
                 });
                 println!(
                     "{}",
@@ -207,7 +231,7 @@ fn main() -> ExitCode {
         }
         Some(
             cmd @ ("status" | "sync" | "ingest" | "dispatch" | "reconcile" | "settle"
-            | "congestion" | "once" | "daemon"),
+            | "congestion" | "breaker" | "once" | "daemon"),
         ) => match run_async(cmd, &args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -217,7 +241,7 @@ fn main() -> ExitCode {
         },
         Some("--help" | "-h") => {
             println!(
-                "Usage: pm-goldbach-adapter [preview|replay|status|sync|ingest|dispatch|reconcile|settle [--recheck desk:receipt]|congestion|once|daemon]"
+                "Usage: pm-goldbach-adapter [preview|replay|status|sync|ingest|dispatch|reconcile|settle [--recheck desk:receipt]|congestion|breaker|once|daemon]"
             );
             ExitCode::SUCCESS
         }

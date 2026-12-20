@@ -1,7 +1,7 @@
 //! Signed distributions settlement/reversal loop, Host settlement sink push,
 //! reflux congestion scan, and task breaker evaluation.
 
-use super::{AdapterRuntime, RuntimeError, MAX_REPORT_ATTEMPTS};
+use super::{work_track_id, AdapterRuntime, RuntimeError, MAX_REPORT_ATTEMPTS};
 use crate::adapter::SubmissionStatus;
 use crate::cutover_store::StoreError;
 use crate::goldbach_report::{
@@ -44,6 +44,7 @@ impl AdapterRuntime {
         let mut applied = 0usize;
         let mut reversed = 0usize;
         let mut pending = 0usize;
+        let mut errors = 0usize;
         let mut rate_limited = false;
 
         for pass in passes {
@@ -137,29 +138,53 @@ impl AdapterRuntime {
                     ReportOutcome::Posted { .. }
                     | ReportOutcome::Reversed
                     | ReportOutcome::NoCredit => {
-                        let res = apply_report_result(
+                        match apply_report_result(
                             &self.store,
                             desk,
                             &pass.receipt_key,
                             &outcome,
                             &roster,
                             now,
-                        )?;
-                        if res == ApplyOutcome::Applied {
-                            self.store.update_pass_transport(
-                                desk,
-                                &pass.receipt_key,
-                                true,
-                                attempts,
-                                false,
-                                None,
-                                None,
-                                now,
-                            )?;
-                            if matches!(outcome, ReportOutcome::Reversed) {
-                                reversed += 1;
-                            } else {
-                                applied += 1;
+                        ) {
+                            Ok(ApplyOutcome::Applied) => {
+                                self.store.update_pass_transport(
+                                    desk,
+                                    &pass.receipt_key,
+                                    true,
+                                    attempts,
+                                    false,
+                                    None,
+                                    None,
+                                    now,
+                                )?;
+                                if matches!(outcome, ReportOutcome::Reversed) {
+                                    reversed += 1;
+                                } else {
+                                    applied += 1;
+                                }
+                            }
+                            Ok(ApplyOutcome::NotApplied) => {}
+                            Err(err) => {
+                                // Isolate per-batch contract/conflict failures so one
+                                // poisoned batch cannot starve other batches or skip
+                                // `push_unpushed_settlements`.
+                                eprintln!(
+                                    "settle batch ({desk}, {}) failed to apply verdict: {err}",
+                                    pass.receipt_key
+                                );
+                                attempts = attempts.saturating_add(1);
+                                let stuck = attempts >= MAX_REPORT_ATTEMPTS;
+                                self.store.update_pass_transport(
+                                    desk,
+                                    &pass.receipt_key,
+                                    pass.reported,
+                                    attempts,
+                                    stuck,
+                                    None,
+                                    None,
+                                    now,
+                                )?;
+                                errors += 1;
                             }
                         }
                     }
@@ -190,6 +215,7 @@ impl AdapterRuntime {
             "applied": applied,
             "reversed": reversed,
             "pending": pending,
+            "errors": errors,
             "rate_limited": rate_limited,
             "host_events_pushed": pushed
         }))
@@ -238,19 +264,30 @@ impl AdapterRuntime {
                 };
                 last_id = Some(work_id.to_string());
                 let status = item["status"].as_str().unwrap_or("OPEN").to_string();
+                let verification_status = item["verification_status"].as_str().unwrap_or("");
                 let leaves_total = item["leaves_total"].as_i64().unwrap_or(1);
                 let leaves_verified = item["leaves_verified"].as_i64().unwrap_or(
-                    if status == "GOLDBACH_PROVED" || status == "MERGED" {
+                    if matches!(
+                        status.as_str(),
+                        "ACCEPTED" | "GOLDBACH_PROVED" | "MERGED" | "PREFLIGHT_PASSED"
+                    ) || (status == "SUBMITTED" && verification_status == "verified")
+                    {
                         leaves_total
                     } else {
                         0
                     },
                 );
+                let track = work_track_id(&self.config.project_id, work_id);
+                let delivery_id = item["delivery_id"].as_str();
                 let matching_subs: Vec<_> = self
                     .adapter
                     .submissions
                     .values()
-                    .filter(|s| s.delivery_id == work_id || s.origin_event_id.contains(work_id))
+                    .filter(|s| {
+                        s.project_id == track
+                            || delivery_id.is_some_and(|did| s.delivery_id == did)
+                            || s.delivery_id == work_id
+                    })
                     .collect();
                 let pushback_started = matching_subs.iter().any(|s| s.attempts > 0);
                 let received = matching_subs
@@ -283,6 +320,131 @@ impl AdapterRuntime {
         );
         self.store.save_congestion_snapshot(&next, now)?;
         Ok(next)
+    }
+
+    /// Derive `TaskFailureFacts` from real ProofMesh `/api/v4/projects/{project}/{work,deliveries}`
+    /// and local adapter submissions, then evaluate and persist the breaker snapshot.
+    pub async fn breaker_tick_from_host(
+        &self,
+        now: f64,
+    ) -> Result<BreakerPassOutcome, RuntimeError> {
+        let mut active_leases_by_work: BTreeMap<String, i64> = BTreeMap::new();
+        let mut false_counts_by_work: BTreeMap<String, i64> = BTreeMap::new();
+        let mut all_works: BTreeSet<String> = BTreeSet::new();
+
+        let mut after: Option<String> = None;
+        for _ in 0..200 {
+            let page = self
+                .host
+                .list_work(&self.config.project_id, after.as_deref(), 50)
+                .await?;
+            let items = page
+                .get("items")
+                .or_else(|| page.get("work"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if items.is_empty() {
+                break;
+            }
+            let mut last_id = None;
+            for item in &items {
+                let Some(work_id) = item["work_id"].as_str() else {
+                    continue;
+                };
+                last_id = Some(work_id.to_string());
+                if !crate::is_goldbach_gap_id(work_id) {
+                    continue;
+                }
+                all_works.insert(work_id.to_string());
+                if item["status"].as_str() == Some("LEASED") {
+                    *active_leases_by_work
+                        .entry(work_id.to_string())
+                        .or_default() += 1;
+                }
+            }
+            let next_after = page["next_after"].as_str().map(str::to_string).or(last_id);
+            if items.len() < 50 || next_after == after {
+                break;
+            }
+            after = next_after;
+        }
+
+        let mut del_after: Option<String> = None;
+        for _ in 0..200 {
+            let page = self
+                .host
+                .list_deliveries(&self.config.project_id, del_after.as_deref(), 50)
+                .await?;
+            let items = page
+                .get("items")
+                .or_else(|| page.get("deliveries"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if items.is_empty() {
+                break;
+            }
+            let mut last_id = None;
+            for item in &items {
+                let Some(delivery_id) = item["delivery_id"].as_str() else {
+                    continue;
+                };
+                last_id = Some(delivery_id.to_string());
+                let Some(work_id) = item["work_id"].as_str() else {
+                    continue;
+                };
+                if !crate::is_goldbach_gap_id(work_id) {
+                    continue;
+                }
+                all_works.insert(work_id.to_string());
+                if item["review_status"].as_str() == Some("needs_revision") {
+                    *false_counts_by_work.entry(work_id.to_string()).or_default() += 1;
+                }
+            }
+            let next_after = page["next_after"].as_str().map(str::to_string).or(last_id);
+            if items.len() < 50 || next_after == del_after {
+                break;
+            }
+            del_after = next_after;
+        }
+
+        let staged_passes = self.store.list_staged_passes()?;
+        let mut facts = Vec::new();
+        for work_id in all_works {
+            let track = work_track_id(&self.config.project_id, &work_id);
+            let sub_stuck = self
+                .adapter
+                .submissions
+                .values()
+                .filter(|s| {
+                    s.project_id == track
+                        && matches!(
+                            s.status,
+                            SubmissionStatus::FailedTerminal
+                                | SubmissionStatus::UncertainAwaitingQuery
+                                | SubmissionStatus::RetryScheduled
+                        )
+                })
+                .count() as i64;
+            let pass_stuck = staged_passes
+                .iter()
+                .filter(|p| p.task_id == work_id && p.report_stuck)
+                .count() as i64;
+            let false_count = false_counts_by_work.get(&work_id).copied().unwrap_or(0);
+            let stuck_count = sub_stuck.saturating_add(pass_stuck);
+            let active_leases = active_leases_by_work.get(&work_id).copied().unwrap_or(0);
+            if false_count > 0 || stuck_count > 0 || active_leases > 0 {
+                facts.push(TaskFailureFacts {
+                    task_id: work_id,
+                    false_count,
+                    stuck_count,
+                    active_leases,
+                    reset_through: 0,
+                });
+            }
+        }
+        self.breaker_tick(&facts, now)
     }
 
     /// Evaluate task breaker against `TaskFailureFacts` and persist snapshot to SQLite.

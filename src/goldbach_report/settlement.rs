@@ -380,6 +380,12 @@ pub fn apply_report_result(
             tx.commit()?;
             return Ok(ApplyOutcome::Applied);
         }
+        if resettle_after_reversal {
+            // Defensive: a batch recorded as reversed must have a zero net
+            // ledger baseline before the corrected settlement is booked
+            // (also repairs rows where only the staging flag moved).
+            reverse_report_batch(&tx, desk, submission_id, now)?;
+        }
 
         let required_uids: BTreeSet<u64> = if resettle_after_reversal {
             match &previously_awards {

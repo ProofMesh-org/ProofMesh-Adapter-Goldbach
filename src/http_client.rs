@@ -18,13 +18,20 @@ use crate::goldbach_report::{
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::future::Future;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type CatalogueBundle = (Value, Value, Vec<Value>);
+
 pub const MAX_API_RESPONSE_BYTES: u64 = 1024 * 1024;
+pub const MAX_CATALOGUE_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_REPORT_RESPONSE_BYTES: u64 = 64 * 1024;
 pub const MAX_REPORT_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RETRY_AFTER_SECS: f64 = 3600.0;
@@ -255,11 +262,16 @@ impl ProofMeshHostClient {
 
     /// Push one idempotent settled/reversed ledger event to an explicitly configured
     /// ProofMesh Host settlement sink endpoint (`PROOFMESH_SETTLEMENT_SINK_URL`).
+    ///
+    /// Enforces same-origin against `self.base_url` before sending `PROOFMESH_TOKEN`.
     pub async fn push_settlement_event(
         &self,
         sink_url: &Url,
         event: &ScoreLedgerEvent,
     ) -> Result<Value, TransportError> {
+        if sink_url.origin() != self.base_url.origin() {
+            return Err(TransportError::InvalidUrl);
+        }
         let payload = json!({
             "event_id": event.event_id,
             "source": event.source,
@@ -431,41 +443,260 @@ pub struct DispatchTarget {
 
 /// Abstraction over the external Goldbach CLI / controlled gateway boundary
 /// (`catalogue-status`, `status --json`, `submit`).
+///
+/// Async methods keep blocking CLI subprocesses off the Tokio worker pool
+/// (via `tokio::task::spawn_blocking` in `GoldbachCliBridge`).
 pub trait GatewayBridge: Send + Sync {
     /// Read the Goldbach catalogue publication (`manifest`, `registry`, `active` rows).
-    fn read_catalogue(&self, problem: &str) -> Result<(Value, Value, Vec<Value>), TransportError>;
+    fn read_catalogue<'a>(
+        &'a self,
+        problem: &'a str,
+    ) -> BoxFuture<'a, Result<CatalogueBundle, TransportError>>;
     /// Submit a verified delivery once. Ambiguous failures MUST return `OutcomeUnknown`.
-    fn submit(&self, target: &DispatchTarget) -> SubmitOutcome;
+    fn submit<'a>(&'a self, target: &'a DispatchTarget) -> BoxFuture<'a, SubmitOutcome>;
     /// Authoritatively query whether an in-flight / uncertain submission exists remotely.
-    fn query_status(&self, target: &DispatchTarget) -> QueryStatusOutcome;
+    fn query_status<'a>(&'a self, target: &'a DispatchTarget) -> BoxFuture<'a, QueryStatusOutcome>;
+}
+
+const SAFE_CLI_ENV_KEYS: [&str; 10] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Extract upstream retry window (seconds) from CLI stderr on a 429 exit.
+pub fn parse_cli_rate_limit_hint(stderr: &[u8]) -> Option<f64> {
+    let text = std::str::from_utf8(stderr).ok()?.to_ascii_lowercase();
+    if !text.contains("429") {
+        return None;
+    }
+    for token in ["retry-after", "retry_after", "retry after", "retry in"] {
+        if let Some(at) = text.find(token) {
+            let digits: String = text[at + token.len()..]
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(seconds) = digits.parse::<u64>() {
+                return Some((seconds.clamp(1, 3600)) as f64);
+            }
+            return Some(60.0);
+        }
+    }
+    Some(60.0)
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if let Ok(raw) = i32::try_from(pid) {
+        if raw > 0 {
+            // SAFETY: `process_group(0)` created a dedicated process group led by `raw`
+            // and `child.wait()` has not yet reaped it, so the PGID cannot be recycled.
+            unsafe {
+                let _ = kill(-raw, SIGKILL);
+            }
+        }
+    }
+}
+
+/// Validate a relative path within `checkout` without traversal or symlink escape.
+fn safe_checkout_subpath(checkout: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.contains('\0') {
+        return None;
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    let mut joined = checkout.to_path_buf();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(part) => joined.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if joined == checkout {
+        return None;
+    }
+    Some(joined)
+}
+
+/// Read a bounded regular non-symlink file inside `checkout` and return its bytes.
+fn read_regular_bounded(checkout: &Path, path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let canon = path.canonicalize().ok()?;
+    if !canon.starts_with(checkout) {
+        return None;
+    }
+    let file = std::fs::File::open(&canon).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+/// Inspect `.git/goldbach-lease.json` inside `checkout` for a declared `gap.file`.
+fn lease_declared_proof_file(checkout: &Path) -> Option<PathBuf> {
+    let git_dir = checkout.join(".git");
+    if !std::fs::symlink_metadata(&git_dir)
+        .ok()
+        .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        return None;
+    }
+    let lease_bytes = read_regular_bounded(
+        checkout,
+        &git_dir.join("goldbach-lease.json"),
+        MAX_API_RESPONSE_BYTES,
+    )?;
+    let lease: Value = serde_json::from_slice(&lease_bytes).ok()?;
+    let rel = lease["gap"]["file"].as_str()?;
+    safe_checkout_subpath(checkout, rel)
+}
+
+/// Hash the proof file actually present on disk in `checkout` (checking lease
+/// `gap.file` first, then staged `proof.lean`).
+fn hash_checkout_proof(checkout: &Path) -> Option<String> {
+    let candidate =
+        lease_declared_proof_file(checkout).unwrap_or_else(|| checkout.join("proof.lean"));
+    let bytes = read_regular_bounded(checkout, &candidate, MAX_CATALOGUE_OUTPUT_BYTES)?;
+    Some(sha256_hex(&bytes))
+}
+
+/// Verify or stage `target.content` inside `checkout` and return the verified
+/// SHA-256 computed from the file on disk.
+fn verify_or_stage_checkout_proof(checkout: &Path, target: &DispatchTarget) -> Result<String, u16> {
+    if sha256_hex(target.content.as_bytes()) != target.source_sha256 {
+        return Err(422);
+    }
+    if let Some(lease_file) = lease_declared_proof_file(checkout) {
+        let Some(disk_bytes) =
+            read_regular_bounded(checkout, &lease_file, MAX_CATALOGUE_OUTPUT_BYTES)
+        else {
+            return Err(409);
+        };
+        let disk_sha = sha256_hex(&disk_bytes);
+        if disk_sha != target.source_sha256 {
+            return Err(409);
+        }
+        return Ok(disk_sha);
+    }
+    let staged_path = checkout.join("proof.lean");
+    if let Ok(meta) = std::fs::symlink_metadata(&staged_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(409);
+        }
+    }
+    let tmp_path = checkout.join(format!(".proof.lean.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp_path, target.content.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(500);
+    }
+    if std::fs::rename(&tmp_path, &staged_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(500);
+    }
+    let Some(disk_bytes) = read_regular_bounded(checkout, &staged_path, MAX_CATALOGUE_OUTPUT_BYTES)
+    else {
+        return Err(409);
+    };
+    let disk_sha = sha256_hex(&disk_bytes);
+    if disk_sha != target.source_sha256 {
+        return Err(409);
+    }
+    Ok(disk_sha)
 }
 
 /// Production CLI bridge invoking the operator-configured absolute `goldbach` binary
-/// with an empty environment and null stdin (matching upstream `gateway_status.rs`).
+/// with an empty environment (plus safe proxy/TLS vars and `GOLDBACH_SITE`) and null stdin.
 #[derive(Clone, Debug)]
 pub struct GoldbachCliBridge {
     cli: PathBuf,
     state_dir: PathBuf,
     site: Url,
+    submit_timeout: Duration,
+    status_timeout: Duration,
+    catalogue_timeout: Duration,
 }
 
 impl GoldbachCliBridge {
     pub fn new(cli: PathBuf, state_dir: PathBuf, site: Url) -> Result<Self, TransportError> {
-        if !cli.is_absolute() || !cli.is_file() || !state_dir.is_absolute() {
+        if !cli.is_absolute() || !state_dir.is_absolute() {
+            return Err(TransportError::Command("invalid cli or state_dir path"));
+        }
+        let cli_canon = cli
+            .canonicalize()
+            .map_err(|_| TransportError::Command("invalid cli path"))?;
+        let state_canon = state_dir
+            .canonicalize()
+            .map_err(|_| TransportError::Command("invalid state_dir path"))?;
+        if !cli_canon.is_file() || !state_canon.is_dir() || cli_canon.starts_with(&state_canon) {
             return Err(TransportError::Command("invalid cli or state_dir path"));
         }
         Ok(Self {
-            cli,
-            state_dir,
+            cli: cli_canon,
+            state_dir: state_canon,
             site,
+            submit_timeout: Duration::from_secs(300),
+            status_timeout: Duration::from_secs(30),
+            catalogue_timeout: Duration::from_secs(120),
         })
     }
 
-    fn run_cli(
+    /// Override per-command timeouts (useful for bounded tests).
+    pub fn with_timeouts(
+        mut self,
+        catalogue_timeout: Duration,
+        submit_timeout: Duration,
+        status_timeout: Duration,
+    ) -> Self {
+        self.catalogue_timeout = catalogue_timeout.max(Duration::from_millis(50));
+        self.submit_timeout = submit_timeout.max(Duration::from_millis(50));
+        self.status_timeout = status_timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Resolve a per-gap checkout directory strictly inside canonical `state_dir`.
+    fn resolve_checkout_dir(&self, task_id: &str) -> Option<PathBuf> {
+        if task_id.len() > 200 || !crate::is_goldbach_gap_id(task_id) {
+            return None;
+        }
+        let candidate = self.state_dir.join(task_id);
+        let meta = std::fs::symlink_metadata(&candidate).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        let canon = candidate.canonicalize().ok()?;
+        if canon.parent() != Some(self.state_dir.as_path()) || !canon.is_dir() {
+            return None;
+        }
+        Some(canon)
+    }
+
+    fn run_cli_blocking(
         &self,
         dir: &Path,
         args: &[&str],
         timeout: Duration,
+        stdout_limit: u64,
     ) -> Result<Vec<u8>, TransportError> {
         let mut cmd = Command::new(&self.cli);
         cmd.current_dir(dir)
@@ -475,9 +706,20 @@ impl GoldbachCliBridge {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .args(args);
+        for key in SAFE_CLI_ENV_KEYS {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|_| TransportError::Command("spawn failed"))?;
+        let pid = child.id();
         let stdout_pipe = child
             .stdout
             .take()
@@ -486,10 +728,9 @@ impl GoldbachCliBridge {
             .stderr
             .take()
             .ok_or(TransportError::Command("missing stderr pipe"))?;
-        let limit = MAX_API_RESPONSE_BYTES;
         let out_handle = std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stdout_pipe.take(limit + 1).read_to_end(&mut buf);
+            let _ = stdout_pipe.take(stdout_limit + 1).read_to_end(&mut buf);
             buf
         });
         let err_handle = std::thread::spawn(move || {
@@ -502,9 +743,11 @@ impl GoldbachCliBridge {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(10));
                 }
                 Ok(None) => {
+                    #[cfg(unix)]
+                    kill_process_group(pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = out_handle.join();
@@ -512,59 +755,79 @@ impl GoldbachCliBridge {
                     return Err(TransportError::Command("timed out"));
                 }
                 Err(_) => {
+                    #[cfg(unix)]
+                    kill_process_group(pid);
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
                     return Err(TransportError::Command("wait failed"));
                 }
             }
         };
+        // Stop any stray helper process still holding stdout/stderr open after leader exited.
+        #[cfg(unix)]
+        kill_process_group(pid);
         let stdout = out_handle
             .join()
             .map_err(|_| TransportError::Command("stdout reader panicked"))?;
         let stderr = err_handle
             .join()
             .map_err(|_| TransportError::Command("stderr reader panicked"))?;
-        if stdout.len() as u64 > limit {
-            return Err(TransportError::ResponseTooLarge { limit });
+        if stdout.len() as u64 > stdout_limit {
+            return Err(TransportError::ResponseTooLarge {
+                limit: stdout_limit,
+            });
         }
         if !status.success() {
-            let err_text = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
-            if err_text.contains("429") {
-                return Err(TransportError::RateLimited {
-                    retry_after_secs: 60.0,
-                });
+            if let Some(retry_after_secs) = parse_cli_rate_limit_hint(&stderr) {
+                return Err(TransportError::RateLimited { retry_after_secs });
             }
             return Err(TransportError::Command("non-zero exit"));
         }
         Ok(stdout)
     }
-}
 
-impl GatewayBridge for GoldbachCliBridge {
-    fn read_catalogue(&self, problem: &str) -> Result<(Value, Value, Vec<Value>), TransportError> {
+    fn read_catalogue_blocking(&self, problem: &str) -> Result<CatalogueBundle, TransportError> {
+        if problem.is_empty()
+            || !problem
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(TransportError::Command("invalid problem identifier"));
+        }
         let work_dir = self
             .cli
             .parent()
             .ok_or(TransportError::Command("cli has no parent dir"))?;
-        let bytes = self.run_cli(
+        let bytes = self.run_cli_blocking(
             work_dir,
             &["catalogue-status", "--problem", problem],
-            Duration::from_secs(120),
+            self.catalogue_timeout,
+            MAX_CATALOGUE_OUTPUT_BYTES,
         )?;
         let manifest: Value = serde_json::from_slice(&bytes).map_err(|_| TransportError::Decode)?;
         let active = manifest["gaps"].as_array().cloned().unwrap_or_default();
         Ok((manifest.clone(), manifest, active))
     }
 
-    fn submit(&self, target: &DispatchTarget) -> SubmitOutcome {
-        let dir = self.state_dir.join(&target.task_id);
-        if !dir.is_dir() {
+    fn submit_blocking(&self, target: &DispatchTarget) -> SubmitOutcome {
+        let Some(dir) = self.resolve_checkout_dir(&target.task_id) else {
             return SubmitOutcome::ConfirmedAbsent {
                 http_status: 400,
                 retry_after_ms: None,
             };
-        }
-        match self.run_cli(
+        };
+        let disk_sha = match verify_or_stage_checkout_proof(&dir, target) {
+            Ok(sha) => sha,
+            Err(status) => {
+                return SubmitOutcome::ConfirmedAbsent {
+                    http_status: status,
+                    retry_after_ms: None,
+                };
+            }
+        };
+        match self.run_cli_blocking(
             &dir,
             &[
                 "submit",
@@ -573,19 +836,32 @@ impl GatewayBridge for GoldbachCliBridge {
                 "--harness",
                 &target.harness,
             ],
-            Duration::from_secs(300),
+            self.submit_timeout,
+            MAX_API_RESPONSE_BYTES,
         ) {
             Ok(bytes) => {
                 let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
                     return SubmitOutcome::OutcomeUnknown;
                 };
+                if v["verdict"].as_str() == Some("REJECTED") {
+                    return SubmitOutcome::OutcomeUnknown;
+                }
                 if let Some(id) = v["submission_id"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let reported_sha = v["source_sha256"]
+                        .as_str()
+                        .or_else(|| v["content_sha256"].as_str())
+                        .map(str::to_string)
+                        .unwrap_or(disk_sha);
+                    let version = v["version"]
+                        .as_u64()
+                        .filter(|&ver| ver > 0)
+                        .or_else(|| (target.merge_version > 0).then_some(target.merge_version));
                     SubmitOutcome::Accepted {
                         receipt_id: id.to_string(),
-                        source_sha256: target.source_sha256.clone(),
-                        run_id: v["run_id"].as_u64(),
-                        version: v["version"].as_u64(),
-                        total_points: v["points"].as_f64(),
+                        source_sha256: reported_sha,
+                        run_id: v["run_id"].as_u64().filter(|&r| r > 0),
+                        version,
+                        total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p >= 0.0),
                     }
                 } else {
                     SubmitOutcome::OutcomeUnknown
@@ -595,27 +871,89 @@ impl GatewayBridge for GoldbachCliBridge {
         }
     }
 
-    fn query_status(&self, target: &DispatchTarget) -> QueryStatusOutcome {
-        let dir = self.state_dir.join(&target.task_id);
-        if !dir.is_dir() {
-            return QueryStatusOutcome::NotFound;
-        }
-        let Ok(bytes) = self.run_cli(&dir, &["status", "--json"], Duration::from_secs(30)) else {
+    fn query_status_blocking(&self, target: &DispatchTarget) -> QueryStatusOutcome {
+        let Some(dir) = self.resolve_checkout_dir(&target.task_id) else {
+            // Unmounted / missing / invalid checkout directory MUST NOT return
+            // `NotFound`, which would authorize a duplicate submission retry.
+            return QueryStatusOutcome::Unavailable;
+        };
+        let Ok(bytes) = self.run_cli_blocking(
+            &dir,
+            &["status", "--json"],
+            self.status_timeout,
+            MAX_API_RESPONSE_BYTES,
+        ) else {
             return QueryStatusOutcome::Unavailable;
         };
         let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
             return QueryStatusOutcome::Unavailable;
         };
-        match v["submission_id"].as_str().filter(|s| !s.trim().is_empty()) {
-            Some(id) => QueryStatusOutcome::Found {
-                receipt_id: id.to_string(),
-                source_sha256: target.source_sha256.clone(),
-                run_id: v["run_id"].as_u64(),
-                version: v["version"].as_u64(),
-                total_points: v["points"].as_f64(),
-            },
+        let submission_id = v["submission_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match submission_id {
+            Some(id) => {
+                if v["verdict"].as_str() != Some("ACCEPTED") {
+                    return QueryStatusOutcome::Unavailable;
+                }
+                let Some(observed_sha) = v["source_sha256"]
+                    .as_str()
+                    .or_else(|| v["content_sha256"].as_str())
+                    .map(str::to_string)
+                    .or_else(|| hash_checkout_proof(&dir))
+                else {
+                    return QueryStatusOutcome::Unavailable;
+                };
+                let version = v["version"]
+                    .as_u64()
+                    .filter(|&ver| ver > 0)
+                    .or_else(|| (target.merge_version > 0).then_some(target.merge_version));
+                QueryStatusOutcome::Found {
+                    receipt_id: id.to_string(),
+                    source_sha256: observed_sha,
+                    run_id: v["run_id"].as_u64().filter(|&r| r > 0),
+                    version,
+                    total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p >= 0.0),
+                }
+            }
             None if v["state"].as_str() == Some("working") => QueryStatusOutcome::NotFound,
             None => QueryStatusOutcome::Unavailable,
         }
+    }
+}
+
+impl GatewayBridge for GoldbachCliBridge {
+    fn read_catalogue<'a>(
+        &'a self,
+        problem: &'a str,
+    ) -> BoxFuture<'a, Result<CatalogueBundle, TransportError>> {
+        let this = self.clone();
+        let problem = problem.to_string();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || this.read_catalogue_blocking(&problem))
+                .await
+                .map_err(|_| TransportError::Command("blocking task panicked"))?
+        })
+    }
+
+    fn submit<'a>(&'a self, target: &'a DispatchTarget) -> BoxFuture<'a, SubmitOutcome> {
+        let this = self.clone();
+        let target = target.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || this.submit_blocking(&target))
+                .await
+                .unwrap_or(SubmitOutcome::OutcomeUnknown)
+        })
+    }
+
+    fn query_status<'a>(&'a self, target: &'a DispatchTarget) -> BoxFuture<'a, QueryStatusOutcome> {
+        let this = self.clone();
+        let target = target.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || this.query_status_blocking(&target))
+                .await
+                .unwrap_or(QueryStatusOutcome::Unavailable)
+        })
     }
 }
