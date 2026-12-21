@@ -23,8 +23,9 @@ use pm_goldbach_adapter::{
         apply_report_result, sign_headers, ReportOutcome, Roster, DISTRIBUTIONS_PATH,
     },
     http_client::{
-        BoxFuture, CatalogueBundle, DispatchTarget, GatewayBridge, ProofMeshHostClient,
-        QueryStatusOutcome, SubmitOutcome, TransportError,
+        parse_cli_rate_limit_hint, parse_retry_after_secs, BoxFuture, CatalogueBundle,
+        DispatchTarget, GatewayBridge, ProofMeshHostClient, QueryStatusOutcome, SubmitOutcome,
+        TransportError,
     },
     problem_pass::StagedProblemPass,
     runtime::AdapterRuntime,
@@ -77,6 +78,61 @@ async fn spawn_router(app: Router) -> (String, oneshot::Sender<()>) {
             .unwrap();
     });
     (format!("http://{addr}"), tx)
+}
+
+#[test]
+fn retry_after_preserves_dates_and_rejects_malformed_deltas() {
+    for (raw, expected) in [
+        ("0", 1.0),
+        ("+45", 45.0),
+        ("000000000000000000000000007", 7.0),
+        ("3601", 3600.0),
+        ("18446744073709551615", 3600.0),
+        ("Thu, 01 Jan 1970 00:02:30 GMT", 120.0),
+        ("", 60.0),
+        ("18446744073709551616oops", 60.0),
+        (" 18446744073709551616 ", 3600.0),
+    ] {
+        assert_eq!(parse_retry_after_secs(raw, 30.0), expected, "{raw:?}");
+    }
+}
+
+#[test]
+fn retry_after_cli_caps_overflowing_digits() {
+    assert_eq!(parse_cli_rate_limit_hint(b"429 Retry in 45s"), Some(45.0));
+    assert_eq!(
+        parse_cli_rate_limit_hint(b"429 Retry-After: unknown"),
+        Some(60.0)
+    );
+    assert_eq!(
+        parse_cli_rate_limit_hint(b"429 Retry-After: 18446744073709551616"),
+        Some(3600.0)
+    );
+}
+
+#[tokio::test]
+async fn retry_after_caps_overflowing_host_header() {
+    let app = Router::new().route(
+        "/api/v4/projects/demo",
+        get(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "18446744073709551616")],
+            )
+        }),
+    );
+    let (url, _shutdown) = spawn_router(app).await;
+    let client = ProofMeshHostClient::new(Url::parse(&url).unwrap(), None).unwrap();
+    let err = client.get_project("demo").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TransportError::RateLimited {
+                retry_after_secs: 3600.0
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 fn check_host_bearer(headers: &HeaderMap, state: &mut MockHostState) -> bool {

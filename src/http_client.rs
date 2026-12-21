@@ -95,11 +95,22 @@ async fn read_body_capped(
     Ok(buf)
 }
 
+fn parse_delay_seconds(raw: &str) -> Option<f64> {
+    match raw.parse::<u64>() {
+        Ok(seconds) => Some((seconds.max(1) as f64).min(MAX_RETRY_AFTER_SECS)),
+        // A decimal delay can exceed u64. Check the entire token for trailing junk.
+        Err(_) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(MAX_RETRY_AFTER_SECS)
+        }
+        Err(_) => None,
+    }
+}
+
 /// Parse `Retry-After` (delta seconds or HTTP-date) clamped to `[1, 3600]` secs.
 pub fn parse_retry_after_secs(raw: &str, now_secs: f64) -> f64 {
     let raw = raw.trim();
-    if let Ok(seconds) = raw.parse::<u64>() {
-        return (seconds.max(1) as f64).min(MAX_RETRY_AFTER_SECS);
+    if let Some(seconds) = parse_delay_seconds(raw) {
+        return seconds;
     }
     httpdate::parse_http_date(raw)
         .ok()
@@ -488,10 +499,7 @@ pub fn parse_cli_rate_limit_hint(stderr: &[u8]) -> Option<f64> {
                 .skip_while(|c| !c.is_ascii_digit())
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
-            if let Ok(seconds) = digits.parse::<u64>() {
-                return Some((seconds.clamp(1, 3600)) as f64);
-            }
-            return Some(60.0);
+            return Some(parse_delay_seconds(&digits).unwrap_or(60.0));
         }
     }
     Some(60.0)
