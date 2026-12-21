@@ -1,0 +1,1425 @@
+//! End-to-end cutover, crash-recovery, settlement/reversal (#949), and HTTP
+//! security tests for `pm-goldbach-adapter`.
+//!
+//! All HTTP mocks implement ONLY real upstream contracts:
+//! - ProofMesh Host: `/api/v4/projects/{project}`, `/work`, `/deliveries`,
+//!   `/deliveries/{delivery}`, plus optional explicit settlement sink.
+//! - Goldbach site: `/api/task?lemma=...` and HMAC-SHA256 signed
+//!   `/api/internal/proofmesh/distributions`.
+
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use pm_goldbach_adapter::{
+    adapter::{GatewayFact, SubmissionStatus},
+    config::RuntimeConfig,
+    cutover_store::StoreError,
+    goldbach_report::{
+        apply_report_result, sign_headers, ReportOutcome, Roster, DISTRIBUTIONS_PATH,
+    },
+    http_client::{
+        parse_cli_rate_limit_hint, parse_retry_after_secs, BoxFuture, CatalogueBundle,
+        DispatchTarget, GatewayBridge, ProofMeshHostClient, QueryStatusOutcome, SubmitOutcome,
+        TransportError,
+    },
+    problem_pass::StagedProblemPass,
+    runtime::AdapterRuntime,
+    task_breaker::TaskFailureFacts,
+};
+use reqwest::Url;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use tokio::sync::oneshot;
+
+const HOST_TOKEN: &str = "pmt_host_only_secret_token_123456";
+const REPORT_SECRET: &[u8] = b"hmac_distribution_secret_123456";
+const SIGNER_UID: u64 = 9001;
+const DELIVERY_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#[derive(Default)]
+struct MockHostState {
+    works: Vec<Value>,
+    deliveries: Vec<Value>,
+    settlement_events: Vec<Value>,
+    saw_bad_auth: bool,
+}
+
+#[derive(Default)]
+struct MockGoldbachState {
+    verdict_status: String,
+    awards: Vec<(u64, u64)>,
+    distribution_calls: usize,
+    force_429: bool,
+    force_oversized: bool,
+    force_redirect: bool,
+    saw_host_token_leak: bool,
+    saw_invalid_hmac: bool,
+}
+
+async fn spawn_router(app: Router) -> (String, oneshot::Sender<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    (format!("http://{addr}"), tx)
+}
+
+#[test]
+fn retry_after_preserves_dates_and_rejects_malformed_deltas() {
+    for (raw, expected) in [
+        ("0", 1.0),
+        ("+45", 45.0),
+        ("000000000000000000000000007", 7.0),
+        ("3601", 3600.0),
+        ("18446744073709551615", 3600.0),
+        ("Thu, 01 Jan 1970 00:02:30 GMT", 120.0),
+        ("", 60.0),
+        ("18446744073709551616oops", 60.0),
+        (" 18446744073709551616 ", 3600.0),
+    ] {
+        assert_eq!(parse_retry_after_secs(raw, 30.0), expected, "{raw:?}");
+    }
+}
+
+#[test]
+fn retry_after_cli_caps_overflowing_digits() {
+    assert_eq!(parse_cli_rate_limit_hint(b"429 Retry in 45s"), Some(45.0));
+    assert_eq!(
+        parse_cli_rate_limit_hint(b"429 Retry-After: unknown"),
+        Some(60.0)
+    );
+    assert_eq!(
+        parse_cli_rate_limit_hint(b"429 Retry-After: 18446744073709551616"),
+        Some(3600.0)
+    );
+}
+
+#[tokio::test]
+async fn retry_after_caps_overflowing_host_header() {
+    let app = Router::new().route(
+        "/api/v4/projects/demo",
+        get(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "18446744073709551616")],
+            )
+        }),
+    );
+    let (url, _shutdown) = spawn_router(app).await;
+    let client = ProofMeshHostClient::new(Url::parse(&url).unwrap(), None).unwrap();
+    let err = client.get_project("demo").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TransportError::RateLimited {
+                retry_after_secs: 3600.0
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+fn check_host_bearer(headers: &HeaderMap, state: &mut MockHostState) -> bool {
+    let ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        == Some(&format!("Bearer {HOST_TOKEN}"));
+    if !ok {
+        state.saw_bad_auth = true;
+    }
+    ok
+}
+
+fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
+    Router::new()
+        .route(
+            "/api/v4/projects/{project}",
+            get(
+                |State(st): State<Arc<Mutex<MockHostState>>>,
+                 headers: HeaderMap,
+                 Path(project): Path<String>| async move {
+                    let mut guard = st.lock().unwrap();
+                    if !check_host_bearer(&headers, &mut guard) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    Json(json!({
+                        "project_id": project,
+                        "title": "Goldbach",
+                        "visibility": "private",
+                        "benches": []
+                    }))
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v4/projects/{project}/work",
+            get(
+                |State(st): State<Arc<Mutex<MockHostState>>>, headers: HeaderMap| async move {
+                    let mut guard = st.lock().unwrap();
+                    if !check_host_bearer(&headers, &mut guard) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    Json(json!({"items": guard.works})).into_response()
+                },
+            )
+            .post(
+                |State(st): State<Arc<Mutex<MockHostState>>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let mut guard = st.lock().unwrap();
+                    if !check_host_bearer(&headers, &mut guard) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let mut work = body.clone();
+                    work["project_id"] = json!("goldbach");
+                    work["work_version"] = json!(1);
+                    work["lease_epoch"] = json!(0);
+                    work["enabled"] = json!(true);
+                    work["status"] = json!("ACCEPTED");
+                    work["claimable"] = json!(false);
+                    work["verification_status"] = json!("unverified");
+                    guard.works.push(work);
+                    Json(json!({"ok": true, "work_id": body["work_id"]})).into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v4/projects/{project}/deliveries",
+            get(
+                |State(st): State<Arc<Mutex<MockHostState>>>, headers: HeaderMap| async move {
+                    let mut guard = st.lock().unwrap();
+                    if !check_host_bearer(&headers, &mut guard) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    Json(json!({"items": guard.deliveries})).into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v4/projects/{project}/deliveries/{delivery}",
+            get(
+                |State(st): State<Arc<Mutex<MockHostState>>>,
+                 headers: HeaderMap,
+                 Path((_project, delivery)): Path<(String, String)>| async move {
+                    let mut guard = st.lock().unwrap();
+                    if !check_host_bearer(&headers, &mut guard) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    match guard
+                        .deliveries
+                        .iter()
+                        .find(|d| d["delivery_id"].as_str() == Some(delivery.as_str()))
+                        .cloned()
+                    {
+                        Some(d) => Json(d).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v4/projects/{project}/settlements",
+            post(
+                |State(st): State<Arc<Mutex<MockHostState>>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let mut guard = st.lock().unwrap();
+                    if !check_host_bearer(&headers, &mut guard) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    guard.settlement_events.push(body);
+                    Json(json!({"ok": true})).into_response()
+                },
+            ),
+        )
+        .with_state(state)
+}
+
+fn mock_goldbach_router(state: Arc<Mutex<MockGoldbachState>>) -> Router {
+    Router::new()
+        .route(
+            "/api/task",
+            get(
+                |State(st): State<Arc<Mutex<MockGoldbachState>>>,
+                 headers: HeaderMap,
+                 Query(params): Query<HashMap<String, String>>| async move {
+                    let mut guard = st.lock().unwrap();
+                    if headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.contains(HOST_TOKEN))
+                    {
+                        guard.saw_host_token_leak = true;
+                    }
+                    if guard.force_redirect {
+                        return Redirect::temporary("http://127.0.0.1/redirected").into_response();
+                    }
+                    let lemma = params.get("lemma").cloned().unwrap_or_default();
+                    let status = if lemma == "L-retired-gap" {
+                        "proved"
+                    } else if lemma == "L-grace-gap" {
+                        "grace_period"
+                    } else {
+                        "open"
+                    };
+                    Json(json!({
+                        "id": lemma,
+                        "status": status,
+                        "proved": status == "proved",
+                        "grace_period": status == "grace_period",
+                        "module": "Conjectures.Goldbach.EvenPrime",
+                        "file": "lean/Conjectures/Goldbach/EvenPrime.lean",
+                        "statement": "True",
+                        "imports": ["Mathlib"]
+                    }))
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            DISTRIBUTIONS_PATH,
+            post(
+                |State(st): State<Arc<Mutex<MockGoldbachState>>>,
+                 headers: HeaderMap,
+                 body: Bytes| async move {
+                    let mut guard = st.lock().unwrap();
+                    if headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.contains(HOST_TOKEN))
+                    {
+                        guard.saw_host_token_leak = true;
+                    }
+                    if guard.force_redirect {
+                        return Redirect::temporary("http://127.0.0.1/redirected").into_response();
+                    }
+                    if guard.force_429 {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [(header::RETRY_AFTER, "30")],
+                            Json(json!({"error": "rate_limited"})),
+                        )
+                            .into_response();
+                    }
+                    if guard.force_oversized {
+                        let big = "x".repeat(70 * 1024);
+                        return (StatusCode::OK, big).into_response();
+                    }
+
+                    // Verify upstream X-PM-Uid / X-PM-Time / X-PM-Signature HMAC-SHA256.
+                    let uid = headers
+                        .get("x-pm-uid")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let time_str = headers
+                        .get("x-pm-time")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let sig = headers
+                        .get("x-pm-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let body_str = std::str::from_utf8(&body).unwrap_or("");
+                    let expected = time_str.parse::<u64>().ok().map(|t| {
+                        sign_headers(REPORT_SECRET, "POST", DISTRIBUTIONS_PATH, t, body_str)
+                    });
+                    if uid != SIGNER_UID.to_string()
+                        || expected.as_ref().map(|(_, s)| s.as_str()) != Some(sig)
+                    {
+                        guard.saw_invalid_hmac = true;
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    guard.distribution_calls += 1;
+
+                    let response: Response = match guard.verdict_status.as_str() {
+                        "posted" => {
+                            let awards: Vec<Value> = guard
+                                .awards
+                                .iter()
+                                .map(|(u, p)| json!({"uid": u, "points": p}))
+                                .collect();
+                            Json(json!({"status": "posted", "awards": awards})).into_response()
+                        }
+                        "reversed" => Json(json!({"status": "reversed"})).into_response(),
+                        "no_credit" => {
+                            Json(json!({"status": "no_credit", "awards": []})).into_response()
+                        }
+                        _ => Json(json!({"status": "pending"})).into_response(),
+                    };
+                    response
+                },
+            ),
+        )
+        .with_state(state)
+}
+
+struct MockGatewayBridge {
+    submit_mode: Mutex<SubmitOutcome>,
+    query_mode: Mutex<QueryStatusOutcome>,
+    submit_calls: AtomicUsize,
+    query_calls: AtomicUsize,
+}
+
+impl MockGatewayBridge {
+    fn new(submit_mode: SubmitOutcome, query_mode: QueryStatusOutcome) -> Self {
+        Self {
+            submit_mode: Mutex::new(submit_mode),
+            query_mode: Mutex::new(query_mode),
+            submit_calls: AtomicUsize::new(0),
+            query_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl GatewayBridge for MockGatewayBridge {
+    fn read_catalogue<'a>(
+        &'a self,
+        _problem: &'a str,
+    ) -> BoxFuture<'a, Result<CatalogueBundle, TransportError>> {
+        Box::pin(async {
+            let rev = "0123456789abcdef0123456789abcdef01234567";
+            let row = json!({
+                "id": "L-even-prime",
+                "status": "open",
+                "points": 5,
+                "readiness": "ready"
+            });
+            let manifest = json!({
+                "catalogue_revision": rev,
+                "gaps": [row.clone()]
+            });
+            let registry = json!({
+                "catalogue_revision": rev,
+                "gaps": []
+            });
+            Ok((manifest, registry, vec![row]))
+        })
+    }
+
+    fn submit<'a>(&'a self, _target: &'a DispatchTarget) -> BoxFuture<'a, SubmitOutcome> {
+        Box::pin(async {
+            self.submit_calls.fetch_add(1, Ordering::SeqCst);
+            self.submit_mode.lock().unwrap().clone()
+        })
+    }
+
+    fn query_status<'a>(
+        &'a self,
+        _target: &'a DispatchTarget,
+    ) -> BoxFuture<'a, QueryStatusOutcome> {
+        Box::pin(async {
+            self.query_calls.fetch_add(1, Ordering::SeqCst);
+            self.query_mode.lock().unwrap().clone()
+        })
+    }
+}
+
+fn test_config(db_path: std::path::PathBuf, host_url: &str, site_url: &str) -> RuntimeConfig {
+    RuntimeConfig {
+        db_path,
+        proofmesh_base_url: Url::parse(host_url).unwrap(),
+        proofmesh_token: Some(HOST_TOKEN.into()),
+        settlement_sink_url: Some(
+            Url::parse(&format!("{host_url}/api/v4/projects/goldbach/settlements")).unwrap(),
+        ),
+        goldbach_site: Url::parse(site_url).unwrap(),
+        goldbach_token: None, // Explicitly unset: must NOT receive HOST_TOKEN!
+        goldbach_cli: None,
+        gateway_state_dir: None,
+        report_secret: Some(REPORT_SECRET.to_vec()),
+        report_signer_uid: Some(SIGNER_UID),
+        project_id: "goldbach".into(),
+        bench_id: "lean4".into(),
+        manifest_version: "0.1.0".into(),
+        work_kind: "theorem".into(),
+        desk: "D1".into(),
+        writer_id: "adapter-1".into(),
+        writer_epoch: 1,
+        full_sync_interval_secs: 300.,
+        priority_sync_interval_secs: 15.,
+        import_max: 25,
+        import_min_points: 1,
+        daemon_interval_secs: 15,
+        congestion_threshold_secs: 60.,
+        breaker_false_threshold: 10,
+        breaker_lease_threshold: 5,
+        breaker_auto_pause: true,
+    }
+}
+
+#[tokio::test]
+async fn full_cutover_sync_dispatch_posted_reversed_corrected_and_host_push() {
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState {
+        verdict_status: "posted".into(),
+        awards: vec![(101, 3), (102, 2)],
+        ..Default::default()
+    }));
+    let (host_url, _host_stop) = spawn_router(mock_host_router(host_state.clone())).await;
+    let (site_url, _site_stop) = spawn_router(mock_goldbach_router(gb_state.clone())).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("adapter.sqlite3");
+    let mut rt = AdapterRuntime::open(test_config(db_path.clone(), &host_url, &site_url)).unwrap();
+
+    // Seed cluster roster (alice=101, bob=102).
+    let roster: Roster = BTreeMap::from([
+        ("alice".into(), (101, "alice-gh".into())),
+        ("bob".into(), (102, "bob-gh".into())),
+    ]);
+    rt.store.save_roster(&roster).unwrap();
+
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::Accepted {
+            receipt_id: "R-1".into(),
+            source_sha256: DELIVERY_SHA.into(),
+            run_id: Some(7),
+            version: Some(1),
+            total_points: Some(5.0),
+        },
+        QueryStatusOutcome::NotFound,
+    );
+
+    // 1. Two-tier sync: Full at 1000 imports `L-even-prime` via `POST /api/v4/projects/goldbach/work`,
+    //    Priority runs at 1005 (does not duplicate work), then Idle at 1010!
+    let sync1 = rt.sync_tick(&bridge, 1000.0).await.unwrap();
+    assert_eq!(sync1["tier"], "full");
+    assert_eq!(sync1["imported"], 1);
+    assert_eq!(host_state.lock().unwrap().works.len(), 1);
+    assert_eq!(
+        host_state.lock().unwrap().works[0]["work_id"],
+        "L-even-prime"
+    );
+
+    let sync2 = rt.sync_tick(&bridge, 1005.0).await.unwrap();
+    assert_eq!(sync2["tier"], "priority");
+    assert_eq!(host_state.lock().unwrap().works.len(), 1);
+
+    let sync3 = rt.sync_tick(&bridge, 1010.0).await.unwrap();
+    assert_eq!(sync3["state"], "idle");
+
+    // 2. Host records an accepted `l2_merged` delivery using real `pm-data` schema (`review_status`).
+    host_state.lock().unwrap().deliveries.push(json!({
+        "project_id": "goldbach",
+        "delivery_id": "del-1",
+        "work_id": "L-even-prime",
+        "version": 1,
+        "bench_id": "lean4",
+        "manifest_version": "0.1.0",
+        "kind": "theorem",
+        "author_id": "alice",
+        "review_status": "accepted",
+        "evidence_level": "l2_merged",
+        "content_sha256": DELIVERY_SHA,
+        "is_current": true,
+        "verification_status": "unverified",
+        "content": "theorem even_prime : True := True.intro"
+    }));
+    let ingest = rt.ingest_deliveries_tick(2_000).await.unwrap();
+    assert_eq!(ingest["ingested"], 1);
+    assert_eq!(ingest["rechecked"], 1);
+
+    // Re-polling the exact same delivery list on a later tick must deduplicate cleanly
+    // without EventIdConflict (stable event position stored in SQLite).
+    let ingest_replay = rt.ingest_deliveries_tick(2_500).await.unwrap();
+    assert_eq!(ingest_replay["ingested"], 0);
+    assert_eq!(ingest_replay["rechecked"], 0);
+
+    // 3. Reconcile & dispatch submits once with persist-before-send and stages pass.
+    let dispatch = rt
+        .reconcile_and_dispatch_tick(&bridge, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(dispatch["sent"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    assert!(rt.store.load_staged_pass("D1", "R-1").unwrap().is_some());
+
+    // 4. First settlement (`posted`): exact `{desk}:{submission_id}:settle:{member}` keys!
+    let settle1 = rt.settle_tick(&[], 1100.0).await.unwrap();
+    assert_eq!(settle1["applied"], 1);
+    assert_eq!(settle1["host_events_pushed"], 2);
+    let events1 = rt.store.list_ledger_events().unwrap();
+    assert_eq!(events1.len(), 2);
+    assert!(events1
+        .iter()
+        .any(|e| e.idempotency_key == "D1:R-1:settle:alice" && (e.points - 3.0).abs() < 1e-9));
+    assert!(events1
+        .iter()
+        .any(|e| e.idempotency_key == "D1:R-1:settle:bob" && (e.points - 2.0).abs() < 1e-9));
+    assert!(events1.iter().all(|e| e.host_pushed_at.is_some()));
+
+    // Finalized batch is NOT re-polled on normal settle ticks.
+    let calls_before = gb_state.lock().unwrap().distribution_calls;
+    let settle_noop = rt.settle_tick(&[], 1110.0).await.unwrap();
+    assert_eq!(settle_noop["applied"], 0);
+    assert_eq!(gb_state.lock().unwrap().distribution_calls, calls_before);
+
+    // 5. Unbind `alice` from live roster, then Goldbach site reverses `R-1`.
+    // Frozen UID attribution must preserve `alice`!
+    rt.store
+        .save_roster(&BTreeMap::from([("bob".into(), (102, "bob-gh".into()))]))
+        .unwrap();
+    gb_state.lock().unwrap().verdict_status = "reversed".into();
+
+    let settle_rev = rt.settle_tick(&[("D1", "R-1")], 1200.0).await.unwrap();
+    assert_eq!(settle_rev["reversed"], 1);
+    assert_eq!(settle_rev["host_events_pushed"], 2);
+
+    let events2 = rt.store.list_ledger_events().unwrap();
+    assert_eq!(events2.len(), 4);
+    let reversals: Vec<_> = events2.iter().filter(|e| e.source == "reversal").collect();
+    assert_eq!(reversals.len(), 2);
+    for rev in &reversals {
+        let orig_id = rev.reversal_of.as_ref().unwrap();
+        assert_eq!(rev.idempotency_key, format!("reversal:{orig_id}"));
+    }
+    let balances_after_rev = rt.store.member_balances().unwrap();
+    assert!(balances_after_rev["alice"].abs() < 1e-9);
+    assert!(balances_after_rev["bob"].abs() < 1e-9);
+
+    // 6. Corrected `posted` after `reversed` allocates `:g2` (even with `alice` unbound!).
+    {
+        let mut g = gb_state.lock().unwrap();
+        g.verdict_status = "posted".into();
+        g.awards = vec![(101, 4), (102, 1)];
+    }
+    let settle_g2 = rt.settle_tick(&[("D1", "R-1")], 1300.0).await.unwrap();
+    assert_eq!(settle_g2["applied"], 1);
+    assert_eq!(settle_g2["host_events_pushed"], 2);
+    let events3 = rt.store.list_ledger_events().unwrap();
+    assert!(events3
+        .iter()
+        .any(|e| e.idempotency_key == "D1:R-1:settle:alice:g2" && (e.points - 4.0).abs() < 1e-9));
+    assert!(events3
+        .iter()
+        .any(|e| e.idempotency_key == "D1:R-1:settle:bob:g2" && (e.points - 1.0).abs() < 1e-9));
+
+    // Second reversal + second correction allocates `:g3` (no collision with `:g2`!).
+    gb_state.lock().unwrap().verdict_status = "reversed".into();
+    assert_eq!(
+        rt.settle_tick(&[("D1", "R-1")], 1400.0).await.unwrap()["reversed"],
+        1
+    );
+    {
+        let mut g = gb_state.lock().unwrap();
+        g.verdict_status = "posted".into();
+        g.awards = vec![(101, 5), (102, 0)];
+    }
+    assert_eq!(
+        rt.settle_tick(&[("D1", "R-1")], 1500.0).await.unwrap()["applied"],
+        1
+    );
+    let events4 = rt.store.list_ledger_events().unwrap();
+    assert!(events4
+        .iter()
+        .any(|e| e.idempotency_key == "D1:R-1:settle:alice:g3" && (e.points - 5.0).abs() < 1e-9));
+    let final_balances = rt.store.member_balances().unwrap();
+    assert!((final_balances["alice"] - 5.0).abs() < 1e-9);
+    assert!(final_balances["bob"].abs() < 1e-9);
+
+    // 7. Desk isolation: `(D2, R-1)` is completely isolated from `(D1, R-1)`.
+    let d2_roster: Roster = BTreeMap::from([("carol".into(), (101, "carol-gh".into()))]);
+    let d2_pass = StagedProblemPass {
+        receipt_key: "R-1".into(),
+        task_id: "L-even-prime".into(),
+        desk: Some("D2".into()),
+        ratio_vector: BTreeMap::from([("carol".into(), 1.0)]),
+        captured_at: 1500.0,
+        frozen_request_body: Some(r#"{"members":[{"uid":101}]}"#.into()),
+        frozen_uid_members: Some(vec![(101, "carol".into())]),
+        ..Default::default()
+    };
+    rt.store.stage_pass(&d2_pass, 1500.0).unwrap();
+    apply_report_result(
+        &rt.store,
+        "D2",
+        "R-1",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 9)],
+        },
+        &d2_roster,
+        1510.0,
+    )
+    .unwrap();
+    let d2_events = rt.store.list_ledger_events().unwrap();
+    assert!(d2_events
+        .iter()
+        .any(|e| e.idempotency_key == "D2:R-1:settle:carol" && (e.points - 9.0).abs() < 1e-9));
+
+    // Security assertions: no token leaked to Goldbach site, all HMACs valid, all Host auth valid.
+    assert!(!gb_state.lock().unwrap().saw_host_token_leak);
+    assert!(!gb_state.lock().unwrap().saw_invalid_hmac);
+    assert!(!host_state.lock().unwrap().saw_bad_auth);
+    assert_eq!(host_state.lock().unwrap().settlement_events.len(), 10);
+}
+
+#[tokio::test]
+async fn crash_recovery_reconciles_dispatching_and_never_blind_retries() {
+    let host_state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![json!({
+            "project_id": "goldbach",
+            "delivery_id": "del-crash",
+            "work_id": "L-crash-gap",
+            "version": 1,
+            "bench_id": "lean4",
+            "manifest_version": "0.1.0",
+            "kind": "theorem",
+            "author_id": "alice",
+            "review_status": "accepted",
+            "evidence_level": "l2_merged",
+            "content_sha256": DELIVERY_SHA,
+            "is_current": true,
+            "verification_status": "unverified",
+            "content": "theorem crash_gap : True := True.intro"
+        })],
+        ..Default::default()
+    }));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState::default()));
+    let (host_url, _h) = spawn_router(mock_host_router(host_state)).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("crash.sqlite3");
+
+    // Run 1: ingest, recheck, and submit returning OutcomeUnknown (ambiguous timeout).
+    let mut rt1 = AdapterRuntime::open(test_config(db_path.clone(), &host_url, &site_url)).unwrap();
+    rt1.ingest_deliveries_tick(1_000).await.unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Unavailable,
+    );
+    let r1 = rt1
+        .reconcile_and_dispatch_tick(&bridge, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(r1["uncertain"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+
+    // Run 2 (still unavailable): MUST query status and NEVER re-POST!
+    let r2 = rt1
+        .reconcile_and_dispatch_tick(&bridge, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(r2["uncertain"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 1);
+
+    // Simulate SIGKILL mid-dispatch by restarting a brand-new AdapterRuntime from disk
+    // while gateway now reports the receipt was actually registered remotely.
+    drop(rt1);
+    *bridge.query_mode.lock().unwrap() = QueryStatusOutcome::Found {
+        receipt_id: "R-recovered".into(),
+        source_sha256: DELIVERY_SHA.into(),
+        run_id: Some(9),
+        version: Some(1),
+        total_points: Some(3.0),
+    };
+    let mut rt2 = AdapterRuntime::open(test_config(db_path.clone(), &host_url, &site_url)).unwrap();
+    let r3 = rt2
+        .reconcile_and_dispatch_tick(&bridge, 4_000)
+        .await
+        .unwrap();
+    assert_eq!(r3["reconciled"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1); // ZERO double submission!
+    assert!(rt2
+        .store
+        .load_staged_pass("D1", "R-recovered")
+        .unwrap()
+        .is_some());
+
+    // Also verify a raw `Dispatching` row left on disk after SIGKILL recovers cleanly.
+    let sub_key = rt2.adapter.submissions.keys().next().unwrap().clone();
+    assert_eq!(
+        rt2.adapter.submissions[&sub_key].status,
+        SubmissionStatus::Reconciled
+    );
+}
+
+#[tokio::test]
+async fn dispatching_crash_without_outcome_recovers_on_restart() {
+    let host_state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![json!({
+            "project_id": "goldbach",
+            "delivery_id": "del-mid",
+            "work_id": "L-mid-crash",
+            "version": 1,
+            "bench_id": "lean4",
+            "manifest_version": "0.1.0",
+            "kind": "theorem",
+            "author_id": "alice",
+            "review_status": "accepted",
+            "evidence_level": "l2_merged",
+            "content_sha256": DELIVERY_SHA,
+            "is_current": true,
+            "verification_status": "unverified",
+            "content": "theorem mid : True := True.intro"
+        })],
+        ..Default::default()
+    }));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState::default()));
+    let (host_url, _h) = spawn_router(mock_host_router(host_state)).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("midcrash.sqlite3");
+
+    let mut rt1 = AdapterRuntime::open(test_config(db_path.clone(), &host_url, &site_url)).unwrap();
+    let t0 = rt1.adapter.updated_at_ms + 1_000;
+    rt1.ingest_deliveries_tick(t0).await.unwrap();
+    let key = rt1.adapter.submissions.keys().next().unwrap().clone();
+    rt1.adapter
+        .record_fact(
+            &rt1.writer,
+            GatewayFact::DispatchStarted { key: key.clone() },
+            t0 + 1_000,
+        )
+        .unwrap();
+    rt1.adapter.persist(&rt1.writer, &db_path).unwrap();
+    // Process dies here while status == Dispatching and official_receipt == None!
+    drop(rt1);
+
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Found {
+            receipt_id: "R-mid".into(),
+            source_sha256: DELIVERY_SHA.into(),
+            run_id: Some(1),
+            version: Some(1),
+            total_points: Some(2.0),
+        },
+    );
+    let mut rt2 = AdapterRuntime::open(test_config(db_path, &host_url, &site_url)).unwrap();
+    let res = rt2
+        .reconcile_and_dispatch_tick(&bridge, t0 + 2_000)
+        .await
+        .unwrap();
+    assert_eq!(res["reconciled"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rt2.adapter.submissions[&key].status,
+        SubmissionStatus::Reconciled
+    );
+}
+
+#[test]
+fn settlement_rejects_invalid_desk_missing_uid_nocredit_conflicts_and_mutating_ledger() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = pm_goldbach_adapter::cutover_store::CutoverStore::open(
+        tmp.path().join("settlement.sqlite3"),
+    )
+    .unwrap();
+    let roster: Roster = BTreeMap::from([
+        ("alice".into(), (101, "a".into())),
+        ("bob".into(), (102, "b".into())),
+    ]);
+
+    // 1. Colon in desk is forbidden.
+    assert!(matches!(
+        apply_report_result(
+            &store,
+            "D:1",
+            "R-1",
+            &ReportOutcome::NoCredit,
+            &roster,
+            10.0
+        ),
+        Err(StoreError::Query(_))
+    ));
+
+    // Stage valid batch with frozen body naming both 101 and 102.
+    let pass = StagedProblemPass {
+        receipt_key: "R-1".into(),
+        task_id: "L-a".into(),
+        desk: Some("D1".into()),
+        ratio_vector: BTreeMap::from([("alice".into(), 0.5), ("bob".into(), 0.5)]),
+        captured_at: 1.0,
+        frozen_request_body: Some(r#"{"members":[{"uid":101},{"uid":102}]}"#.into()),
+        frozen_uid_members: Some(vec![(101, "alice".into()), (102, "bob".into())]),
+        ..Default::default()
+    };
+    store.stage_pass(&pass, 1.0).unwrap();
+
+    // 2. Omitting a requested UID is rejected.
+    assert!(matches!(
+        apply_report_result(
+            &store,
+            "D1",
+            "R-1",
+            &ReportOutcome::Posted {
+                awards: vec![(101, 5)]
+            },
+            &roster,
+            10.0
+        ),
+        Err(StoreError::Query(_))
+    ));
+    // 3. Naming an unrequested UID is rejected.
+    assert!(matches!(
+        apply_report_result(
+            &store,
+            "D1",
+            "R-1",
+            &ReportOutcome::Posted {
+                awards: vec![(101, 3), (102, 2), (999, 1)]
+            },
+            &roster,
+            10.0
+        ),
+        Err(StoreError::Query(_))
+    ));
+    // 4. Valid Posted succeeds, then NoCredit replay is rejected.
+    apply_report_result(
+        &store,
+        "D1",
+        "R-1",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 3), (102, 2)],
+        },
+        &roster,
+        10.0,
+    )
+    .unwrap();
+    assert!(matches!(
+        apply_report_result(&store, "D1", "R-1", &ReportOutcome::NoCredit, &roster, 11.0),
+        Err(StoreError::Conflict(_))
+    ));
+
+    // 5. NoCredit batch rejects subsequent Posted or Reversed replay.
+    let pass_nc = StagedProblemPass {
+        receipt_key: "R-nc".into(),
+        task_id: "L-b".into(),
+        desk: Some("D1".into()),
+        ratio_vector: BTreeMap::from([("alice".into(), 1.0)]),
+        captured_at: 2.0,
+        frozen_request_body: Some(r#"{"members":[{"uid":101}]}"#.into()),
+        frozen_uid_members: Some(vec![(101, "alice".into())]),
+        ..Default::default()
+    };
+    store.stage_pass(&pass_nc, 2.0).unwrap();
+    apply_report_result(
+        &store,
+        "D1",
+        "R-nc",
+        &ReportOutcome::NoCredit,
+        &roster,
+        12.0,
+    )
+    .unwrap();
+    assert!(matches!(
+        apply_report_result(
+            &store,
+            "D1",
+            "R-nc",
+            &ReportOutcome::Posted {
+                awards: vec![(101, 1)]
+            },
+            &roster,
+            13.0
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        apply_report_result(
+            &store,
+            "D1",
+            "R-nc",
+            &ReportOutcome::Reversed,
+            &roster,
+            14.0
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+
+    // 6. SQLite trigger enforces append-only score_ledger_events.
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    assert!(conn.execute("DELETE FROM score_ledger_events", []).is_err());
+    assert!(conn
+        .execute("UPDATE score_ledger_events SET points = 999.0", [])
+        .is_err());
+}
+
+#[tokio::test]
+async fn http_guards_cap_oversized_block_redirects_and_honor_429_without_burning_attempts() {
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState {
+        force_429: true,
+        ..Default::default()
+    }));
+    let (host_url, _h) = spawn_router(mock_host_router(host_state)).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state.clone())).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("guards.sqlite3");
+    let mut rt = AdapterRuntime::open(test_config(db_path, &host_url, &site_url)).unwrap();
+    rt.store
+        .save_roster(&BTreeMap::from([("alice".into(), (101, "a".into()))]))
+        .unwrap();
+    let pass = StagedProblemPass {
+        receipt_key: "R-guard".into(),
+        task_id: "L-guard".into(),
+        desk: Some("D1".into()),
+        ratio_vector: BTreeMap::from([("alice".into(), 1.0)]),
+        captured_at: 1.0,
+        gap: Some("L-guard".into()),
+        run_id: Some(1),
+        version: Some(1),
+        total_points: Some(5.0),
+        ..Default::default()
+    };
+    rt.store.stage_pass(&pass, 1.0).unwrap();
+
+    // 429 must NOT burn report_attempts.
+    let r429 = rt.settle_tick(&[], 100.0).await.unwrap();
+    assert_eq!(r429["rate_limited"], true);
+    let after_429 = rt.store.load_staged_pass("D1", "R-guard").unwrap().unwrap();
+    assert_eq!(after_429.report_attempts, 0);
+    // Body was still frozen and persisted BEFORE the first send.
+    assert!(after_429.frozen_request_body.is_some());
+
+    // Oversized response (> 64 KiB) is rejected by streaming cap.
+    {
+        let mut g = gb_state.lock().unwrap();
+        g.force_429 = false;
+        g.force_oversized = true;
+    }
+    let err = rt
+        .site
+        .post_distribution(SIGNER_UID, REPORT_SECRET, 200, "{}")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TransportError::ResponseTooLarge { .. }));
+
+    // Redirect (302) is refused (not followed).
+    {
+        let mut g = gb_state.lock().unwrap();
+        g.force_oversized = false;
+        g.force_redirect = true;
+    }
+    let err = rt.site.fetch_task_detail("L-guard").await.unwrap_err();
+    assert!(matches!(
+        err,
+        TransportError::HttpStatus { status: 307, .. }
+    ));
+}
+
+#[tokio::test]
+async fn congestion_and_breaker_persist_snapshots_to_sqlite() {
+    let host_state = Arc::new(Mutex::new(MockHostState {
+        // Real ProofMesh v4 `/api/v4/projects/{project}/work` schema (no legacy `leaves_total` / `GOLDBACH_PROVED`).
+        works: vec![
+            json!({
+                "project_id": "goldbach",
+                "work_id": "L-stalled",
+                "title": "Goldbach gap L-stalled",
+                "kind": "theorem",
+                "bench_id": "lean4",
+                "manifest_version": "0.1.0",
+                "work_version": 1,
+                "lease_epoch": 0,
+                "enabled": true,
+                "status": "ACCEPTED",
+                "claimable": false,
+                "delivery_id": "del-stalled",
+                "verification_status": "unverified"
+            }),
+            json!({
+                "project_id": "goldbach",
+                "work_id": "L-poison-host",
+                "title": "Goldbach gap L-poison-host",
+                "kind": "theorem",
+                "bench_id": "lean4",
+                "manifest_version": "0.1.0",
+                "work_version": 1,
+                "lease_epoch": 2,
+                "enabled": true,
+                "status": "LEASED",
+                "claimable": false,
+                "delivery_id": null,
+                "verification_status": "unverified"
+            }),
+        ],
+        deliveries: (0..10)
+            .map(|idx| {
+                json!({
+                    "project_id": "goldbach",
+                    "delivery_id": format!("del-bad-{idx}"),
+                    "work_id": "L-poison-host",
+                    "version": idx + 1,
+                    "bench_id": "lean4",
+                    "manifest_version": "0.1.0",
+                    "kind": "theorem",
+                    "author_id": "alice",
+                    "review_status": "needs_revision",
+                    "evidence_level": "l1_draft",
+                    "content_sha256": DELIVERY_SHA,
+                    "is_current": false,
+                    "verification_status": "unverified"
+                })
+            })
+            .collect(),
+        ..Default::default()
+    }));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState::default()));
+    let (host_url, _h) = spawn_router(mock_host_router(host_state)).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("ops.sqlite3");
+    let rt = AdapterRuntime::open(test_config(db_path, &host_url, &site_url)).unwrap();
+
+    let s1 = rt.congestion_tick(100.0).await.unwrap();
+    assert!(s1.records.is_empty());
+    let s2 = rt.congestion_tick(165.0).await.unwrap();
+    assert_eq!(s2.records.len(), 1);
+    assert_eq!(s2.records[0].task_id, "L-stalled");
+    assert_eq!(s2.records[0].recommended_action, "dispatch-goldbach");
+
+    let b_host = rt.breaker_tick_from_host(190.0).await.unwrap();
+    assert_eq!(b_host.alerts, ["L-poison-host"]);
+    assert_eq!(b_host.paused_now, ["L-poison-host"]);
+
+    let b1 = rt
+        .breaker_tick(
+            &[TaskFailureFacts {
+                task_id: "L-poison".into(),
+                false_count: 10,
+                stuck_count: 1,
+                active_leases: 5,
+                reset_through: 0,
+            }],
+            200.0,
+        )
+        .unwrap();
+    assert_eq!(b1.alerts, ["L-poison"]);
+    assert_eq!(b1.paused_now, ["L-poison"]);
+    assert_eq!(rt.store.load_breaker_snapshot().unwrap().records.len(), 1);
+}
+
+#[tokio::test]
+async fn multi_gap_deliveries_at_version_one_do_not_collide_and_require_review_status() {
+    let sha_a = "1111111111111111111111111111111111111111111111111111111111111111";
+    let sha_b = "2222222222222222222222222222222222222222222222222222222222222222";
+    let sha_a_v2 = "3333333333333333333333333333333333333333333333333333333333333333";
+    let host_state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![
+            // Legacy `"status": "accepted"` WITHOUT `"review_status"` must be ignored.
+            json!({
+                "project_id": "goldbach",
+                "delivery_id": "del-legacy-ignored",
+                "work_id": "L-legacy",
+                "version": 1,
+                "status": "accepted",
+                "evidence_level": "l2_merged",
+                "content_sha256": sha_a,
+                "content": "theorem legacy : True := trivial"
+            }),
+            // Two distinct gaps at version=1 in the SAME project must BOTH ingest & recheck cleanly.
+            json!({
+                "project_id": "goldbach",
+                "delivery_id": "del-a-1",
+                "work_id": "L-gap-alpha",
+                "version": 1,
+                "review_status": "accepted",
+                "evidence_level": "l2_merged",
+                "content_sha256": sha_a,
+                "content": "theorem alpha : True := trivial"
+            }),
+            json!({
+                "project_id": "goldbach",
+                "delivery_id": "del-b-1",
+                "work_id": "L-gap-beta",
+                "version": 1,
+                "review_status": "accepted",
+                "evidence_level": "l2_merged",
+                "content_sha256": sha_b,
+                "content": "theorem beta : True := trivial"
+            }),
+        ],
+        ..Default::default()
+    }));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState::default()));
+    let (host_url, _h) = spawn_router(mock_host_router(host_state.clone())).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("multigap.sqlite3");
+    let mut rt = AdapterRuntime::open(test_config(db_path.clone(), &host_url, &site_url)).unwrap();
+
+    let t0 = rt.adapter.updated_at_ms + 1_000;
+    let res = rt.ingest_deliveries_tick(t0).await.unwrap();
+    assert_eq!(res["ingested"], 2);
+    assert_eq!(res["rechecked"], 2);
+    assert_eq!(rt.adapter.submissions.len(), 2);
+    assert!(rt
+        .adapter
+        .submissions
+        .values()
+        .all(|s| s.status == SubmissionStatus::Pending));
+
+    // Version 2 of L-gap-alpha supersedes ONLY L-gap-alpha v1, leaving L-gap-beta Pending!
+    host_state.lock().unwrap().deliveries.push(json!({
+        "project_id": "goldbach",
+        "delivery_id": "del-a-2",
+        "work_id": "L-gap-alpha",
+        "version": 2,
+        "review_status": "accepted",
+        "evidence_level": "l2_merged",
+        "content_sha256": sha_a_v2,
+        "content": "theorem alpha_v2 : True := trivial"
+    }));
+    let res2 = rt.ingest_deliveries_tick(t0 + 1_000).await.unwrap();
+    assert_eq!(res2["ingested"], 1);
+    assert_eq!(res2["rechecked"], 1);
+    let statuses: BTreeMap<String, SubmissionStatus> = rt
+        .adapter
+        .submissions
+        .values()
+        .map(|s| (s.delivery_id.clone(), s.status))
+        .collect();
+    assert_eq!(statuses["del-a-1"], SubmissionStatus::Superseded);
+    assert_eq!(statuses["del-a-2"], SubmissionStatus::Pending);
+    assert_eq!(statuses["del-b-1"], SubmissionStatus::Pending);
+
+    // Self-healing test: even if `ingested_events` is wiped, `event_position` falls back to `receipts`
+    // and re-polling does NOT wedge with EventIdConflict!
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute("DELETE FROM ingested_events", []).unwrap();
+    drop(conn);
+    let mut rt_reloaded = AdapterRuntime::open(test_config(db_path, &host_url, &site_url)).unwrap();
+    let res3 = rt_reloaded
+        .ingest_deliveries_tick(t0 + 2_000)
+        .await
+        .unwrap();
+    assert_eq!(res3["ingested"], 0);
+    assert_eq!(res3["rechecked"], 0);
+}
+
+#[tokio::test]
+async fn settle_tick_isolates_poisoned_batch_and_still_settles_and_pushes_healthy_batches() {
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState {
+        verdict_status: "posted".into(),
+        awards: vec![(101, 5)],
+        ..Default::default()
+    }));
+    let (host_url, _h) = spawn_router(mock_host_router(host_state.clone())).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("poison_settle.sqlite3");
+    let mut rt = AdapterRuntime::open(test_config(db_path, &host_url, &site_url)).unwrap();
+    let roster: Roster = BTreeMap::from([
+        ("alice".into(), (101, "alice-gh".into())),
+        ("bob".into(), (102, "bob-gh".into())),
+    ]);
+    rt.store.save_roster(&roster).unwrap();
+
+    // Batch 1 (`R-bad`) expects UIDs {101, 102}, so response awarding only {101} fails with StoreError::Query.
+    let bad_pass = StagedProblemPass {
+        receipt_key: "R-bad".into(),
+        task_id: "L-bad".into(),
+        desk: Some("D1".into()),
+        ratio_vector: BTreeMap::from([("alice".into(), 0.5), ("bob".into(), 0.5)]),
+        captured_at: 10.0,
+        gap: Some("L-bad".into()),
+        run_id: Some(1),
+        version: Some(1),
+        total_points: Some(5.0),
+        ..Default::default()
+    };
+    rt.store.stage_pass(&bad_pass, 10.0).unwrap();
+
+    // Batch 2 (`R-good`) expects only UID {101} and MUST still settle and push to Host!
+    let good_pass = StagedProblemPass {
+        receipt_key: "R-good".into(),
+        task_id: "L-good".into(),
+        desk: Some("D1".into()),
+        ratio_vector: BTreeMap::from([("alice".into(), 1.0)]),
+        captured_at: 20.0,
+        gap: Some("L-good".into()),
+        run_id: Some(2),
+        version: Some(1),
+        total_points: Some(5.0),
+        ..Default::default()
+    };
+    rt.store.stage_pass(&good_pass, 20.0).unwrap();
+
+    let out = rt.settle_tick(&[], 100.0).await.unwrap();
+    assert_eq!(out["errors"], 1);
+    assert_eq!(out["applied"], 1);
+    assert_eq!(out["host_events_pushed"], 1);
+
+    let bad_after = rt.store.load_staged_pass("D1", "R-bad").unwrap().unwrap();
+    assert_eq!(bad_after.report_attempts, 1);
+    assert!(!bad_after.confirmed);
+    let good_after = rt.store.load_staged_pass("D1", "R-good").unwrap().unwrap();
+    assert!(good_after.confirmed);
+    assert_eq!(host_state.lock().unwrap().settlement_events.len(), 1);
+}
+
+#[test]
+fn settlement_defensively_reverses_unreversed_ledger_before_resettle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("defensive_rev.sqlite3");
+    let store = pm_goldbach_adapter::cutover_store::CutoverStore::open(&db_path).unwrap();
+    let roster: Roster = BTreeMap::from([("alice".into(), (101, "a".into()))]);
+
+    let pass = StagedProblemPass {
+        receipt_key: "R-def".into(),
+        task_id: "L-def".into(),
+        desk: Some("D1".into()),
+        ratio_vector: BTreeMap::from([("alice".into(), 1.0)]),
+        captured_at: 1.0,
+        frozen_request_body: Some(r#"{"members":[{"uid":101}]}"#.into()),
+        frozen_uid_members: Some(vec![(101, "alice".into())]),
+        ..Default::default()
+    };
+    store.stage_pass(&pass, 1.0).unwrap();
+
+    // First settle 10 points.
+    apply_report_result(
+        &store,
+        "D1",
+        "R-def",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 10)],
+        },
+        &roster,
+        10.0,
+    )
+    .unwrap();
+
+    // Simulate a legacy/corrupted staging flag marked `reversed` WITHOUT ledger reversal rows.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mut legacy = store.load_staged_pass("D1", "R-def").unwrap().unwrap();
+    legacy.confirmed_verdict = Some("reversed".into());
+    conn.execute(
+        "UPDATE staged_passes SET data_json=?1 WHERE desk='D1' AND receipt_key='R-def'",
+        [serde_json::to_string(&legacy).unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Re-settling as 4 points MUST defensively reverse the 10-point row first, then book :g2 = 4.
+    apply_report_result(
+        &store,
+        "D1",
+        "R-def",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 4)],
+        },
+        &roster,
+        20.0,
+    )
+    .unwrap();
+    let balances = store.member_balances().unwrap();
+    assert!((balances["alice"] - 4.0).abs() < 1e-9);
+    let events = store.list_ledger_events().unwrap();
+    assert_eq!(events.iter().filter(|e| e.source == "reversal").count(), 1);
+    assert!(events
+        .iter()
+        .any(|e| e.idempotency_key == "D1:R-def:settle:alice:g2" && (e.points - 4.0).abs() < 1e-9));
+}
+
+#[tokio::test]
+async fn priority_sync_updates_cache_and_full_sync_preserves_first_seen_history() {
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState::default()));
+    let (host_url, _h) = spawn_router(mock_host_router(host_state)).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("sync_history.sqlite3");
+    let mut rt = AdapterRuntime::open(test_config(db_path, &host_url, &site_url)).unwrap();
+
+    struct MultiGapBridge;
+    impl GatewayBridge for MultiGapBridge {
+        fn read_catalogue<'a>(
+            &'a self,
+            _problem: &'a str,
+        ) -> BoxFuture<'a, Result<(Value, Value, Vec<Value>), TransportError>> {
+            Box::pin(async {
+                let rev = "0123456789abcdef0123456789abcdef01234567";
+                let rows = vec![
+                    json!({"id": "L-retired-gap", "status": "open", "points": 5, "readiness": "ready"}),
+                    json!({"id": "L-grace-gap", "status": "open", "points": 3, "readiness": "ready"}),
+                ];
+                let manifest = json!({"catalogue_revision": rev, "gaps": rows.clone()});
+                let registry = json!({"catalogue_revision": rev, "gaps": []});
+                Ok((manifest, registry, rows))
+            })
+        }
+        fn submit<'a>(&'a self, _target: &'a DispatchTarget) -> BoxFuture<'a, SubmitOutcome> {
+            Box::pin(async { SubmitOutcome::OutcomeUnknown })
+        }
+        fn query_status<'a>(
+            &'a self,
+            _target: &'a DispatchTarget,
+        ) -> BoxFuture<'a, QueryStatusOutcome> {
+            Box::pin(async { QueryStatusOutcome::Unavailable })
+        }
+    }
+
+    let full1 = rt.sync_tick(&MultiGapBridge, 1000.0).await.unwrap();
+    assert_eq!(full1["tier"], "full");
+    let hist1 = rt.store.load_catalogue_history().unwrap();
+    assert_eq!(hist1["first_seen"]["L-retired-gap"], json!(1000.0));
+
+    // Priority sync parses Detail/ExternalState: retires L-retired-gap and pauses L-grace-gap!
+    let prio = rt.sync_tick(&MultiGapBridge, 1020.0).await.unwrap();
+    assert_eq!(prio["tier"], "priority");
+    assert_eq!(prio["retirements"], 1);
+    assert_eq!(prio["grace_pauses"], 1);
+    let cache = rt.store.load_catalogue_cache().unwrap();
+    assert!(!cache["L-retired-gap"].listed);
+    assert!(!cache["L-grace-gap"].listed);
+
+    // Subsequent Full sync preserves the original `first_seen` timestamp from t=1000.0!
+    let full2 = rt.sync_tick(&MultiGapBridge, 1400.0).await.unwrap();
+    assert_eq!(full2["tier"], "full");
+    let hist2 = rt.store.load_catalogue_history().unwrap();
+    assert_eq!(hist2["first_seen"]["L-retired-gap"], json!(1000.0));
+
+    // Also confirm ProofMeshHostClient refuses cross-origin settlement sink push!
+    let client = ProofMeshHostClient::new(
+        Url::parse("https://pm.example").unwrap(),
+        Some(HOST_TOKEN.into()),
+    )
+    .unwrap();
+    let cross_origin = Url::parse("https://evil.example/settlements").unwrap();
+    let dummy_event = pm_goldbach_adapter::cutover_store::ScoreLedgerEvent {
+        event_id: "e1".into(),
+        source: "problem_pass".into(),
+        member_id: "alice".into(),
+        subject: "D1:R1".into(),
+        points: 1.0,
+        reversal_of: None,
+        idempotency_key: "D1:R1:settle:alice".into(),
+        created_at: 1.0,
+        host_pushed_at: None,
+    };
+    assert!(matches!(
+        client
+            .push_settlement_event(&cross_origin, &dummy_event)
+            .await,
+        Err(TransportError::InvalidUrl)
+    ));
+}

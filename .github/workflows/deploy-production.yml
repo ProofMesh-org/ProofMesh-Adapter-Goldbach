@@ -1,0 +1,183 @@
+name: Deploy Production
+
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - '.github/workflows/deploy-production.yml'
+      - 'deploy/proofmesh-prod-goldbach-adapter-deploy.sh'
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: 'Skip fmt/clippy/test when dev commit already passed CI (fast deploy)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production-goldbach-adapter-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    if: "!(github.event_name == 'workflow_dispatch' && inputs.skip_tests)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Validate deployment shell script
+        run: bash -n deploy/proofmesh-prod-goldbach-adapter-deploy.sh
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: pm-goldbach-adapter-verify
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install musl toolchain for static Linux x86_64 binary
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Install Rust stable with musl target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: pm-goldbach-adapter-musl-release
+      - name: Build static pm-goldbach-adapter release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --release --locked \
+            --target x86_64-unknown-linux-musl \
+            --bin pm-goldbach-adapter
+          target="target/x86_64-unknown-linux-musl/release/pm-goldbach-adapter"
+          file "$target"
+          if ldd "$target" 2>&1 | grep -q 'libc\.so'; then
+            echo "ERROR: $target unexpectedly linked dynamically against glibc" >&2
+            exit 1
+          fi
+      - name: Assemble stripped release archive
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/adapter-release-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin"
+          install -m 0755 target/x86_64-unknown-linux-musl/release/pm-goldbach-adapter "$stage/bin/pm-goldbach-adapter"
+          before_bytes="$(stat -c '%s' "$stage/bin/pm-goldbach-adapter")"
+          strip --strip-all "$stage/bin/pm-goldbach-adapter"
+          after_bytes="$(stat -c '%s' "$stage/bin/pm-goldbach-adapter")"
+          printf 'Stripped pm-goldbach-adapter: %s -> %s bytes (%s -> %s)\n' \
+            "$before_bytes" "$after_bytes" \
+            "$(numfmt --to=iec-i --suffix=B "$before_bytes")" \
+            "$(numfmt --to=iec-i --suffix=B "$after_bytes")"
+          file "$stage/bin/pm-goldbach-adapter"
+          if ldd "$stage/bin/pm-goldbach-adapter" 2>&1 | grep -q 'libc\.so'; then
+            echo "ERROR: stripped binary unexpectedly linked dynamically against glibc" >&2
+            exit 1
+          fi
+          (cd "$stage" && sha256sum bin/pm-goldbach-adapter > bin/pm-goldbach-adapter.sha256)
+          GZIP=-9 tar -czf "$RUNNER_TEMP/pm-goldbach-adapter-release.tar.gz" -C "$stage" .
+          ls -lh "$RUNNER_TEMP/pm-goldbach-adapter-release.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pm-goldbach-adapter-production-release
+          path: ${{ runner.temp }}/pm-goldbach-adapter-release.tar.gz
+          retention-days: 1
+
+  deploy:
+    needs: [verify, build]
+    if: >-
+      always() && !cancelled() &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
+      needs.build.result == 'success' &&
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: prod-deploy
+    concurrency:
+      group: deploy-production-goldbach-adapter-ssh
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pm-goldbach-adapter-production-release
+          path: ${{ runner.temp }}
+      - name: Deploy production Goldbach Adapter archive over SSH
+        env:
+          PRODUCTION_HOST: ${{ secrets.PRODUCTION_HOST }}
+          PRODUCTION_PORT: ${{ secrets.PRODUCTION_PORT }}
+          PRODUCTION_USER: ${{ secrets.PRODUCTION_USER }}
+          PRODUCTION_SSH_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
+          PRODUCTION_SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          host="$(printf '%s' "$PRODUCTION_HOST" | tr -d '\r\n')"
+          port="$(printf '%s' "${PRODUCTION_PORT:-22}" | tr -d '\r\n')"
+          user="$(printf '%s' "$PRODUCTION_USER" | tr -d '\r\n')"
+          archive="$RUNNER_TEMP/pm-goldbach-adapter-release.tar.gz"
+
+          archive_bytes="$(stat -c '%s' "$archive")"
+          printf 'Uploading %s (%s bytes / %s) for commit %s\n' \
+            "$(basename "$archive")" "$archive_bytes" \
+            "$(numfmt --to=iec-i --suffix=B "$archive_bytes")" "$GITHUB_SHA"
+
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$PRODUCTION_SSH_KEY" | tr -d '\r' > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$PRODUCTION_SSH_KNOWN_HOSTS" | tr -d '\r' > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+          trap 'rm -f "$HOME/.ssh/deploy_key"' EXIT
+
+          max_attempts=2
+          for attempt in $(seq 1 "$max_attempts"); do
+            start_ts="$(date +%s)"
+            if ssh \
+              -i "$HOME/.ssh/deploy_key" \
+              -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+              -o ConnectTimeout=15 \
+              -o ServerAliveInterval=15 \
+              -o ServerAliveCountMax=4 \
+              -o TCPKeepAlive=yes \
+              -o Compression=no \
+              -p "$port" \
+              "${user}@${host}" \
+              "${GITHUB_SHA}" < "$archive"; then
+              elapsed="$(( $(date +%s) - start_ts ))"
+              printf 'Production Goldbach Adapter SSH deploy succeeded on attempt %d/%d in %ds (%s bytes)\n' \
+                "$attempt" "$max_attempts" "$elapsed" "$archive_bytes"
+              break
+            else
+              rc=$?
+              elapsed="$(( $(date +%s) - start_ts ))"
+              echo "Production Goldbach Adapter SSH deploy attempt ${attempt}/${max_attempts} failed (exit=${rc}) after ${elapsed}s" >&2
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                echo "Retrying SSH deploy in 10s..." >&2
+                sleep 10
+              else
+                exit "$rc"
+              fi
+            fi
+          done

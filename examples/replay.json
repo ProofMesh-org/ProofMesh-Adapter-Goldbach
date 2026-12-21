@@ -1,0 +1,97 @@
+{
+  "writer": {
+    "id": "offline-a",
+    "epoch": 1
+  },
+  "steps": [
+    {
+      "op": "authorize",
+      "at_ms": 0,
+      "grant": {
+        "project_id": "synthetic-demo",
+        "authorization_version": 1,
+        "authorized": true
+      }
+    },
+    {
+      "op": "ingest",
+      "at_ms": 100,
+      "envelope": {
+        "position": 1,
+        "event": {
+          "schema_version": 1,
+          "event_id": "evt-root-v1",
+          "project_id": "synthetic-demo",
+          "delivery_id": "root-proof",
+          "kind": "delivery.accepted",
+          "root": true,
+          "evidence_level": "l2_merged",
+          "merge_version": 1,
+          "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "authorization_version": 1
+        }
+      }
+    },
+    {
+      "op": "fact",
+      "at_ms": 200,
+      "fact": {
+        "fact": "recheck_confirmed",
+        "key": "submit:root-proof:e6be7ff15fc7bb34b6e1ee1dcf8f17b9",
+        "delivery_id": "root-proof",
+        "merge_version": 1,
+        "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "op": "fact",
+      "at_ms": 250,
+      "fact": {
+        "fact": "gateway_offline",
+        "until_ms": 800
+      }
+    },
+    {
+      "op": "fact",
+      "at_ms": 300,
+      "fact": {
+        "fact": "dispatch_started",
+        "key": "submit:root-proof:e6be7ff15fc7bb34b6e1ee1dcf8f17b9"
+      }
+    },
+    {
+      "op": "fact",
+      "at_ms": 800,
+      "fact": {
+        "fact": "gateway_online"
+      }
+    },
+    {
+      "op": "fact",
+      "at_ms": 850,
+      "fact": {
+        "fact": "dispatch_started",
+        "key": "submit:root-proof:e6be7ff15fc7bb34b6e1ee1dcf8f17b9"
+      }
+    },
+    {
+      "op": "fact",
+      "at_ms": 900,
+      "fact": {
+        "fact": "outcome_unknown",
+        "attempt": 1,
+        "key": "submit:root-proof:e6be7ff15fc7bb34b6e1ee1dcf8f17b9"
+      }
+    },
+    {
+      "op": "fact",
+      "at_ms": 1000,
+      "fact": {
+        "fact": "receipt",
+        "key": "submit:root-proof:e6be7ff15fc7bb34b6e1ee1dcf8f17b9",
+        "receipt_id": "synthetic-official-0001",
+        "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  ]
+}

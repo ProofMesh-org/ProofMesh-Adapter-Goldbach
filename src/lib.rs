@@ -1,56 +1,41 @@
-//! Ordinary v1 transitions. Explicit manual retry and late receipt recovery
-//! require separate evidence checks and are outside this graph.
+//! Standalone Goldbach adapter: legacy pure rules, SQLite submission intent
+//! state machine, two-tier catalogue sync, outbound gateway reconciliation,
+//! signed distributions reporting, and append-only `reversed` settlement ledger.
 
-pub fn outbox_transition<'a>(from: &str, to: &'a str) -> Option<&'a str> {
-    let allowed = match from {
-        "PENDING" => matches!(to, "DISPATCHING" | "FAILED_RETRYABLE" | "FAILED_TERMINAL"),
-        "DISPATCHING" => matches!(
-            to,
-            "REMOTE_ACCEPTED" | "FAILED_RETRYABLE" | "FAILED_TERMINAL"
-        ),
-        "REMOTE_ACCEPTED" => matches!(to, "RECONCILED" | "FAILED_TERMINAL"),
-        "FAILED_RETRYABLE" => matches!(to, "DISPATCHING" | "REMOTE_ACCEPTED" | "FAILED_TERMINAL"),
-        _ => false,
-    };
-    allowed.then_some(to)
-}
+pub mod adapter;
+pub mod config;
+pub mod cutover_store;
+pub mod gateway_catalogue;
+pub mod goldbach_gap;
+pub mod goldbach_outbox;
+pub mod goldbach_receipt;
+pub mod goldbach_report;
+pub mod goldbach_retry;
+pub mod goldbach_sync;
+pub mod http_client;
+pub mod problem_pass;
+pub mod reflux_congestion;
+pub mod runtime;
+pub mod scenario;
+pub mod submission_identity;
+pub mod task_breaker;
 
-pub fn gateway_transition<'a>(from: Option<&str>, to: &'a str) -> Option<&'a str> {
-    let allowed = match from {
-        None => to == "claiming",
-        Some("claiming") => matches!(to, "claiming" | "claimed" | "blocked" | "error"),
-        Some("claimed" | "rejected") => {
-            from == Some(to)
-                || matches!(
-                    to,
-                    "submitting" | "expired" | "released" | "blocked" | "error"
-                )
-        }
-        Some("submitting" | "submitted" | "checking" | "kernel_verified") => {
-            let stages = ["submitting", "submitted", "checking", "kernel_verified"];
-            let start = stages.iter().position(|s| Some(*s) == from)?;
-            stages[start..].contains(&to)
-                || matches!(
-                    to,
-                    "accepted" | "rejected" | "expired" | "released" | "blocked" | "error"
-                )
-        }
-        Some("expired") => matches!(to, "expired" | "claiming"),
-        Some("blocked") => matches!(
-            to,
-            "blocked"
-                | "claiming"
-                | "claimed"
-                | "submitting"
-                | "submitted"
-                | "checking"
-                | "kernel_verified"
-                | "rejected"
-        ),
-        Some("accepted" | "released" | "error") => from == Some(to),
-        _ => false,
+pub use adapter::*;
+pub use goldbach_outbox::{gateway_transition, outbox_transition};
+pub use scenario::{run_scenario, ReplayReport, Scenario, ScenarioStep, StepOutput};
+
+/// Validate Goldbach gap task ID (`L-<slug>`).
+pub fn is_goldbach_gap_id(task_id: &str) -> bool {
+    let Some(rest) = task_id.strip_prefix("L-") else {
+        return false;
     };
-    allowed.then_some(to)
+    !rest.is_empty()
+        && rest.split('-').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
 }
 
 #[derive(serde::Deserialize)]
