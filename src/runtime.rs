@@ -3,9 +3,11 @@
 //! `ProofMeshHostClient` (`/api/v4/projects`), `GoldbachSiteClient` (`/api/task`,
 //! signed `/api/internal/proofmesh/distributions`), and `GatewayBridge`.
 
+mod delivery;
 mod settle;
 mod sync;
 
+use self::delivery::{allows_root, TargetUse};
 use crate::adapter::{
     Adapter, AdapterError, Disposition, Effect, EventEnvelope, GatewayEvent, GatewayFact,
     ProjectGrant, SubmissionStatus, Writer,
@@ -14,8 +16,8 @@ use crate::config::{ConfigError, RuntimeConfig};
 use crate::cutover_store::{CutoverStore, StoreError};
 use crate::goldbach_sync::Source;
 use crate::http_client::{
-    DispatchTarget, GatewayBridge, GoldbachSiteClient, ProofMeshHostClient, QueryStatusOutcome,
-    SubmitOutcome, TransportError,
+    GatewayBridge, GoldbachSiteClient, ProofMeshHostClient, QueryStatusOutcome, SubmitOutcome,
+    TransportError,
 };
 use crate::problem_pass::{ratio_vector, StagedProblemPass};
 use serde_json::{json, Value};
@@ -133,7 +135,7 @@ impl AdapterRuntime {
     /// Poll `/api/v4/projects/{project}/deliveries`, ingest accepted root
     /// deliveries into `Adapter` using per-work tracks and stable SQLite-assigned
     /// event positions (idempotent & atomic across ticks), and perform
-    /// authoritative recheck via `GET /api/v4/projects/{project}/deliveries/{delivery}`.
+    /// recheck both the historical delivery and the work's current revision.
     pub async fn ingest_deliveries_tick(&mut self, now: u64) -> Result<Value, RuntimeError> {
         let ts = now.max(self.adapter.updated_at_ms);
         let project_grant = self.adapter.projects.get(&self.config.project_id).cloned();
@@ -182,10 +184,19 @@ impl AdapterRuntime {
                     "retracted" | "withdrawn" => "delivery.retracted",
                     _ => continue,
                 };
-                let work_id = item["work_id"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(delivery_id);
+                let root = allows_root(item);
+                if kind == "delivery.accepted"
+                    && (!project_authorized
+                        || item["project_id"].as_str() != Some(self.config.project_id.as_str())
+                        || item["is_current"].as_bool() != Some(true)
+                        || !root)
+                {
+                    continue;
+                }
+                let work_id = item["work_id"].as_str().filter(|s| !s.trim().is_empty());
+                let Some(work_id) = work_id else {
+                    continue;
+                };
                 let track_id = work_track_id(&self.config.project_id, work_id);
                 if self.adapter.projects.get(&track_id).is_none_or(|g| {
                     g.authorized != project_authorized || g.authorization_version != auth_version
@@ -208,7 +219,6 @@ impl AdapterRuntime {
                     .unwrap_or("")
                     .to_string();
                 let evidence_level = item["evidence_level"].as_str().unwrap_or("").to_string();
-                let root = item["root"].as_bool().unwrap_or(true);
                 let event_id = format!("ev:{delivery_id}:{merge_version}:{kind}");
 
                 let (position, is_new_pos) = match self.store.event_position(&event_id)? {
@@ -216,6 +226,30 @@ impl AdapterRuntime {
                     None => (next_position, true),
                 };
 
+                // Real v4 list rows have no root flag. Resolve the gap binding
+                // before a new accepted event can advance this track's version.
+                if is_new_pos
+                    && kind == "delivery.accepted"
+                    && evidence_level == "l2_merged"
+                    && self
+                        .current_gap_work(work_id, delivery_id, merge_version)
+                        .await?
+                        .is_none()
+                {
+                    continue;
+                }
+
+                // Authorization changes must not mutate the fingerprint of a
+                // previously persisted event. Send eligibility uses today's grant.
+                let event_grant = if !is_new_pos && kind == "delivery.accepted" {
+                    let key = crate::adapter::submission_key(&track_id, delivery_id, merge_version);
+                    self.adapter
+                        .submissions
+                        .get(&key)
+                        .map_or(auth_version, |s| s.authorization_version)
+                } else {
+                    auth_version
+                };
                 let envelope = EventEnvelope {
                     position,
                     event: GatewayEvent {
@@ -228,7 +262,7 @@ impl AdapterRuntime {
                         evidence_level,
                         merge_version,
                         source_sha256,
-                        authorization_version: auth_version,
+                        authorization_version: event_grant,
                     },
                 };
                 match self.adapter.ingest(&self.writer, envelope, ts) {
@@ -257,51 +291,30 @@ impl AdapterRuntime {
             after = next_after;
         }
 
-        let awaiting: Vec<(String, String, u64, String)> = self
+        let awaiting: Vec<String> = self
             .adapter
             .submissions
             .values()
             .filter(|s| s.status == SubmissionStatus::AwaitingRecheck)
-            .map(|s| {
-                (
-                    s.key.clone(),
-                    s.delivery_id.clone(),
-                    s.merge_version,
-                    s.source_sha256.clone(),
-                )
-            })
+            .map(|s| s.key.clone())
             .collect();
 
-        for (key, delivery_id, merge_version, expected_sha) in awaiting {
-            let detail = self
-                .host
-                .get_delivery(&self.config.project_id, &delivery_id)
-                .await?;
-            let review_status = detail["review_status"].as_str().unwrap_or("");
-            let evidence = detail["evidence_level"].as_str().unwrap_or("");
-            let version = detail["version"].as_u64().unwrap_or(0);
-            let sha = detail["content_sha256"]
-                .as_str()
-                .or_else(|| detail["source_sha256"].as_str())
-                .unwrap_or("");
-            if review_status == "accepted"
-                && evidence == "l2_merged"
-                && version == merge_version
-                && sha == expected_sha
-            {
-                let effect = self.adapter.record_fact(
-                    &self.writer,
-                    GatewayFact::RecheckConfirmed {
-                        key,
-                        delivery_id,
-                        merge_version,
-                        source_sha256: sha.to_string(),
-                    },
-                    ts,
-                )?;
-                if matches!(effect, Effect::GatewaySendReady { .. }) {
-                    rechecked += 1;
-                }
+        for key in awaiting {
+            let Some(target) = self.build_dispatch_target(&key, TargetUse::Submit).await? else {
+                continue;
+            };
+            let effect = self.adapter.record_fact(
+                &self.writer,
+                GatewayFact::RecheckConfirmed {
+                    key,
+                    delivery_id: target.delivery_id,
+                    merge_version: target.merge_version,
+                    source_sha256: target.source_sha256,
+                },
+                ts,
+            )?;
+            if matches!(effect, Effect::GatewaySendReady { .. }) {
+                rechecked += 1;
             }
         }
 
@@ -356,7 +369,11 @@ impl AdapterRuntime {
             let Effect::QueryGateway { key, attempt, .. } = effect else {
                 continue;
             };
-            let Some(target) = self.build_dispatch_target(&key).await? else {
+            let Some(target) = self
+                .build_dispatch_target(&key, TargetUse::Reconcile)
+                .await?
+            else {
+                deferred += 1;
                 continue;
             };
             match bridge.query_status(&target).await {
@@ -415,7 +432,8 @@ impl AdapterRuntime {
             .collect();
 
         for key in candidates {
-            let Some(target) = self.build_dispatch_target(&key).await? else {
+            let Some(target) = self.build_dispatch_target(&key, TargetUse::Submit).await? else {
+                deferred += 1;
                 continue;
             };
             let effect = self.adapter.record_fact(
@@ -499,42 +517,6 @@ impl AdapterRuntime {
             "sent": sent,
             "deferred": deferred,
             "uncertain": uncertain
-        }))
-    }
-
-    async fn build_dispatch_target(
-        &self,
-        key: &str,
-    ) -> Result<Option<DispatchTarget>, RuntimeError> {
-        let Some(sub) = self.adapter.submissions.get(key) else {
-            return Ok(None);
-        };
-        let detail = self
-            .host
-            .get_delivery(&self.config.project_id, &sub.delivery_id)
-            .await?;
-        let task_id = detail["work_id"]
-            .as_str()
-            .unwrap_or(&sub.delivery_id)
-            .to_string();
-        let content = detail["content"].as_str().unwrap_or("").to_string();
-        let model = detail["model"]
-            .as_str()
-            .unwrap_or("proofmesh-adapter")
-            .to_string();
-        let harness = detail["harness"]
-            .as_str()
-            .unwrap_or("proofmesh-v4")
-            .to_string();
-        Ok(Some(DispatchTarget {
-            submission_key: sub.key.clone(),
-            task_id,
-            delivery_id: sub.delivery_id.clone(),
-            merge_version: sub.merge_version,
-            source_sha256: sub.source_sha256.clone(),
-            content,
-            model,
-            harness,
         }))
     }
 

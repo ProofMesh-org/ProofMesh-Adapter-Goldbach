@@ -38,8 +38,11 @@
 - `GET /api/v4/projects/{project}`：检查项目存在性与可见性。
 - `GET /api/v4/projects/{project}/work?limit=50&after=...`：分页列出已有工单，保障导入幂等与拥塞扫描。
 - `POST /api/v4/projects/{project}/work`：按 `pm_domain::projects::NewWork` 契约创建经 `public_gap()` 规范化校验的 Goldbach 证明工单。
-- `GET /api/v4/projects/{project}/deliveries?limit=50&after=...`：分页轮询已接受根交付。
-- `GET /api/v4/projects/{project}/deliveries/{delivery}`：权威复核交付的 `review_status`、`evidence_level`、`version` 与 `content_sha256`。
+- `GET /api/v4/projects/{project}/deliveries?limit=50&after=...` 返回包含旧版本的列表。只有项目一致、`is_current=true`、已复核接受的交付才可作为新候选。
+- `GET /api/v4/projects/{project}/work/{work}` 提供当前工单和锁定的研究台清单。核对项目、工单、`work_version`、`delivery_id`、`ACCEPTED` 状态及配置的研究台和工单类型。适配器导入的根工单以 `spec.task_id == work_id` 绑定外部题目。缺少绑定的历史工单暂停发送，需人工核实来源。
+- `GET /api/v4/projects/{project}/deliveries/{delivery}` 提供指定版本的详情。核对交付标识、工单、版本、复核结果、证据等级和内容摘要。按原始正文 UTF-8 字节重算 SHA-256，结果须同时匹配交付摘要和本地提交意图。
+
+当清单为该交付类型声明 `auto_verify_capability` 时，工单和交付详情的 `verification_status` 均须为 `verified`。自动验证尚未完成的交付留待复核。纯人工复核类型沿用 `accepted` 和 `l2_merged` 条件。主仓 v4 列表不提供 `root`，交付详情也不提供 `is_current`，请使用上述工单接口确认身份与当前版本。
 
 ### 外部 Goldbach 主站契约（严格对齐上游）
 - `GET /api/task?lemma=<gap_id>`：公开题目详情读取（尊重 `429 Retry-After`，1 MiB 流式响应上限，禁止重定向）。
@@ -81,7 +84,8 @@
 ## 5. 冒烟验证
 
 - `sync`：成功将合法 gap 通过 `POST /api/v4/projects/{project}/work` 导入，重复执行保持幂等且不重复建单。
-- `ingest` + `dispatch`：仅对已授权项目的 `accepted` + `l2_merged` 根交付且经 `GET /deliveries/{id}` 权威复核通过后，先落 SQLite `Dispatching` 再调用受控提交；网络超时/模糊失败进入 `UncertainAwaitingQuery` 而不盲目重发。
+- `ingest` 与 `dispatch` 在复核及每次发送前重新读取交付和当前工单，确认原授权版本仍有效。工单换版、撤权、复核变更或摘要不符时不得发送，也不得增加尝试次数。通过后先将 `Dispatching` 写入 SQLite，再调用受控网关。
+- 发生超时或结果不明时，重启后按原项目、工单、交付、版本和摘要查询已发请求。即使工单已换版，仍应能找回原回执。对账查询不能直接触发重发。
 - `settle`：首次 `posted` 生成 `{desk}:{submission_id}:settle:{member_id}`；主站 `reversed` 后生成 `reversal:{event_id}` 冲销事件使净额归零；后续更正 `posted` 生成 `:g2`、`:g3` 代次键，且成员解绑后仍凭 `frozen_uid_members` 精确归属与冲销；不同 `desk` 同 `receipt_key` 严格隔离。
 - `congestion` / `breaker` / `status`：输出健康 JSON 且不含任何 Token 或 HMAC 密钥。
 

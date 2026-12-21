@@ -1,0 +1,152 @@
+//! Eligibility for a fresh gateway send, and identity checks for recovery.
+
+use super::{work_track_id, AdapterRuntime, RuntimeError};
+use crate::http_client::{DispatchTarget, TransportError};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub(super) enum TargetUse {
+    Submit,
+    Reconcile,
+}
+
+// v4 does not supply a root flag. Its imported gap identity is checked against
+// the current work spec before sending. Never override an explicit rejection.
+pub(super) fn allows_root(item: &Value) -> bool {
+    item.get("root")
+        .is_none_or(|root| root.as_bool() == Some(true))
+}
+
+// A client-provided evidence level does not stand in for an automatic
+// verification result. Manual-only kinds keep their existing review policy.
+fn meets_verification_policy(work: &Value, detail: &Value) -> bool {
+    let Some(kind) = detail["kind"].as_str() else {
+        return false;
+    };
+    let Some(policy) = work["manifest"]["delivery_kinds"][kind].as_object() else {
+        return false;
+    };
+    !policy.contains_key("auto_verify_capability")
+        || (detail["verification_status"] == "verified"
+            && work["verification_status"] == "verified")
+}
+
+impl AdapterRuntime {
+    // GET delivery is historical. GET work identifies the current delivery
+    // and binds it to the root gap created by sync_tick.
+    pub(super) async fn current_gap_work(
+        &self,
+        task_id: &str,
+        delivery_id: &str,
+        version: u64,
+    ) -> Result<Option<Value>, RuntimeError> {
+        let work = match self.host.get_work(&self.config.project_id, task_id).await {
+            Ok(value) => value,
+            Err(TransportError::HttpStatus { status: 404, .. }) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let current = work["project_id"].as_str() == Some(self.config.project_id.as_str())
+            && work["work_id"].as_str() == Some(task_id)
+            && work["work_version"].as_u64() == Some(version)
+            && work["delivery_id"].as_str() == Some(delivery_id)
+            && work["status"] == "ACCEPTED"
+            && work["spec"]["task_id"].as_str() == Some(task_id)
+            && work["bench_id"].as_str() == Some(self.config.bench_id.as_str())
+            && work["kind"].as_str() == Some(self.config.work_kind.as_str());
+        Ok(current.then_some(work))
+    }
+
+    pub(super) async fn build_dispatch_target(
+        &self,
+        key: &str,
+        usage: TargetUse,
+    ) -> Result<Option<DispatchTarget>, RuntimeError> {
+        let Some(sub) = self.adapter.submissions.get(key) else {
+            return Ok(None);
+        };
+        // A track grant is cached at ingest. A standalone dispatch or retry
+        // may run after the parent project grant was revoked or rotated.
+        if matches!(usage, TargetUse::Submit)
+            && !self
+                .adapter
+                .projects
+                .get(&self.config.project_id)
+                .is_some_and(|grant| {
+                    grant.authorized && grant.authorization_version == sub.authorization_version
+                })
+        {
+            return Ok(None);
+        }
+        let detail = match self
+            .host
+            .get_delivery(&self.config.project_id, &sub.delivery_id)
+            .await
+        {
+            Ok(value) => value,
+            Err(TransportError::HttpStatus { status: 404, .. }) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let Some(task_id) = detail["work_id"].as_str().filter(|s| !s.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let content = detail["content"].as_str().unwrap_or_default();
+        let Some(content_sha) = detail["content_sha256"].as_str() else {
+            return Ok(None);
+        };
+        // A past send still needs reconciliation even if the work was revised
+        // or withdrawn. Pin its immutable identity before invoking either path.
+        let track_id = work_track_id(&self.config.project_id, task_id);
+        let stable_match = detail["project_id"].as_str() == Some(self.config.project_id.as_str())
+            && detail["delivery_id"].as_str() == Some(sub.delivery_id.as_str())
+            && track_id == sub.project_id
+            && content_sha == sub.source_sha256
+            && detail["version"].as_u64() == Some(sub.merge_version);
+        if !stable_match {
+            return Ok(None);
+        }
+
+        if matches!(usage, TargetUse::Submit) {
+            if !allows_root(&detail)
+                || detail
+                    .get("is_current")
+                    .is_some_and(|flag| flag.as_bool() != Some(true))
+                || detail["review_status"].as_str() != Some("accepted")
+                || detail["evidence_level"].as_str() != Some("l2_merged")
+                || content.trim().is_empty()
+                || format!("{:x}", Sha256::digest(content.as_bytes())) != sub.source_sha256
+            {
+                return Ok(None);
+            }
+            let Some(work) = self
+                .current_gap_work(task_id, &sub.delivery_id, sub.merge_version)
+                .await?
+            else {
+                return Ok(None);
+            };
+            if !meets_verification_policy(&work, &detail) {
+                return Ok(None);
+            }
+        }
+
+        let task_id = task_id.to_string();
+        let content = content.to_string();
+        let model = detail["model"]
+            .as_str()
+            .unwrap_or("proofmesh-adapter")
+            .to_string();
+        let harness = detail["harness"]
+            .as_str()
+            .unwrap_or("proofmesh-v4")
+            .to_string();
+        Ok(Some(DispatchTarget {
+            submission_key: sub.key.clone(),
+            task_id,
+            delivery_id: sub.delivery_id.clone(),
+            merge_version: sub.merge_version,
+            source_sha256: sub.source_sha256.clone(),
+            content,
+            model,
+            harness,
+        }))
+    }
+}
