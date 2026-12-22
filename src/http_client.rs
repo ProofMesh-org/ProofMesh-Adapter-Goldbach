@@ -440,7 +440,7 @@ pub enum QueryStatusOutcome {
 }
 
 /// Request metadata passed to `GatewayBridge::submit` and `query_status`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatchTarget {
     pub submission_key: String,
     pub task_id: String,

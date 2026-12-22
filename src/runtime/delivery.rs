@@ -5,6 +5,12 @@ use crate::http_client::{DispatchTarget, TransportError};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+#[derive(PartialEq, Eq)]
+pub(super) struct CheckedTarget {
+    pub target: DispatchTarget,
+    generation: Option<(u64, String)>,
+}
+
 pub(super) enum TargetUse {
     Submit,
     Reconcile,
@@ -50,6 +56,7 @@ impl AdapterRuntime {
             && work["work_version"].as_u64() == Some(version)
             && work["delivery_id"].as_str() == Some(delivery_id)
             && work["status"] == "ACCEPTED"
+            && work["enabled"] == true
             && work["spec"]["task_id"].as_str() == Some(task_id)
             && work["bench_id"].as_str() == Some(self.config.bench_id.as_str())
             && work["kind"].as_str() == Some(self.config.work_kind.as_str());
@@ -60,7 +67,7 @@ impl AdapterRuntime {
         &self,
         key: &str,
         usage: TargetUse,
-    ) -> Result<Option<DispatchTarget>, RuntimeError> {
+    ) -> Result<Option<CheckedTarget>, RuntimeError> {
         let Some(sub) = self.adapter.submissions.get(key) else {
             return Ok(None);
         };
@@ -105,6 +112,7 @@ impl AdapterRuntime {
             return Ok(None);
         }
 
+        let mut generation = None;
         if matches!(usage, TargetUse::Submit) {
             if !allows_root(&detail)
                 || detail
@@ -123,9 +131,20 @@ impl AdapterRuntime {
             else {
                 return Ok(None);
             };
-            if !meets_verification_policy(&work, &detail) {
+            let (Some(epoch), Some(manifest)) = (
+                work["lease_epoch"].as_u64(),
+                work["manifest_version"].as_str(),
+            ) else {
+                return Ok(None);
+            };
+            if manifest.is_empty()
+                || detail["lease_epoch"] != epoch
+                || detail["manifest_version"] != manifest
+                || !meets_verification_policy(&work, &detail)
+            {
                 return Ok(None);
             }
+            generation = Some((epoch, manifest.to_owned()));
         }
 
         let task_id = task_id.to_string();
@@ -138,15 +157,18 @@ impl AdapterRuntime {
             .as_str()
             .unwrap_or("proofmesh-v4")
             .to_string();
-        Ok(Some(DispatchTarget {
-            submission_key: sub.key.clone(),
-            task_id,
-            delivery_id: sub.delivery_id.clone(),
-            merge_version: sub.merge_version,
-            source_sha256: sub.source_sha256.clone(),
-            content,
-            model,
-            harness,
+        Ok(Some(CheckedTarget {
+            generation,
+            target: DispatchTarget {
+                submission_key: sub.key.clone(),
+                task_id,
+                delivery_id: sub.delivery_id.clone(),
+                merge_version: sub.merge_version,
+                source_sha256: sub.source_sha256.clone(),
+                content,
+                model,
+                harness,
+            },
         }))
     }
 }

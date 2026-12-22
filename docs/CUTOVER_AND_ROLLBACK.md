@@ -84,7 +84,9 @@
 ## 5. 冒烟验证
 
 - `sync`：成功将合法 gap 通过 `POST /api/v4/projects/{project}/work` 导入，重复执行保持幂等且不重复建单。
-- `ingest` 与 `dispatch` 在复核及每次发送前重新读取交付和当前工单，确认原授权版本仍有效。工单换版、撤权、复核变更或摘要不符时不得发送，也不得增加尝试次数。通过后先将 `Dispatching` 写入 SQLite，再调用受控网关。
+- `ingest` 与 `dispatch` 在复核及每次发送前重新读取交付和当前工单，确认原授权版本仍有效。工单换版、撤权、复核变更或摘要不符时不得发送，也不得增加尝试次数。授权轮换或撤销时，尚未发送的意图在轮询时持久化为 `Paused`。恢复原版本授权后须重新复核，不得把旧事件重签为新版本。
+- 将 `Dispatching` 写入 SQLite 后，再次核对交付和工单的 `lease_epoch`、`manifest_version`、工作台启用状态及发送内容。发现变化或读取失败时恢复原状态和重试预算。结果未知的历史请求仍只查回执。
+- 工单的 `lease_epoch` 标识领取轮次。Host 与 Gateway 没有共享的条件提交接口，最终读取至网关接收之间仍可能撤权。要求撤权立即生效的环境须先停止派发、等待在途调用结束，再变更授权；在支持原子发送授权前不得依赖此检查完成在线切换。
 - 发生超时或结果不明时，重启后按原项目、工单、交付、版本和摘要查询已发请求。即使工单已换版，仍应能找回原回执。对账查询不能直接触发重发。
 - `settle`：首次 `posted` 生成 `{desk}:{submission_id}:settle:{member_id}`；主站 `reversed` 后生成 `reversal:{event_id}` 冲销事件使净额归零；后续更正 `posted` 生成 `:g2`、`:g3` 代次键，且成员解绑后仍凭 `frozen_uid_members` 精确归属与冲销；不同 `desk` 同 `receipt_key` 严格隔离。
 - `congestion` / `breaker` / `status`：输出健康 JSON 且不含任何 Token 或 HMAC 密钥。

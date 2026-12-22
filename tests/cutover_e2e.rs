@@ -54,6 +54,7 @@ struct MockHostState {
     deliveries: Vec<Value>,
     work_overrides: HashMap<String, Value>,
     delivery_overrides: HashMap<String, Value>,
+    change_after_read: Option<Value>,
     settlement_events: Vec<Value>,
     saw_bad_auth: bool,
 }
@@ -73,6 +74,8 @@ fn list_delivery(mut delivery: Value) -> Value {
 
 fn delivery_detail(mut delivery: Value) -> Value {
     let fields = delivery.as_object_mut().unwrap();
+    fields.entry("lease_epoch").or_insert(json!(1));
+    fields.entry("manifest_version").or_insert(json!("0.1.0"));
     fields.remove("is_current");
     fields.remove("root");
     delivery
@@ -113,6 +116,7 @@ fn current_work(state: &MockHostState, project: &str, work: &str) -> Value {
         "project_id": project,
         "work_id": work,
         "work_version": version,
+        "enabled": true, "lease_epoch": 1, "manifest_version":"0.1.0",
         "delivery_id": delivery_id,
         "status": "ACCEPTED",
         "bench_id": "lean4",
@@ -279,7 +283,16 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                     if !check_host_bearer(&headers, &mut guard) {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
-                    Json(current_work(&guard, &project, &work)).into_response()
+                    let snapshot = current_work(&guard, &project, &work);
+                    if let Some(next) = guard.change_after_read.take() {
+                        // Rotate both snapshots together to exercise cross-read equality.
+                        if next["manifest_version"] != snapshot["manifest_version"] {
+                            guard.deliveries[0]["manifest_version"] =
+                                next["manifest_version"].clone();
+                        }
+                        guard.work_overrides.insert(work, next);
+                    }
+                    Json(snapshot).into_response()
                 },
             ),
         )
@@ -1780,4 +1793,156 @@ async fn priority_sync_updates_cache_and_full_sync_preserves_first_seen_history(
             .await,
         Err(TransportError::InvalidUrl)
     ));
+}
+
+#[tokio::test]
+async fn rotation_before_recheck_persists_pause_without_rebinding() {
+    let mut delivery = accepted_delivery("goldbach", "L-epoch", "del-epoch", 1, EVEN_CONTENT);
+    delivery["content"] = json!("");
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![delivery],
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(tmp.path().join("rotation.db"), &url, "http://127.0.0.1:1");
+    let mut rt = AdapterRuntime::open(config.clone()).unwrap();
+    rt.ingest_deliveries_tick(1).await.unwrap();
+    assert_eq!(
+        rt.adapter.submissions.values().next().unwrap().status,
+        SubmissionStatus::AwaitingRecheck
+    );
+    state.lock().unwrap().deliveries[0]["content"] = json!(EVEN_CONTENT);
+    let now = rt.adapter.updated_at_ms + 1;
+    rt.adapter
+        .authorize_project(
+            &rt.writer,
+            ProjectGrant {
+                project_id: "goldbach".into(),
+                authorization_version: 2,
+                authorized: true,
+            },
+            now,
+        )
+        .unwrap();
+    rt.ingest_deliveries_tick(now + 1).await.unwrap();
+    drop(rt);
+    let mut rt = AdapterRuntime::open(config).unwrap();
+    let sub = rt.adapter.submissions.values().next().unwrap();
+    assert_eq!(sub.status, SubmissionStatus::Paused);
+    assert_eq!(sub.authorization_version, 1);
+    rt.adapter
+        .authorize_project(
+            &rt.writer,
+            ProjectGrant {
+                project_id: "goldbach".into(),
+                authorization_version: 1,
+                authorized: true,
+            },
+            now + 2,
+        )
+        .unwrap();
+    assert_eq!(
+        rt.ingest_deliveries_tick(now + 3).await.unwrap()["rechecked"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn dispatch_rejects_interleaved_host_changes_without_burning_attempts() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-race",
+            "del-race",
+            1,
+            EVEN_CONTENT,
+        )],
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(tmp.path().join("race.db"), &url, "http://127.0.0.1:1");
+    let mut rt = AdapterRuntime::open(config.clone()).unwrap();
+    rt.ingest_deliveries_tick(1).await.unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Unavailable,
+    );
+    for (field, value) in [
+        ("enabled", json!(false)),
+        ("work_version", json!(2)),
+        ("lease_epoch", json!(2)),
+        ("manifest_version", json!("0.2.0")),
+    ] {
+        {
+            let mut host = state.lock().unwrap();
+            host.work_overrides.clear();
+            let mut next = current_work(&host, "goldbach", "L-race");
+            next[field] = value;
+            host.change_after_read = Some(next);
+        }
+        assert_eq!(
+            rt.reconcile_and_dispatch_tick(&bridge, 2).await.unwrap()["deferred"],
+            1
+        );
+        assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+        drop(rt);
+        rt = AdapterRuntime::open(config.clone()).unwrap();
+        let sub = rt.adapter.submissions.values().next().unwrap();
+        assert_eq!(sub.status, SubmissionStatus::Pending);
+        assert_eq!(sub.attempts, 0);
+    }
+    state.lock().unwrap().work_overrides.clear();
+    state.lock().unwrap().deliveries[0]["manifest_version"] = json!("0.1.0");
+    rt.reconcile_and_dispatch_tick(&bridge, 3).await.unwrap();
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn same_version_reauthorization_resumes_unchanged_track_after_restart() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-resume",
+            "del-resume",
+            1,
+            EVEN_CONTENT,
+        )],
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(state)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(tmp.path().join("resume.db"), &url, "http://127.0.0.1:1");
+    let mut rt = AdapterRuntime::open(config.clone()).unwrap();
+    assert_eq!(rt.ingest_deliveries_tick(1).await.unwrap()["rechecked"], 1);
+    for authorized in [false, true] {
+        let now = rt.adapter.updated_at_ms + 1;
+        rt.adapter
+            .authorize_project(
+                &rt.writer,
+                ProjectGrant {
+                    project_id: "goldbach".into(),
+                    authorization_version: 1,
+                    authorized,
+                },
+                now,
+            )
+            .unwrap();
+        let tick = rt.ingest_deliveries_tick(now + 1).await.unwrap();
+        assert_eq!(tick["rechecked"], u64::from(authorized));
+        drop(rt);
+        rt = AdapterRuntime::open(config.clone()).unwrap();
+        let sub = rt.adapter.submissions.values().next().unwrap();
+        assert_eq!(
+            sub.status,
+            if authorized {
+                SubmissionStatus::Pending
+            } else {
+                SubmissionStatus::Paused
+            }
+        );
+        assert_eq!(sub.authorization_version, 1);
+        assert_eq!(sub.attempts, 0);
+    }
 }

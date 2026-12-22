@@ -291,6 +291,40 @@ impl AdapterRuntime {
             after = next_after;
         }
 
+        // A grant belongs to the original event. Never silently re-sign it
+        // under a new epoch, even when the list no longer includes this row.
+        for sub in self.adapter.submissions.values_mut() {
+            if matches!(
+                sub.status,
+                SubmissionStatus::AwaitingRecheck
+                    | SubmissionStatus::Pending
+                    | SubmissionStatus::RetryScheduled
+            ) && (!project_authorized || sub.authorization_version != auth_version)
+            {
+                sub.status = SubmissionStatus::Paused;
+                sub.updated_at_ms = ts;
+                self.adapter.updated_at_ms = ts;
+                sub.last_error = Some("project_authorization_changed".into());
+            } else if sub.status == SubmissionStatus::Paused
+                && project_authorized
+                && sub.authorization_version == auth_version
+                && self
+                    .adapter
+                    .projects
+                    .get(&sub.project_id)
+                    .is_some_and(|track| {
+                        track.authorized && track.authorization_version == auth_version
+                    })
+            {
+                // Revocation skips accepted list rows, so the track grant may
+                // never have changed. Recheck even if the row has paged out.
+                sub.status = SubmissionStatus::AwaitingRecheck;
+                sub.updated_at_ms = ts;
+                self.adapter.updated_at_ms = ts;
+                sub.last_error = None;
+            }
+        }
+
         let awaiting: Vec<String> = self
             .adapter
             .submissions
@@ -300,9 +334,10 @@ impl AdapterRuntime {
             .collect();
 
         for key in awaiting {
-            let Some(target) = self.build_dispatch_target(&key, TargetUse::Submit).await? else {
+            let Some(candidate) = self.build_dispatch_target(&key, TargetUse::Submit).await? else {
                 continue;
             };
+            let target = candidate.target;
             let effect = self.adapter.record_fact(
                 &self.writer,
                 GatewayFact::RecheckConfirmed {
@@ -369,13 +404,14 @@ impl AdapterRuntime {
             let Effect::QueryGateway { key, attempt, .. } = effect else {
                 continue;
             };
-            let Some(target) = self
+            let Some(candidate) = self
                 .build_dispatch_target(&key, TargetUse::Reconcile)
                 .await?
             else {
                 deferred += 1;
                 continue;
             };
+            let target = candidate.target;
             match bridge.query_status(&target).await {
                 QueryStatusOutcome::Found {
                     receipt_id,
@@ -432,10 +468,11 @@ impl AdapterRuntime {
             .collect();
 
         for key in candidates {
-            let Some(target) = self.build_dispatch_target(&key, TargetUse::Submit).await? else {
+            let Some(candidate) = self.build_dispatch_target(&key, TargetUse::Submit).await? else {
                 deferred += 1;
                 continue;
             };
+            let before = self.adapter.submissions[&key].clone();
             let effect = self.adapter.record_fact(
                 &self.writer,
                 GatewayFact::DispatchStarted { key: key.clone() },
@@ -455,6 +492,17 @@ impl AdapterRuntime {
             // Persist `Dispatching` to SQLite BEFORE performing any external submit.
             self.adapter.persist(&self.writer, &self.config.db_path)?;
 
+            // Bind the durable attempt to the same Host generation. No
+            // gateway call has begun, so a failed check is safe to roll back.
+            let checked = self.build_dispatch_target(&key, TargetUse::Submit).await;
+            if !matches!(&checked, Ok(Some(current)) if current == &candidate) {
+                self.adapter.submissions.insert(key, before);
+                self.adapter.persist(&self.writer, &self.config.db_path)?;
+                checked?;
+                deferred += 1;
+                continue;
+            }
+            let target = candidate.target;
             match bridge.submit(&target).await {
                 SubmitOutcome::Accepted {
                     receipt_id,
