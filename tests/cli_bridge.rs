@@ -40,6 +40,7 @@ fn write_fake_cli(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 fn make_target(task_id: &str, content: &str, source_sha256: &str) -> DispatchTarget {
     DispatchTarget {
+        binding: None,
         submission_key: format!("submit:del-1:{task_id}"),
         task_id: task_id.to_string(),
         delivery_id: "del-1".to_string(),
@@ -324,5 +325,59 @@ printf '","gaps":[{"id":"L-big-cat","status":"open","points":2}]}\n'
     assert!(
         start.elapsed() < Duration::from_secs(3),
         "timeout must kill process group promptly instead of waiting 30s on descendant pipe"
+    );
+}
+
+#[tokio::test]
+async fn desk_claim_stages_only_its_lean_file_and_waits_for_acceptance() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let repo = state.join("L-erdos-test");
+    fs::create_dir_all(repo.join("lean/Conjectures/Erdos")).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    let cli = write_fake_cli(
+        temp.path(),
+        "desk",
+        r#"
+case "$1" in
+claim)
+    test "$2" = "L-erdos-test"
+    test "$3" = "--problem"
+    test "$4" = "erdos"
+    echo '{"problem":"erdos","handle":"team","gap":{"id":"L-erdos-test","file":"lean/Conjectures/Erdos/Test.lean"}}' > .git/goldbach-lease.json
+    ;;
+submit)
+    test "$6" = "--no-kproof"
+    test "$(git ls-tree --name-only -r HEAD)" = "lean/Conjectures/Erdos/Test.lean"
+    echo '{"submission_id":"registration"}'
+    ;;
+status)
+    git rev-parse HEAD >/dev/null
+    echo '{"submission_id":"registration","gap":"L-erdos-test","verdict":"ACCEPTED"}'
+    ;;
+esac"#,
+    );
+    let bridge =
+        GoldbachCliBridge::new(cli, state, Url::parse("https://www.goldbach.tech").unwrap())
+            .unwrap();
+    assert!(!bridge.checkout_ready("L-unmounted"));
+    assert!(bridge.checkout_ready("L-erdos-test"));
+    let body = "theorem Conjectures.Erdos.Test : True := by trivial";
+    let mut target = make_target("L-erdos-test", body, &sha256_hex(body.as_bytes()));
+    target.binding = Some(("erdos".into(), "team".into()));
+    assert_eq!(bridge.submit(&target).await, SubmitOutcome::OutcomeUnknown);
+    assert!(matches!(
+        bridge.query_status(&target).await,
+        QueryStatusOutcome::Found { .. }
+    ));
+    target.binding = Some(("goldbach".into(), "team".into()));
+    assert_eq!(
+        bridge.query_status(&target).await,
+        QueryStatusOutcome::Unavailable
     );
 }

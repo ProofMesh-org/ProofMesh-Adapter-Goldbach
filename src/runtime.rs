@@ -5,6 +5,7 @@
 
 mod settle;
 mod sync;
+mod tasks;
 
 use crate::adapter::{
     Adapter, AdapterError, Disposition, Effect, EventEnvelope, GatewayEvent, GatewayFact,
@@ -155,10 +156,13 @@ impl AdapterRuntime {
         let mut newly_assigned: Vec<(String, u64)> = Vec::new();
 
         for _ in 0..200 {
-            let page = self
-                .host
-                .list_deliveries(&self.config.project_id, after.as_deref(), 50)
-                .await?;
+            let page = if self.config.task_gateway {
+                self.task_page().await?
+            } else {
+                self.host
+                    .list_deliveries(&self.config.project_id, after.as_deref(), 50)
+                    .await?
+            };
             let items = page
                 .get("items")
                 .or_else(|| page.get("deliveries"))
@@ -231,7 +235,12 @@ impl AdapterRuntime {
                         authorization_version: auth_version,
                     },
                 };
-                match self.adapter.ingest(&self.writer, envelope, ts) {
+                match self.adapter.ingest_from_feed(
+                    &self.writer,
+                    envelope,
+                    ts,
+                    self.config.task_gateway,
+                ) {
                     Ok(receipt) => {
                         if !receipt.deduplicated {
                             if is_new_pos {
@@ -251,7 +260,7 @@ impl AdapterRuntime {
                 }
             }
             let next_after = page["next_after"].as_str().map(str::to_string).or(last_id);
-            if items.len() < 50 || next_after == after {
+            if self.config.task_gateway || items.len() < 50 || next_after == after {
                 break;
             }
             after = next_after;
@@ -273,10 +282,13 @@ impl AdapterRuntime {
             .collect();
 
         for (key, delivery_id, merge_version, expected_sha) in awaiting {
-            let detail = self
-                .host
-                .get_delivery(&self.config.project_id, &delivery_id)
-                .await?;
+            let detail = if self.config.task_gateway {
+                self.task_detail(&delivery_id).await?
+            } else {
+                self.host
+                    .get_delivery(&self.config.project_id, &delivery_id)
+                    .await?
+            };
             let review_status = detail["review_status"].as_str().unwrap_or("");
             let evidence = detail["evidence_level"].as_str().unwrap_or("");
             let version = detail["version"].as_u64().unwrap_or(0);
@@ -285,7 +297,7 @@ impl AdapterRuntime {
                 .or_else(|| detail["source_sha256"].as_str())
                 .unwrap_or("");
             if review_status == "accepted"
-                && evidence == "l2_merged"
+                && evidence == crate::adapter::expected_evidence(self.config.task_gateway)
                 && version == merge_version
                 && sha == expected_sha
             {
@@ -356,7 +368,7 @@ impl AdapterRuntime {
             let Effect::QueryGateway { key, attempt, .. } = effect else {
                 continue;
             };
-            let Some(target) = self.build_dispatch_target(&key).await? else {
+            let Some(target) = self.build_dispatch_target(&key, true).await? else {
                 continue;
             };
             match bridge.query_status(&target).await {
@@ -377,7 +389,7 @@ impl AdapterRuntime {
                         ts,
                     )?;
                     self.persist_reconciled_with_staged_pass(
-                        &target.task_id,
+                        &target,
                         &receipt_id,
                         run_id,
                         version
@@ -415,9 +427,13 @@ impl AdapterRuntime {
             .collect();
 
         for key in candidates {
-            let Some(target) = self.build_dispatch_target(&key).await? else {
+            let Some(target) = self.build_dispatch_target(&key, false).await? else {
                 continue;
             };
+            if self.config.task_gateway && !bridge.checkout_ready(&target.task_id) {
+                deferred += 1;
+                continue;
+            }
             let effect = self.adapter.record_fact(
                 &self.writer,
                 GatewayFact::DispatchStarted { key: key.clone() },
@@ -455,7 +471,7 @@ impl AdapterRuntime {
                         ts,
                     )?;
                     self.persist_reconciled_with_staged_pass(
-                        &target.task_id,
+                        &target,
                         &receipt_id,
                         run_id,
                         version
@@ -505,14 +521,42 @@ impl AdapterRuntime {
     async fn build_dispatch_target(
         &self,
         key: &str,
+        query_only: bool,
     ) -> Result<Option<DispatchTarget>, RuntimeError> {
         let Some(sub) = self.adapter.submissions.get(key) else {
             return Ok(None);
         };
-        let detail = self
-            .host
-            .get_delivery(&self.config.project_id, &sub.delivery_id)
-            .await?;
+        let mut binding = None;
+        let detail = if self.config.task_gateway {
+            let Some((desk, id)) = sub
+                .delivery_id
+                .strip_prefix("merged:")
+                .and_then(|v| v.split_once(':'))
+            else {
+                return Ok(None);
+            };
+            if query_only {
+                binding = Some((desk.to_string(), String::new()));
+                json!({"work_id":id})
+            } else {
+                let task = self.task_detail(&sub.delivery_id).await?;
+                if task["version"] != sub.merge_version
+                    || task["content_sha256"] != sub.source_sha256
+                    || !self.check_task_for_send(desk, id, &task).await?
+                {
+                    return Ok(None);
+                }
+                binding = Some((
+                    desk.to_string(),
+                    task["account"].as_str().unwrap_or_default().to_owned(),
+                ));
+                task
+            }
+        } else {
+            self.host
+                .get_delivery(&self.config.project_id, &sub.delivery_id)
+                .await?
+        };
         let task_id = detail["work_id"]
             .as_str()
             .unwrap_or(&sub.delivery_id)
@@ -526,7 +570,20 @@ impl AdapterRuntime {
             .as_str()
             .unwrap_or("proofmesh-v4")
             .to_string();
+        if !self.config.task_gateway && self.config.problems() != ["goldbach"] {
+            let cache = self.store.load_catalogue_cache()?;
+            let Some(entry) = cache.get(&task_id) else {
+                return Ok(None);
+            };
+            if !query_only
+                && (!entry.listed || !self.config.problems().contains(&entry.problem.as_str()))
+            {
+                return Ok(None);
+            }
+            binding = Some((entry.problem.clone(), String::new()));
+        }
         Ok(Some(DispatchTarget {
+            binding,
             submission_key: sub.key.clone(),
             task_id,
             delivery_id: sub.delivery_id.clone(),
@@ -543,7 +600,7 @@ impl AdapterRuntime {
     /// one SQLite `BEGIN IMMEDIATE` transaction.
     fn persist_reconciled_with_staged_pass(
         &mut self,
-        task_id: &str,
+        target: &DispatchTarget,
         receipt_key: &str,
         run_id: Option<u64>,
         version: Option<u64>,
@@ -561,15 +618,21 @@ impl AdapterRuntime {
         }
         let pass = StagedProblemPass {
             receipt_key: receipt_key.to_string(),
-            task_id: task_id.to_string(),
-            desk: Some(self.config.desk.clone()),
+            task_id: target.task_id.clone(),
+            desk: Some(
+                target
+                    .binding
+                    .as_ref()
+                    .map(|(d, _)| d.clone())
+                    .unwrap_or_else(|| self.config.desk.clone()),
+            ),
             ratio_vector: ratios,
             captured_at: now,
             confirmed: false,
             confirmed_points: 0.,
             confirmed_verdict: None,
             confirmed_awards: None,
-            gap: Some(task_id.to_string()),
+            gap: Some(target.task_id.clone()),
             run_id,
             version,
             total_points,
@@ -607,6 +670,8 @@ impl AdapterRuntime {
         Ok(json!({
             "project_id": self.config.project_id,
             "desk": self.config.desk,
+            "problems":self.config.problems(),
+            "task_gateway":self.config.task_gateway,
             "writer": self.writer,
             "contiguous_position": self.adapter.contiguous_position,
             "submissions": self.adapter.submissions.len(),

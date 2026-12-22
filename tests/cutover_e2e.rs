@@ -391,12 +391,12 @@ impl MockGatewayBridge {
 impl GatewayBridge for MockGatewayBridge {
     fn read_catalogue<'a>(
         &'a self,
-        _problem: &'a str,
+        problem: &'a str,
     ) -> BoxFuture<'a, Result<CatalogueBundle, TransportError>> {
-        Box::pin(async {
+        Box::pin(async move {
             let rev = "0123456789abcdef0123456789abcdef01234567";
             let row = json!({
-                "id": "L-even-prime",
+                "id": if problem=="erdos" {"L-erdos-test"} else {"L-even-prime"},
                 "status": "open",
                 "points": 5,
                 "readiness": "ready"
@@ -450,6 +450,8 @@ fn test_config(db_path: std::path::PathBuf, host_url: &str, site_url: &str) -> R
         manifest_version: "0.1.0".into(),
         work_kind: "theorem".into(),
         desk: "D1".into(),
+        desks: vec!["goldbach".into()],
+        task_gateway: false,
         writer_id: "adapter-1".into(),
         writer_epoch: 1,
         full_sync_interval_secs: 300.,
@@ -1422,4 +1424,84 @@ async fn priority_sync_updates_cache_and_full_sync_preserves_first_seen_history(
             .await,
         Err(TransportError::InvalidUrl)
     ));
+}
+
+#[tokio::test]
+async fn planner_gateway_routes_two_desks_rechecks_and_recovers_erdos_receipt() {
+    use sha2::{Digest, Sha256};
+    let content = "theorem Conjectures.Erdos.Test : True := by trivial";
+    let task = Arc::new(Mutex::new(json!({
+        "account":"team","mode":"before_submit","submit_format":"source","backend":"lean",
+        "task_id":"L-erdos-test","merge_version":1,"status":"PREFLIGHT_PASSED",
+        "catalogue_paused":false,"dispatch_enabled":true,"source":content,
+        "module_name":"Conjectures.Erdos.Test","imports":["Mathlib"],"frozen_statement":"True"
+    })));
+    let current = task.clone();
+    let host = Router::new()
+        .route(
+            "/api/admin/goldbach",
+            get(|| async {
+                Json(json!({
+                    "account":"team","mode":"before_submit","submit_format":"source",
+                    "preflight_candidates":["L-erdos-test"]
+                }))
+            }),
+        )
+        .route(
+            "/api/admin/goldbach/L-erdos-test",
+            get(move || {
+                let response = current.lock().unwrap().clone();
+                async move { Json(response) }
+            }),
+        );
+    let site=Router::new().route("/problems/erdos/api/task",get(|headers:HeaderMap|async move {
+        assert!(headers["accept-encoding"].to_str().unwrap().contains("gzip"));
+        Json(json!({"id":"L-erdos-test","proved":false,"file":"lean/Conjectures/Erdos/Test.lean","statement":"True","imports":[]}))
+    }));
+    let (host_url, _host_stop) = spawn_router(host).await;
+    let (site_url, _site_stop) = spawn_router(site).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path().join("two.sqlite3"), &host_url, &site_url);
+    cfg.desks = vec!["goldbach".into(), "erdos".into()];
+    cfg.task_gateway = true;
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Found {
+            receipt_id: "accepted-erdos".into(),
+            source_sha256: format!("{:x}", Sha256::digest(content.as_bytes())),
+            version: Some(1),
+            run_id: Some(7),
+            total_points: Some(1.),
+        },
+    );
+    assert_eq!(rt.sync_tick(&bridge, 1000.).await.unwrap()["checked"], 2);
+    let cache = rt.store.load_catalogue_cache().unwrap();
+    assert_eq!(cache["L-even-prime"].problem, "goldbach");
+    assert_eq!(cache["L-erdos-test"].problem, "erdos");
+    let now = pm_goldbach_adapter::runtime::now_ms();
+    assert_eq!(
+        rt.ingest_deliveries_tick(now).await.unwrap()["rechecked"],
+        1
+    );
+    task.lock().unwrap()["catalogue_paused"] = json!(true);
+    rt.reconcile_and_dispatch_tick(&bridge, now).await.unwrap();
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    task.lock().unwrap()["catalogue_paused"] = json!(false);
+    rt.reconcile_and_dispatch_tick(&bridge, now + 1)
+        .await
+        .unwrap();
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    drop(rt);
+    task.lock().unwrap()["source"] = Value::Null;
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    rt.reconcile_and_dispatch_tick(&bridge, now + 2)
+        .await
+        .unwrap();
+    assert!(rt
+        .store
+        .load_staged_pass("erdos", "accepted-erdos")
+        .unwrap()
+        .is_some());
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
 }

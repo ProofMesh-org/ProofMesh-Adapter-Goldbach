@@ -6,7 +6,7 @@
 //!   is ever blindly retried by the transport layer.
 //! - Every response is streamed with a hard byte cap BEFORE JSON parsing.
 //! - Error values never echo raw response bodies or credentials.
-//! - `ProofMeshHostClient` calls ONLY real `/api/v4/projects` routes (plus an
+//! - `ProofMeshHostClient` calls project and authorized task gateway routes (plus an
 //!   explicitly configured settlement sink URL when provided).
 //! - `GoldbachSiteClient` calls ONLY real upstream endpoints:
 //!   `GET /api/task?lemma=<id>` and signed `POST /api/internal/proofmesh/distributions`.
@@ -172,6 +172,12 @@ impl ProofMeshHostClient {
         url: Url,
         body: Option<&Value>,
     ) -> Result<Value, TransportError> {
+        // The Planner detail includes the entire 2 MiB Lean module as escaped JSON.
+        let limit = if url.path().starts_with("/api/admin/goldbach/") {
+            5 * 1024 * 1024
+        } else {
+            MAX_API_RESPONSE_BYTES
+        };
         let mut req = self.client.request(method, url);
         if let Some(tok) = &self.token {
             req = req.bearer_auth(tok);
@@ -196,8 +202,18 @@ impl ProofMeshHostClient {
                 retry_after_ms,
             });
         }
-        let bytes = read_body_capped(response, MAX_API_RESPONSE_BYTES).await?;
+        let bytes = read_body_capped(response, limit).await?;
         serde_json::from_slice(&bytes).map_err(|_| TransportError::Decode)
+    }
+
+    pub async fn task_gateway(&self, gap: Option<&str>) -> Result<Value, TransportError> {
+        let path = match gap {
+            None => "/api/admin/goldbach".to_string(),
+            Some(id) if crate::is_goldbach_gap_id(id) => format!("/api/admin/goldbach/{id}"),
+            _ => return Err(TransportError::InvalidUrl),
+        };
+        self.send_json(Method::GET, self.endpoint(&path)?, None)
+            .await
     }
 
     /// `GET /api/v4/projects/{project}`
@@ -321,9 +337,28 @@ impl GoldbachSiteClient {
 
     /// `GET /api/task?lemma=<gap_id>` (exact upstream `pm-host::host_sync::PublicReader::detail`).
     pub async fn fetch_task_detail(&self, gap_id: &str) -> Result<Value, TransportError> {
+        self.fetch_desk_task("goldbach", gap_id).await
+    }
+
+    pub async fn fetch_desk_task(
+        &self,
+        problem: &str,
+        gap_id: &str,
+    ) -> Result<Value, TransportError> {
+        let path = match problem {
+            "goldbach" => "/api/task".to_owned(),
+            slug if !slug.is_empty()
+                && slug
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
+            {
+                format!("/problems/{slug}/api/task")
+            }
+            _ => return Err(TransportError::InvalidUrl),
+        };
         let mut url = self
             .base_url
-            .join("/api/task")
+            .join(&path)
             .map_err(|_| TransportError::InvalidUrl)?;
         url.query_pairs_mut().append_pair("lemma", gap_id);
         let mut req = self.client.get(url);
@@ -442,6 +477,8 @@ pub enum QueryStatusOutcome {
 /// Request metadata passed to `GatewayBridge::submit` and `query_status`.
 #[derive(Clone, Debug)]
 pub struct DispatchTarget {
+    /// Expected official lease desk and optional gateway account.
+    pub binding: Option<(String, String)>,
     pub submission_key: String,
     pub task_id: String,
     pub delivery_id: String,
@@ -463,6 +500,10 @@ pub trait GatewayBridge: Send + Sync {
         &'a self,
         problem: &'a str,
     ) -> BoxFuture<'a, Result<CatalogueBundle, TransportError>>;
+    /// Defer before recording an attempt if the operator has not mounted the checkout.
+    fn checkout_ready(&self, _task_id: &str) -> bool {
+        true
+    }
     /// Submit a verified delivery once. Ambiguous failures MUST return `OutcomeUnknown`.
     fn submit<'a>(&'a self, target: &'a DispatchTarget) -> BoxFuture<'a, SubmitOutcome>;
     /// Authoritatively query whether an in-flight / uncertain submission exists remotely.
@@ -562,7 +603,7 @@ fn read_regular_bounded(checkout: &Path, path: &Path, limit: u64) -> Option<Vec<
 }
 
 /// Inspect `.git/goldbach-lease.json` inside `checkout` for a declared `gap.file`.
-fn lease_declared_proof_file(checkout: &Path) -> Option<PathBuf> {
+fn checkout_lease(checkout: &Path) -> Option<Value> {
     let git_dir = checkout.join(".git");
     if !std::fs::symlink_metadata(&git_dir)
         .ok()
@@ -575,7 +616,27 @@ fn lease_declared_proof_file(checkout: &Path) -> Option<PathBuf> {
         &git_dir.join("goldbach-lease.json"),
         MAX_API_RESPONSE_BYTES,
     )?;
-    let lease: Value = serde_json::from_slice(&lease_bytes).ok()?;
+    serde_json::from_slice(&lease_bytes).ok()
+}
+
+fn matches_lease(dir: &Path, target: &DispatchTarget) -> bool {
+    let Some((problem, account)) = &target.binding else {
+        return true;
+    };
+    let Some(lease) = checkout_lease(dir) else {
+        return false;
+    };
+    lease["problem"] == *problem
+        && lease["gap"]["id"] == target.task_id
+        && (account.is_empty()
+            || lease["handle"]
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case(account)))
+        && lease_declared_proof_file(dir).is_some()
+}
+
+fn lease_declared_proof_file(checkout: &Path) -> Option<PathBuf> {
+    let lease = checkout_lease(checkout)?;
     let rel = lease["gap"]["file"].as_str()?;
     safe_checkout_subpath(checkout, rel)
 }
@@ -631,6 +692,68 @@ fn verify_or_stage_checkout_proof(checkout: &Path, target: &DispatchTarget) -> R
         return Err(409);
     }
     Ok(disk_sha)
+}
+
+/// Prepare the single assigned file in an operator-provisioned dedicated
+/// checkout. Never replace user edits, stage unrelated changes, or push Git.
+fn stage_task_file(dir: &Path, target: &DispatchTarget) -> bool {
+    use std::io::Write;
+    let Some(file) = lease_declared_proof_file(dir) else {
+        return false;
+    };
+    let Ok(rel) = file.strip_prefix(dir) else {
+        return false;
+    };
+    if !rel.starts_with("lean/Conjectures") || rel.extension().is_none_or(|ext| ext != "lean") {
+        return false;
+    }
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    if parent.canonicalize().ok().as_deref() != Some(parent) {
+        return false;
+    }
+    if file.symlink_metadata().is_ok() {
+        return hash_checkout_proof(dir).as_deref() == Some(&target.source_sha256);
+    }
+    let Ok(mut out) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+    else {
+        return false;
+    };
+    if out.write_all(target.content.as_bytes()).is_err() || out.sync_all().is_err() {
+        return false;
+    }
+    drop(out);
+    for args in [
+        vec!["add", "--"],
+        vec!["commit", "--only", "-m", "Submit verified Lean proof", "--"],
+    ] {
+        if !Command::new("git")
+            .current_dir(dir)
+            .env_clear()
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=ProofMesh",
+                "-c",
+                "user.email=proofmesh@localhost",
+            ])
+            .args(args)
+            .arg(rel)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Production CLI bridge invoking the operator-configured absolute `goldbach` binary
@@ -815,7 +938,16 @@ impl GoldbachCliBridge {
             MAX_CATALOGUE_OUTPUT_BYTES,
         )?;
         let manifest: Value = serde_json::from_slice(&bytes).map_err(|_| TransportError::Decode)?;
-        let active = manifest["gaps"].as_array().cloned().unwrap_or_default();
+        if manifest["desk"]
+            .as_str()
+            .is_some_and(|desk| desk != problem)
+        {
+            return Err(TransportError::Decode);
+        }
+        let active = manifest["gaps"]
+            .as_array()
+            .cloned()
+            .ok_or(TransportError::Decode)?;
         Ok((manifest.clone(), manifest, active))
     }
 
@@ -826,6 +958,49 @@ impl GoldbachCliBridge {
                 retry_after_ms: None,
             };
         };
+        if let Some((problem, account)) = &target.binding {
+            if !account.is_empty() {
+                if target.content.is_empty()
+                    || sha256_hex(target.content.as_bytes()) != target.source_sha256
+                {
+                    return SubmitOutcome::ConfirmedAbsent {
+                        http_status: 422,
+                        retry_after_ms: None,
+                    };
+                }
+                // Only the opt-in Planner gateway may claim. A missing mount,
+                // an existing lease or unrecognised checkout never triggers a claim.
+                let git = dir.join(".git");
+                if git.symlink_metadata().is_ok_and(|m| m.is_dir())
+                    && git
+                        .join("goldbach-lease.json")
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && self
+                        .run_cli_blocking(
+                            &dir,
+                            &["claim", &target.task_id, "--problem", problem],
+                            self.submit_timeout,
+                            MAX_API_RESPONSE_BYTES,
+                        )
+                        .is_err()
+                {
+                    return SubmitOutcome::OutcomeUnknown;
+                }
+                if !matches_lease(&dir, target) || !stage_task_file(&dir, target) {
+                    return SubmitOutcome::ConfirmedAbsent {
+                        http_status: 409,
+                        retry_after_ms: None,
+                    };
+                }
+            }
+        }
+        if !matches_lease(&dir, target) {
+            return SubmitOutcome::ConfirmedAbsent {
+                http_status: 409,
+                retry_after_ms: None,
+            };
+        }
         let disk_sha = match verify_or_stage_checkout_proof(&dir, target) {
             Ok(sha) => sha,
             Err(status) => {
@@ -835,22 +1010,32 @@ impl GoldbachCliBridge {
                 };
             }
         };
-        match self.run_cli_blocking(
-            &dir,
-            &[
-                "submit",
-                "--model",
-                &target.model,
-                "--harness",
-                &target.harness,
-            ],
-            self.submit_timeout,
-            MAX_API_RESPONSE_BYTES,
-        ) {
+        let mut args = vec![
+            "submit",
+            "--model",
+            &target.model,
+            "--harness",
+            &target.harness,
+        ];
+        if target
+            .binding
+            .as_ref()
+            .is_some_and(|(_, account)| !account.is_empty())
+        {
+            args.push("--no-kproof");
+        }
+        match self.run_cli_blocking(&dir, &args, self.submit_timeout, MAX_API_RESPONSE_BYTES) {
             Ok(bytes) => {
                 let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
                     return SubmitOutcome::OutcomeUnknown;
                 };
+                // Official submit normally returns a registration, not a verdict.
+                // Stay query-only until status confirms the same task was accepted.
+                if target.binding.is_some()
+                    && (v["verdict"] != "ACCEPTED" || v["gap"] != target.task_id)
+                {
+                    return SubmitOutcome::OutcomeUnknown;
+                }
                 if v["verdict"].as_str() == Some("REJECTED") {
                     return SubmitOutcome::OutcomeUnknown;
                 }
@@ -885,6 +1070,9 @@ impl GoldbachCliBridge {
             // `NotFound`, which would authorize a duplicate submission retry.
             return QueryStatusOutcome::Unavailable;
         };
+        if !matches_lease(&dir, target) {
+            return QueryStatusOutcome::Unavailable;
+        }
         let Ok(bytes) = self.run_cli_blocking(
             &dir,
             &["status", "--json"],
@@ -896,6 +1084,9 @@ impl GoldbachCliBridge {
         let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
             return QueryStatusOutcome::Unavailable;
         };
+        if target.binding.is_some() && v["gap"] != target.task_id {
+            return QueryStatusOutcome::Unavailable;
+        }
         let submission_id = v["submission_id"]
             .as_str()
             .map(str::trim)
@@ -932,6 +1123,14 @@ impl GoldbachCliBridge {
 }
 
 impl GatewayBridge for GoldbachCliBridge {
+    fn checkout_ready(&self, task_id: &str) -> bool {
+        self.resolve_checkout_dir(task_id).is_some_and(|dir| {
+            dir.join(".git")
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir())
+        })
+    }
+
     fn read_catalogue<'a>(
         &'a self,
         problem: &'a str,

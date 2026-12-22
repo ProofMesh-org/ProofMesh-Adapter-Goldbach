@@ -104,6 +104,10 @@ pub struct RuntimeConfig {
     pub work_kind: String,
     /// Desk identifier for `(desk, submission_id)` scoping; must not contain `:`.
     pub desk: String,
+    /// Ordered CLI problem slugs. Empty preserves the single-desk configuration.
+    pub desks: Vec<String>,
+    /// Explicit operator opt-in for the Planner-only task gateway.
+    pub task_gateway: bool,
     /// Writer ID & monotonic epoch for `Adapter` single-writer fencing.
     pub writer_id: String,
     pub writer_epoch: u64,
@@ -124,6 +128,14 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    pub fn problems(&self) -> Vec<&str> {
+        if self.desks.is_empty() {
+            vec![&self.desk]
+        } else {
+            self.desks.iter().map(String::as_str).collect()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.project_id.trim().is_empty() {
             return Err(ConfigError::Invalid(
@@ -136,6 +148,24 @@ impl RuntimeConfig {
                 "PROOFMESH_GOLDBACH_DESK",
                 "must be non-empty and must not contain ':'",
             ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for slug in self.problems() {
+            if slug.is_empty()
+                || slug.len() > 80
+                || !seen.insert(slug)
+                || !slug.split('-').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                })
+            {
+                return Err(ConfigError::Invalid(
+                    "PROOFMESH_GOLDBACH_DESKS",
+                    "expected distinct lowercase problem slugs",
+                ));
+            }
         }
         if self.writer_id.trim().is_empty() || self.writer_epoch == 0 {
             return Err(ConfigError::Invalid(
@@ -248,6 +278,10 @@ impl RuntimeConfig {
             manifest_version: non_empty_env("PROOFMESH_MANIFEST_VERSION")
                 .unwrap_or_else(|| "0.1.0".into()),
             work_kind: non_empty_env("PROOFMESH_WORK_KIND").unwrap_or_else(|| "theorem".into()),
+            desks: non_empty_env("PROOFMESH_GOLDBACH_DESKS")
+                .map(|list| list.split(',').map(|s| s.trim().to_string()).collect())
+                .unwrap_or_default(),
+            task_gateway: non_empty_env("PROOFMESH_GOLDBACH_TASK_GATEWAY").as_deref() == Some("1"),
             desk: non_empty_env("PROOFMESH_GOLDBACH_DESK").unwrap_or_else(|| "goldbach".into()),
             writer_id: non_empty_env("PROOFMESH_WRITER_ID")
                 .unwrap_or_else(|| "goldbach-adapter".into()),
@@ -372,6 +406,8 @@ mod tests {
             manifest_version: "0.1.0".into(),
             work_kind: "theorem".into(),
             desk: "goldbach".into(),
+            desks: vec![],
+            task_gateway: false,
             writer_id: "w1".into(),
             writer_epoch: 1,
             full_sync_interval_secs: 300.,
@@ -411,6 +447,8 @@ mod tests {
             manifest_version: "0.1.0".into(),
             work_kind: "theorem".into(),
             desk: "goldbach".into(),
+            desks: vec![],
+            task_gateway: false,
             writer_id: "w1".into(),
             writer_epoch: 1,
             full_sync_interval_secs: 300.,
