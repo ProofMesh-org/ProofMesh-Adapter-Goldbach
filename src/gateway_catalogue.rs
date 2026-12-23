@@ -81,6 +81,38 @@ fn gaps(source: &Value) -> Result<BTreeMap<&str, &Value>, MergeError> {
     )
 }
 
+/// Validate the manifest's desk declaration against the queried `problem`.
+///
+/// Supports both explicit string tags (`"desk": "erdos"`), the live
+/// `goldbach-proofs-cli` `catalogue-status` object shape
+/// (`"desk": {"assignments": {...}}`), and legacy single-desk `goldbach`
+/// snapshots that omit `desk`.
+pub(crate) fn manifest_matches_desk(manifest: &Value, problem: &str, strict_desk: bool) -> bool {
+    if let Some(p) = manifest.get("problem").filter(|v| !v.is_null()) {
+        if p.as_str() != Some(problem) {
+            return false;
+        }
+    }
+    match manifest.get("desk") {
+        Some(Value::String(desk)) => desk == problem,
+        Some(Value::Object(obj)) => {
+            if !obj.get("assignments").is_some_and(Value::is_object) {
+                return false;
+            }
+            for key in ["desk", "slug", "problem"] {
+                if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+                    if v.as_str() != Some(problem) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        None | Some(Value::Null) => !strict_desk && problem == "goldbach",
+        _ => false,
+    }
+}
+
 impl DeskSnapshot<'_> {
     fn validate(&self, multi_desk: bool) -> Result<&str, MergeError> {
         if self.problem.is_empty()
@@ -92,10 +124,8 @@ impl DeskSnapshot<'_> {
         {
             return Err(MergeError::InvalidSnapshot);
         }
-        match self.manifest.get("desk") {
-            Some(Value::String(desk)) if desk == self.problem => {}
-            None | Some(Value::Null) if !multi_desk && self.problem == "goldbach" => {}
-            _ => return Err(MergeError::InvalidSnapshot),
+        if !manifest_matches_desk(self.manifest, self.problem, multi_desk) {
+            return Err(MergeError::InvalidSnapshot);
         }
         self.manifest["catalogue_revision"]
             .as_str()
@@ -636,5 +666,63 @@ mod active_tasks_tests {
         .unwrap();
         assert_eq!(merged.items["L-g1"].problem, "goldbach");
         assert_eq!(merged.items["L-e1"].problem, "erdos");
+
+        // Live goldbach-proofs-cli emits `"desk": {"assignments": {...}}`.
+        let g_live = json!({
+            "desk": {"assignments": {"L-g1": "working"}},
+            "catalogue_revision": rev,
+            "gaps": [g_row.clone()]
+        });
+        let e_live = json!({
+            "desk": {"assignments": {}},
+            "catalogue_revision": rev,
+            "gaps": [e_row.clone()]
+        });
+        let merged_live = merge(
+            &[
+                DeskSnapshot {
+                    problem: "goldbach",
+                    manifest: &g_live,
+                    registry: &empty_reg,
+                    active: std::slice::from_ref(&g_row),
+                    available: Some(1),
+                },
+                DeskSnapshot {
+                    problem: "erdos",
+                    manifest: &e_live,
+                    registry: &empty_reg,
+                    active: std::slice::from_ref(&e_row),
+                    available: Some(1),
+                },
+            ],
+            &existing,
+            &Value::Null,
+            100.0,
+        )
+        .unwrap();
+        assert_eq!(merged_live.items["L-g1"].problem, "goldbach");
+        assert_eq!(merged_live.items["L-e1"].problem, "erdos");
+
+        // Malformed object or mismatched embedded desk slug is still rejected.
+        for bad in [
+            json!({"desk": {}, "catalogue_revision": rev, "gaps": [e_row.clone()]}),
+            json!({"desk": {"assignments": {}, "problem": "goldbach"}, "catalogue_revision": rev, "gaps": [e_row.clone()]}),
+        ] {
+            assert_eq!(
+                merge(
+                    &[DeskSnapshot {
+                        problem: "erdos",
+                        manifest: &bad,
+                        registry: &empty_reg,
+                        active: std::slice::from_ref(&e_row),
+                        available: Some(1),
+                    }],
+                    &existing,
+                    &Value::Null,
+                    100.0,
+                ),
+                Err(MergeError::InvalidSnapshot)
+            );
+        }
     }
 }

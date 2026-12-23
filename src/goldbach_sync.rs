@@ -284,7 +284,6 @@ impl ExternalState {
         for key in [
             "proved",
             "resolved",
-            "refutation",
             "grace_period",
             "answer_review",
             "claims_closed",
@@ -293,9 +292,26 @@ impl ExternalState {
                 return None;
             }
         }
+        // Live upstream `/api/task` returns `refutation` as either `null`, a
+        // boolean, or a rich object `{"status": "verified", ...}`.
+        let (refutation_verified, refutation_pending) = match &raw["refutation"] {
+            Value::Null | Value::Bool(false) => (false, false),
+            Value::Bool(true) => (true, false),
+            Value::Object(obj) if obj.is_empty() => (false, false),
+            Value::Object(obj) => {
+                let verified = obj.get("status").and_then(Value::as_str).is_some_and(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "verified" | "accepted" | "proved"
+                    )
+                });
+                (verified, !verified)
+            }
+            _ => return None,
+        };
         let state = if raw["proved"] == true
             || raw["resolved"] == true
-            || raw["refutation"] == true
+            || refutation_verified
             || matches!(
                 status.as_str(),
                 "proved" | "resolved" | "closed" | "refuted"
@@ -307,11 +323,64 @@ impl ExternalState {
             ExternalState::Review
         } else if raw["claims_closed"] == true {
             ExternalState::ClosedClaims
+        } else if refutation_pending {
+            ExternalState::Unknown
         } else if status == "open" || (status.is_empty() && raw["proved"] == false) {
             ExternalState::Open
         } else {
             ExternalState::Unknown
         };
         Some(state)
+    }
+}
+
+#[cfg(test)]
+mod external_state_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_live_upstream_refutation_object_as_solved() {
+        let raw = json!({
+            "id": "L-goldbach-acant-energy-s08",
+            "proved": false,
+            "resolved": true,
+            "claims_closed": false,
+            "refutation": {
+                "status": "verified",
+                "pr": 0,
+                "handle": "wutuo6"
+            },
+            "file": "lean/Conjectures/Goldbach/AcantEnergyS08.lean",
+            "statement": "True"
+        });
+        assert_eq!(ExternalState::parse(&raw), Some(ExternalState::Solved));
+        let detail = Detail::parse("L-goldbach-acant-energy-s08", &raw).unwrap();
+        assert_eq!(detail.state, ExternalState::Solved);
+        assert_eq!(detail.module, "Conjectures.Goldbach.AcantEnergyS08");
+
+        // Verified refutation even without `resolved: true` still retires as Solved.
+        let verified_only = json!({
+            "proved": false,
+            "refutation": {"status": "verified"}
+        });
+        assert_eq!(
+            ExternalState::parse(&verified_only),
+            Some(ExternalState::Solved)
+        );
+
+        // Non-verified refutation object is not Open (stays Unknown until confirmed).
+        let pending = json!({
+            "proved": false,
+            "resolved": false,
+            "refutation": {"status": "pending"}
+        });
+        assert_eq!(ExternalState::parse(&pending), Some(ExternalState::Unknown));
+
+        // Non-bool, non-object refutation remains invalid.
+        assert_eq!(
+            ExternalState::parse(&json!({"proved": false, "refutation": 123})),
+            None
+        );
     }
 }

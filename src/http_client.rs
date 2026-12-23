@@ -1152,10 +1152,8 @@ impl GoldbachCliBridge {
             MAX_CATALOGUE_OUTPUT_BYTES,
         )?;
         let manifest: Value = serde_json::from_slice(&bytes).map_err(|_| TransportError::Decode)?;
-        match manifest.get("desk") {
-            Some(Value::String(desk)) if desk == problem => {}
-            None | Some(Value::Null) if !self.strict_desk && problem == "goldbach" => {}
-            _ => return Err(TransportError::Decode),
+        if !crate::gateway_catalogue::manifest_matches_desk(&manifest, problem, self.strict_desk) {
+            return Err(TransportError::Decode);
         }
         let active = manifest["gaps"]
             .as_array()
@@ -1223,20 +1221,13 @@ impl GoldbachCliBridge {
                 };
             }
         };
-        let mut args = vec![
+        let args = [
             "submit",
             "--model",
             &target.model,
             "--harness",
             &target.harness,
         ];
-        if target
-            .binding
-            .as_ref()
-            .is_some_and(|(_, account)| !account.is_empty())
-        {
-            args.push("--no-kproof");
-        }
         match self.run_cli_blocking(&dir, &args, self.submit_timeout, MAX_API_RESPONSE_BYTES) {
             Ok(bytes) => {
                 let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
@@ -1376,13 +1367,22 @@ impl GoldbachCliBridge {
         let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
             return QueryStatusOutcome::Unavailable;
         };
-        let (Ok(submitted), Ok(verdict), Ok(version_field), Ok(source_sha), Ok(content_sha)) = (
+        let (
+            Ok(submitted),
+            Ok(verdict),
+            Ok(state),
+            Ok(version_field),
+            Ok(source_sha),
+            Ok(content_sha),
+        ) = (
             optional_bool(&v, "submitted"),
             optional_str(&v, "verdict"),
+            optional_str(&v, "state"),
             optional_u64(&v, "version"),
             optional_str(&v, "source_sha256"),
             optional_str(&v, "content_sha256"),
-        ) else {
+        )
+        else {
             return QueryStatusOutcome::Unavailable;
         };
         let submission_id = v["submission_id"]
@@ -1391,7 +1391,22 @@ impl GoldbachCliBridge {
             .filter(|s| !s.is_empty());
         match submission_id {
             Some(id) => {
-                if verdict != Some("ACCEPTED")
+                // Live `goldbach-proofs-cli status --json` reports `state: "accepted"`
+                // (sometimes without an uppercase `verdict` field); honor either an
+                // explicit `ACCEPTED` verdict or an unambiguous `state: "accepted"`
+                // with no contradictory verdict.
+                let accepted = match verdict {
+                    Some(v_str) => v_str.eq_ignore_ascii_case("ACCEPTED"),
+                    None => state.is_some_and(|s| s.eq_ignore_ascii_case("accepted")),
+                };
+                let state_rejected = state.is_some_and(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "rejected" | "released" | "expired" | "error"
+                    )
+                });
+                if !accepted
+                    || state_rejected
                     || submitted == Some(false)
                     || v["conflict"] == true
                     || v["rejected"] == true

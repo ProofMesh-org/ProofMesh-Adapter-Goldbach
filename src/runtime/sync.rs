@@ -116,13 +116,18 @@ impl AdapterRuntime {
         let mut next_catalogue_doc = merged.retained.clone();
         let mut imported = 0usize;
         let mut checked = 0u64;
+        let mut fetch_errors = 0u64;
+        let mut parse_errors = 0u64;
 
         for (task_id, item) in &merged.items {
             checked = checked.saturating_add(1);
             let mut raw_gap = item.registered.clone();
-            let listed = item.listed
+            let mut effective_points = item.points;
+            let mut effective_readiness = item.readiness.clone();
+            let mut effective_metadata = item.metadata.clone();
+            let mut listed = item.listed
                 && !matches!(
-                    ExternalState::parse(&item.metadata),
+                    ExternalState::parse(&effective_metadata),
                     Some(
                         ExternalState::Solved
                             | ExternalState::ClosedClaims
@@ -130,15 +135,53 @@ impl AdapterRuntime {
                             | ExternalState::Grace
                     )
                 );
-            let can_import = !self.config.task_gateway
+            let want_detail = !self.config.task_gateway
                 && listed
                 && imported < self.config.import_max
                 && !known_imported.contains(task_id)
-                && item.points.unwrap_or(0) >= self.config.import_min_points;
-            if raw_gap.is_none() && can_import {
+                && effective_points.is_none_or(|p| p >= self.config.import_min_points);
+            let has_full_gap = raw_gap
+                .as_ref()
+                .is_some_and(|g| g["statement"].as_str().is_some_and(|s| !s.is_empty()));
+            if !has_full_gap && want_detail {
                 match self.site.fetch_desk_task(&item.problem, task_id).await {
-                    Ok(detail) => raw_gap = Some(detail),
+                    Ok(detail) => {
+                        if effective_points.is_none() {
+                            effective_points = detail["points"].as_i64();
+                        }
+                        if effective_readiness.is_none() {
+                            effective_readiness = detail["readiness"].as_str().map(str::to_string);
+                        }
+                        if let Some(obj) = detail.as_object() {
+                            let mut merged_meta = effective_metadata
+                                .as_object()
+                                .cloned()
+                                .unwrap_or_else(Map::new);
+                            for key in [
+                                "proved",
+                                "resolved",
+                                "refutation",
+                                "grace_period",
+                                "answer_review",
+                                "claims_closed",
+                                "status",
+                                "points",
+                                "readiness",
+                                "file",
+                                "module",
+                            ] {
+                                if let Some(val) = obj.get(key) {
+                                    merged_meta.insert(key.to_string(), val.clone());
+                                }
+                            }
+                            effective_metadata = Value::Object(merged_meta);
+                        }
+                        raw_gap = Some(detail);
+                    }
                     Err(TransportError::RateLimited { retry_after_secs }) => {
+                        if !cached_batch.is_empty() {
+                            self.store.upsert_catalogue_items(&cached_batch)?;
+                        }
                         let until = now + retry_after_secs;
                         if let Some(next) =
                             checkpoint.progress.advance(Update::RateLimited { until })
@@ -151,10 +194,53 @@ impl AdapterRuntime {
                         }
                         return Ok(json!({"state": "deferred", "retry_after": until}));
                     }
-                    Err(_) => {}
+                    Err(err) => {
+                        fetch_errors = fetch_errors.saturating_add(1);
+                        if fetch_errors <= 5 {
+                            eprintln!(
+                                "goldbach-adapter sync detail fetch failed for {}:{}: {}",
+                                item.problem, task_id, err
+                            );
+                        }
+                    }
                 }
             }
-            let validated_gap = raw_gap.as_ref().and_then(|g| public_gap(g).ok());
+            if let Some(ref detail) = raw_gap {
+                if matches!(
+                    ExternalState::parse(detail),
+                    Some(
+                        ExternalState::Solved
+                            | ExternalState::ClosedClaims
+                            | ExternalState::Review
+                            | ExternalState::Grace
+                    )
+                ) {
+                    listed = false;
+                }
+            }
+            let can_import = !self.config.task_gateway
+                && listed
+                && imported < self.config.import_max
+                && !known_imported.contains(task_id)
+                && effective_points.unwrap_or(0) >= self.config.import_min_points;
+            let validated_gap = match raw_gap.as_ref() {
+                Some(g) => match public_gap(g) {
+                    Ok(parsed) => Some(parsed),
+                    Err(err) => {
+                        if can_import {
+                            parse_errors = parse_errors.saturating_add(1);
+                            if parse_errors <= 5 {
+                                eprintln!(
+                                    "goldbach-adapter sync gap parse failed for {}:{}: {}",
+                                    item.problem, task_id, err
+                                );
+                            }
+                        }
+                        None
+                    }
+                },
+                None => None,
+            };
             let stored_gap_value = raw_gap
                 .clone()
                 .filter(|g| g["id"].as_str() == Some(task_id.as_str()))
@@ -165,10 +251,10 @@ impl AdapterRuntime {
                     "problem": item.problem,
                     "revision": item.revision,
                     "listed": listed,
-                    "points": item.points,
-                    "readiness": item.readiness,
+                    "points": effective_points,
+                    "readiness": effective_readiness,
                     "first_seen_at": item.first_seen_at,
-                    "generated": item.metadata["generated"],
+                    "generated": effective_metadata["generated"],
                     "gap": stored_gap_value,
                 }),
             );
@@ -177,10 +263,10 @@ impl AdapterRuntime {
                 problem: item.problem.clone(),
                 revision: item.revision.clone(),
                 listed,
-                points: item.points,
-                readiness: item.readiness.clone(),
+                points: effective_points,
+                readiness: effective_readiness.clone(),
                 gap: validated_gap.clone(),
-                metadata: item.metadata.clone(),
+                metadata: effective_metadata.clone(),
                 updated_at: now,
             });
 
@@ -194,12 +280,12 @@ impl AdapterRuntime {
                         title: format!("Goldbach gap {}", gap.task_id),
                         spec: json!({
                             "task_id": gap.task_id,
-                            "problem":item.problem,
+                            "problem": item.problem,
                             "module_name": gap.module_name,
                             "frozen_statement": gap.frozen_statement,
                             "imports": gap.imports,
                             "catalogue_revision": item.revision,
-                            "points": item.points,
+                            "points": effective_points,
                         }),
                         source: None,
                     };
@@ -216,6 +302,12 @@ impl AdapterRuntime {
             }
         }
 
+        if fetch_errors > 5 || parse_errors > 5 {
+            eprintln!(
+                "goldbach-adapter full sync completed with fetch_errors={} parse_errors={}",
+                fetch_errors, parse_errors
+            );
+        }
         self.store.upsert_catalogue_items(&cached_batch)?;
         let history_doc = json!({
             "catalogue": Value::Object(next_catalogue_doc),
@@ -242,7 +334,9 @@ impl AdapterRuntime {
             "tier": "full",
             "version": new_version,
             "checked": checked,
-            "imported": imported
+            "imported": imported,
+            "fetch_errors": fetch_errors,
+            "parse_errors": parse_errors
         }))
     }
 
@@ -255,6 +349,7 @@ impl AdapterRuntime {
         let mut checked = 0u64;
         let mut grace_pauses = 0u64;
         let mut retirements = 0u64;
+        let mut fetch_errors = 0u64;
         let mut updated_batch = Vec::new();
         let problems = self.config.problems();
         let mut groups: Vec<_> = problems
@@ -330,8 +425,22 @@ impl AdapterRuntime {
                     }
                     return Ok(json!({"state": "deferred", "retry_after": until}));
                 }
-                Err(_) => {}
+                Err(err) => {
+                    fetch_errors = fetch_errors.saturating_add(1);
+                    if fetch_errors <= 5 {
+                        eprintln!(
+                            "goldbach-adapter priority sync fetch failed for {}:{}: {}",
+                            entry.problem, task_id, err
+                        );
+                    }
+                }
             }
+        }
+        if fetch_errors > 5 {
+            eprintln!(
+                "goldbach-adapter priority sync completed with fetch_errors={}",
+                fetch_errors
+            );
         }
         if !updated_batch.is_empty() {
             self.store.upsert_catalogue_items(&updated_batch)?;
@@ -357,7 +466,8 @@ impl AdapterRuntime {
             "version": new_version,
             "checked": checked,
             "grace_pauses": grace_pauses,
-            "retirements": retirements
+            "retirements": retirements,
+            "fetch_errors": fetch_errors
         }))
     }
 

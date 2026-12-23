@@ -37,7 +37,7 @@
 - 设置 `PROOFMESH_GOLDBACH_DESKS=goldbach,erdos` 让同步轮询两个研究台。未设置时沿用单台配置。跨台出现相同题号会中止本轮同步。
 - 默认使用 v4 delivery。仅在 Host 已提供 `/api/admin/goldbach` 的 `preflight_candidates` 和任务详情、`PROOFMESH_TOKEN` 有 Planner 权限且已明确授权该项目时，设置 `PROOFMESH_GOLDBACH_TASK_GATEWAY=1` 改读整题。使用独立的 SQLite 文件和工作目录，切换前先对账并停用同一批题目的其他提交进程。
 - 整题模式仅接收已通过完整源码预检的 Lean 单文件任务，限 2 MiB。Host 须开启派发，配置提交账号、`source` 格式及 `before_submit` 或 `on_progress` 模式。预检回执与 v4 的 `l2_merged` 证据分开判断，不生成 KProof。
-- 运维为每题在 `$PROOFMESH_RUST_GOLDBACH_STATE_DIR/<题号>` 预置独立、干净的官方 Git 仓库和对应 Lean 目录，确保受控 CLI 能在清空环境后使用指定账号。未挂载时延后派发。适配器按研究台申请租约，只在本地提交租约指定的 Lean 文件，随后调用官方 CLI 的 `submit --no-kproof`。
+- 运维为每题在 `$PROOFMESH_RUST_GOLDBACH_STATE_DIR/<题号>` 预置独立、干净的官方 Git 仓库和对应 Lean 目录，确保受控 CLI 能在清空环境后使用指定账号。未挂载时延后派发。适配器按研究台申请租约，只在本地提交租约指定的 Lean 文件，随后调用官方 CLI 的 `submit`。
 - 首轮核查 `status` 中的研究台和模式。仅收到登记号时继续用 `status --json` 对账，等同一题的 `ACCEPTED` 回执再记通过。回滚前保留对应 checkout 与 SQLite 以便继续对账。
 
 ## 2. 公开 HTTP API 契约清单与主仓缺口说明

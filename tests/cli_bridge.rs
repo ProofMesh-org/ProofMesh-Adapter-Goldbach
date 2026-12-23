@@ -423,13 +423,15 @@ claim)
     echo '{"problem":"erdos","handle":"team","gap":{"id":"L-erdos-test","file":"lean/Conjectures/Erdos/Test.lean"}}' > .git/goldbach-lease.json
     ;;
 submit)
-    test "$6" = "--no-kproof"
+    test "$#" -eq 5
+    test "$2" = "--model"
+    test "$4" = "--harness"
     test "$(git ls-tree --name-only -r HEAD)" = "lean/Conjectures/Erdos/Test.lean"
-    echo '{"submission_id":"registration"}'
+    echo '{"submitted":true,"gap":"L-erdos-test","submission_id":"registration"}'
     ;;
 status)
     git rev-parse HEAD >/dev/null
-    echo '{"submission_id":"registration","gap":"L-erdos-test","verdict":"ACCEPTED"}'
+    echo '{"submission_id":"registration","gap":"L-erdos-test","state":"accepted"}'
     ;;
 esac"#,
     );
@@ -629,12 +631,16 @@ async fn read_catalogue_enforces_strict_desk_matching() {
         Err(TransportError::Decode)
     ));
 
-    // Wrong desk, wrong case, and non-string desk are ALWAYS rejected.
+    // Wrong desk, wrong case, non-string/non-object desk, and malformed desk objects are ALWAYS rejected.
     for bad in [
         format!(r#"{{"desk":"goldbach","catalogue_revision":"{rev}","gaps":[]}}"#),
         format!(r#"{{"desk":"Erdos","catalogue_revision":"{rev}","gaps":[]}}"#),
         format!(r#"{{"desk":123,"catalogue_revision":"{rev}","gaps":[]}}"#),
         format!(r#"{{"desk":null,"catalogue_revision":"{rev}","gaps":[]}}"#),
+        format!(r#"{{"desk":{{}},"catalogue_revision":"{rev}","gaps":[]}}"#),
+        format!(
+            r#"{{"desk":{{"assignments":{{}},"problem":"goldbach"}},"catalogue_revision":"{rev}","gaps":[]}}"#
+        ),
     ] {
         fs::write(&payload_file, &bad).unwrap();
         assert!(
@@ -646,12 +652,19 @@ async fn read_catalogue_enforces_strict_desk_matching() {
         );
     }
 
-    // Matching desk succeeds in both legacy and strict modes.
-    fs::write(
-        &payload_file,
+    // Matching string desk AND live goldbach-proofs-cli object desk succeed in both modes.
+    for good in [
         format!(r#"{{"desk":"erdos","catalogue_revision":"{rev}","gaps":[]}}"#),
-    )
-    .unwrap();
-    assert!(legacy_bridge.read_catalogue("erdos").await.is_ok());
-    assert!(strict_bridge.read_catalogue("erdos").await.is_ok());
+        format!(r#"{{"desk":{{"assignments":{{}}}},"catalogue_revision":"{rev}","gaps":[]}}"#),
+    ] {
+        fs::write(&payload_file, &good).unwrap();
+        assert!(
+            legacy_bridge.read_catalogue("erdos").await.is_ok(),
+            "{good}"
+        );
+        assert!(
+            strict_bridge.read_catalogue("erdos").await.is_ok(),
+            "{good}"
+        );
+    }
 }
