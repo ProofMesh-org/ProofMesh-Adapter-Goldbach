@@ -952,27 +952,31 @@ impl GoldbachCliBridge {
                 {
                     return SubmitOutcome::OutcomeUnknown;
                 }
+                let submission_id = v["submission_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 if v["submitted"] == true
                     && v["verdict"]
                         .as_str()
                         .is_none_or(|verdict| verdict == "ACCEPTED")
                     && v["gap"].as_str() == Some(target.task_id.as_str())
-                    && v["submission_id"]
-                        .as_str()
-                        .is_some_and(|s| !s.trim().is_empty())
                     && v["verdict"].as_str() != Some("REJECTED")
                     && version.is_none_or(|ver| ver == target.merge_version)
                 {
-                    let id = v["submission_id"].as_str().unwrap_or_default();
-                    return SubmitOutcome::Accepted {
-                        receipt_id: id.to_string(),
-                        source_sha256: target.source_sha256.clone(),
-                        run_id: v["run_id"].as_u64().filter(|&r| r > 0),
-                        version: (target.merge_version > 0).then_some(target.merge_version),
-                        total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p > 0.0),
-                    };
+                    if let Some(id) = submission_id {
+                        return SubmitOutcome::Accepted {
+                            receipt_id: id.to_string(),
+                            source_sha256: target.source_sha256.clone(),
+                            run_id: v["run_id"].as_u64().filter(|&r| r > 0),
+                            version: (target.merge_version > 0).then_some(target.merge_version),
+                            total_points: v["points"]
+                                .as_f64()
+                                .filter(|p| p.is_finite() && *p > 0.0),
+                        };
+                    }
                 }
-                if let Some(id) = v["submission_id"].as_str().filter(|s| !s.trim().is_empty()) {
+                if let Some(id) = submission_id {
                     if v["verdict"].as_str() != Some("ACCEPTED") {
                         return SubmitOutcome::OutcomeUnknown;
                     }

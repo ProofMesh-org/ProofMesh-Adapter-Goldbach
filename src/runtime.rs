@@ -97,12 +97,9 @@ impl DispatchLock {
                 io::Error::new(io::ErrorKind::InvalidInput, "database path has no filename")
             })?)
         };
-        let mut lock_path = canonical_db_path;
-        let extension = lock_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("sqlite");
-        lock_path.set_extension(format!("{extension}.dispatch-lock"));
+        let mut lock_os = canonical_db_path.into_os_string();
+        lock_os.push(".dispatch-lock");
+        let lock_path = std::path::PathBuf::from(lock_os);
         let lock_db =
             Connection::open(lock_path).map_err(|err| io::Error::other(err.to_string()))?;
         lock_db
@@ -158,9 +155,9 @@ impl AdapterRuntime {
         format!("{:x}", Sha256::digest(identity.as_bytes()))
     }
     pub fn open(config: RuntimeConfig) -> Result<Self, RuntimeError> {
+        config.validate()?;
         let _open_lock =
             DispatchLock::acquire(&config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
-        config.validate()?;
         let writer = Writer::new(config.writer_id.clone(), config.writer_epoch)?;
         let store = CutoverStore::open(&config.db_path)?;
         let adapter = match Adapter::load(&config.db_path) {
@@ -549,7 +546,10 @@ impl AdapterRuntime {
                 current.dispatch_prior_status = None;
                 current.dispatch_prior_attempts = None;
                 current.dispatch_prior_next_retry_at_ms = None;
+                current.updated_at_ms = ts;
             }
+            self.adapter.updated_at_ms = ts;
+            self.adapter.persist(&self.writer, &self.config.db_path)?;
         }
         if !self.adapter.submissions.is_empty() {
             self.adapter.persist(&self.writer, &self.config.db_path)?;
@@ -1143,5 +1143,52 @@ mod dispatch_lock_tests {
         let alias_db = tmp.path().join("dangling.sqlite3");
         symlink(tmp.path().join("later.sqlite3"), &alias_db).unwrap();
         assert!(DispatchLock::acquire(&alias_db).is_err());
+    }
+
+    #[test]
+    fn extensionless_db_does_not_collide_with_sqlite_extension_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("adapter");
+        let with_ext = tmp.path().join("adapter.sqlite");
+        let lock_plain = DispatchLock::acquire(&plain).unwrap();
+        let lock_ext = DispatchLock::acquire(&with_ext).unwrap();
+        drop(lock_ext);
+        drop(lock_plain);
+    }
+
+    #[test]
+    fn open_validates_config_before_creating_lock_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested_dir = tmp.path().join("should_not_exist");
+        let cfg = crate::config::RuntimeConfig {
+            db_path: nested_dir.join("adapter.sqlite3"),
+            proofmesh_base_url: reqwest::Url::parse("https://pm.example").unwrap(),
+            proofmesh_token: None,
+            settlement_sink_url: None,
+            goldbach_site: reqwest::Url::parse("https://www.goldbach.tech").unwrap(),
+            goldbach_token: None,
+            goldbach_cli: None,
+            gateway_state_dir: None,
+            report_secret: None,
+            report_signer_uid: None,
+            project_id: "".into(), // invalid!
+            bench_id: "lean4".into(),
+            manifest_version: "0.1.0".into(),
+            work_kind: "theorem".into(),
+            desk: "D1".into(),
+            writer_id: "w1".into(),
+            writer_epoch: 1,
+            full_sync_interval_secs: 300.,
+            priority_sync_interval_secs: 15.,
+            import_max: 25,
+            import_min_points: 0,
+            daemon_interval_secs: 15,
+            congestion_threshold_secs: 60.,
+            breaker_false_threshold: 10,
+            breaker_lease_threshold: 5,
+            breaker_auto_pause: false,
+        };
+        assert!(super::AdapterRuntime::open(cfg).is_err());
+        assert!(!nested_dir.exists());
     }
 }
