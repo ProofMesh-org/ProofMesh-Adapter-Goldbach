@@ -969,7 +969,7 @@ impl GoldbachCliBridge {
                         source_sha256: target.source_sha256.clone(),
                         run_id: v["run_id"].as_u64().filter(|&r| r > 0),
                         version: (target.merge_version > 0).then_some(target.merge_version),
-                        total_points: None,
+                        total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p > 0.0),
                     };
                 }
                 if let Some(id) = v["submission_id"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -998,7 +998,7 @@ impl GoldbachCliBridge {
                         source_sha256: reported_sha.to_string(),
                         run_id: v["run_id"].as_u64().filter(|&r| r > 0),
                         version: Some(version),
-                        total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p >= 0.0),
+                        total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p > 0.0),
                     }
                 } else {
                     SubmitOutcome::OutcomeUnknown
@@ -1066,7 +1066,7 @@ impl GoldbachCliBridge {
                     source_sha256: observed_sha,
                     run_id: v["run_id"].as_u64().filter(|&r| r > 0),
                     version: Some(version),
-                    total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p >= 0.0),
+                    total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p > 0.0),
                 }
             }
             // A working job without a receipt can still be the delayed result of our

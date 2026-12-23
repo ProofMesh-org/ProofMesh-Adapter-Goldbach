@@ -24,7 +24,6 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io;
-use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::time::MissedTickBehavior;
@@ -70,7 +69,35 @@ struct DispatchLock(Connection);
 
 impl DispatchLock {
     fn acquire(db_path: &std::path::Path) -> io::Result<Self> {
-        let mut lock_path = PathBuf::from(db_path);
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        // Resolve aliases (including a symlink at the database path) before
+        // deriving the lock sidecar, so every spelling shares one lock.
+        let path_meta = std::fs::symlink_metadata(db_path).ok();
+        if path_meta
+            .as_ref()
+            .is_some_and(|meta| meta.file_type().is_symlink() && !db_path.exists())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "database path is a dangling symlink",
+            ));
+        }
+        let canonical_db_path = if db_path.exists() {
+            std::fs::canonicalize(db_path)?
+        } else {
+            let parent = db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            std::fs::canonicalize(parent)?.join(db_path.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "database path has no filename")
+            })?)
+        };
+        let mut lock_path = canonical_db_path;
         let extension = lock_path
             .extension()
             .and_then(|s| s.to_str())
@@ -817,6 +844,62 @@ impl AdapterRuntime {
             }
         }
 
+        // A synchronous receipt may have been safely committed without all
+        // settlement metadata. Re-query that exact receipt only; never submit it again.
+        for pass in self.store.list_staged_passes()? {
+            if pass.confirmed
+                || pass.reported
+                || pass.report_stuck
+                || pass.frozen_request_body.is_some()
+                || (pass.run_id.is_some()
+                    && pass.version.is_some_and(|version| version > 0)
+                    && pass
+                        .total_points
+                        .is_some_and(|points| points.is_finite() && points > 0.0))
+            {
+                continue;
+            }
+            let Some(sub) = self.adapter.submissions.values().find(|s| {
+                s.status == SubmissionStatus::Reconciled
+                    && s.official_receipt
+                        .as_ref()
+                        .is_some_and(|r| r.receipt_id == pass.receipt_key)
+                    && self.config.desk == pass.desk.as_deref().unwrap_or_default()
+                    && s.project_id == work_track_id(&self.config.project_id, &pass.task_id)
+            }) else {
+                continue;
+            };
+            let Some(target) = self
+                .build_dispatch_target(&sub.key, TargetUse::Reconcile)
+                .await?
+            else {
+                continue;
+            };
+            if let QueryStatusOutcome::Found {
+                receipt_id,
+                source_sha256,
+                run_id,
+                version,
+                total_points,
+            } = bridge.query_status(&target.target).await
+            {
+                if receipt_id == pass.receipt_key
+                    && source_sha256 == sub.source_sha256
+                    && version == Some(sub.merge_version)
+                {
+                    self.store.fill_staged_pass_metadata(
+                        self.config.desk.as_str(),
+                        &pass.receipt_key,
+                        &pass.task_id,
+                        run_id,
+                        version,
+                        total_points,
+                        ts as f64 / 1000.0,
+                    )?;
+                }
+            }
+        }
+
         Ok(json!({
             "reconciled": reconciled,
             "sent": sent,
@@ -1014,5 +1097,51 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod dispatch_lock_tests {
+    use super::DispatchLock;
+
+    #[test]
+    fn lock_creates_missing_parent_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp
+            .path()
+            .join("missing")
+            .join("nested")
+            .join("adapter.sqlite3");
+        let lock = DispatchLock::acquire(&db).unwrap();
+        assert!(db.parent().unwrap().is_dir());
+        drop(lock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_database_alias_uses_canonical_sidecar_lock() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_db = tmp.path().join("real.sqlite3");
+        let alias_db = tmp.path().join("alias.sqlite3");
+        rusqlite::Connection::open(&real_db).unwrap();
+        symlink(&real_db, &alias_db).unwrap();
+
+        let first = DispatchLock::acquire(&real_db).unwrap();
+        assert!(DispatchLock::acquire(&alias_db).is_err());
+        drop(first);
+        assert!(DispatchLock::acquire(&alias_db).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_database_symlink_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let alias_db = tmp.path().join("dangling.sqlite3");
+        symlink(tmp.path().join("later.sqlite3"), &alias_db).unwrap();
+        assert!(DispatchLock::acquire(&alias_db).is_err());
     }
 }

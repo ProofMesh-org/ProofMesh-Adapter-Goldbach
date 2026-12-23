@@ -509,6 +509,83 @@ impl CutoverStore {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_staged_pass_metadata(
+        &self,
+        desk: &str,
+        receipt: &str,
+        task: &str,
+        run_id: Option<u64>,
+        version: Option<u64>,
+        points: Option<f64>,
+        now: f64,
+    ) -> Result<bool, StoreError> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data_json FROM staged_passes WHERE desk=?1 AND receipt_key=?2",
+                params![desk, receipt],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else { return Ok(false) };
+        let mut pass: StagedProblemPass = serde_json::from_str(&raw)?;
+        if pass.task_id != task
+            || pass.confirmed
+            || pass.reported
+            || pass.report_stuck
+            || pass.frozen_request_body.is_some()
+        {
+            return Ok(false);
+        }
+        let run_id = run_id.filter(|value| *value > 0);
+        let version = version.filter(|value| *value > 0);
+        let points = points.filter(|value| value.is_finite() && *value > 0.0);
+        if pass
+            .run_id
+            .filter(|value| *value > 0)
+            .zip(run_id)
+            .is_some_and(|(a, b)| a != b)
+            || pass
+                .version
+                .filter(|value| *value > 0)
+                .zip(version)
+                .is_some_and(|(a, b)| a != b)
+            || pass
+                .total_points
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .zip(points)
+                .is_some_and(|(a, b)| (a - b).abs() > f64::EPSILON)
+        {
+            return Ok(false);
+        }
+        let before = (pass.run_id, pass.version, pass.total_points);
+        if pass.run_id.is_none_or(|value| value == 0) && run_id.is_some() {
+            pass.run_id = run_id;
+        }
+        if pass.version.is_none_or(|value| value == 0) && version.is_some() {
+            pass.version = version;
+        }
+        if pass
+            .total_points
+            .is_none_or(|value| !value.is_finite() || value <= 0.0)
+            && points.is_some()
+        {
+            pass.total_points = points;
+        }
+        if before == (pass.run_id, pass.version, pass.total_points) {
+            return Ok(false);
+        }
+        let data = serde_json::to_string(&pass)?;
+        tx.execute(
+            "UPDATE staged_passes SET data_json=?3, updated_at=?4 WHERE desk=?1 AND receipt_key=?2",
+            params![desk, receipt, data, now],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Persist transport state (`reported`, `report_attempts`, `report_stuck`,
     /// `frozen_request_body`, `frozen_uid_members`) scoped strictly by `(desk, receipt_key)`,
     /// preserving any already-confirmed settlement fields.

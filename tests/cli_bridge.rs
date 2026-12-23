@@ -152,6 +152,8 @@ case "$1" in
       echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","content_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","version":2}}'
     elif [ "$mode" = "bad_optional_type" ]; then
       echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED","version":"2"}}'
+    elif [ "$mode" = "sync_metadata" ]; then
+      echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","version":2,"run_id":11,"points":5.0,"points_locked":99.0}}'
     elif [ "$mode" = "wrong_sha" ]; then
       echo '{{"gap":"L-demo-gap","version":2,"submission_id":"sub-1","run_id":11,"points":5.0,"source_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}}'
     else
@@ -207,6 +209,17 @@ esac
             run_id: None,
             version: Some(2), // bound locally to the verified synchronous send
             total_points: None,
+        }
+    );
+    fs::write(&mode_file, "sync_metadata").unwrap();
+    assert_eq!(
+        bridge.submit(&target).await,
+        SubmitOutcome::Accepted {
+            receipt_id: "sub-1".into(),
+            source_sha256: good_sha.clone(),
+            run_id: Some(11),
+            version: Some(2),
+            total_points: Some(5.0),
         }
     );
     assert_eq!(

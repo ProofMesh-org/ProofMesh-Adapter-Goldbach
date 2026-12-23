@@ -2582,3 +2582,138 @@ async fn staged_pass_insert_failure_does_not_commit_reconciled_checkpoint() {
     assert_ne!(sub.status, SubmissionStatus::Reconciled);
     assert!(sub.official_receipt.is_none());
 }
+
+#[tokio::test]
+async fn missing_settlement_metadata_is_query_filled_without_resubmit() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-metadata-fill",
+            "del-metadata-fill",
+            1,
+            EVEN_CONTENT,
+        )],
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(state)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(
+        tmp.path().join("metadata-fill.db"),
+        &url,
+        "http://127.0.0.1:1",
+    );
+    let mut rt = AdapterRuntime::open(config).unwrap();
+    rt.ingest_deliveries_tick(1).await.unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::Accepted {
+            receipt_id: "metadata-receipt".into(),
+            source_sha256: content_digest(EVEN_CONTENT),
+            run_id: Some(44),
+            version: Some(1),
+            total_points: None,
+        },
+        QueryStatusOutcome::Found {
+            receipt_id: "wrong-receipt".into(),
+            source_sha256: content_digest(EVEN_CONTENT),
+            run_id: Some(999),
+            version: Some(1),
+            total_points: Some(6.0),
+        },
+    );
+    rt.reconcile_and_dispatch_tick(&bridge, 2).await.unwrap();
+    let pass = rt
+        .store
+        .load_staged_pass("D1", "metadata-receipt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pass.run_id, Some(44));
+    assert_eq!(pass.total_points, None);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    rt.reconcile_and_dispatch_tick(&bridge, 3).await.unwrap();
+    let unchanged = rt
+        .store
+        .load_staged_pass("D1", "metadata-receipt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.run_id, Some(44));
+    assert_eq!(unchanged.total_points, None);
+    *bridge.query_mode.lock().unwrap() = QueryStatusOutcome::Found {
+        receipt_id: "metadata-receipt".into(),
+        source_sha256: content_digest(EVEN_CONTENT),
+        run_id: None,
+        version: Some(1),
+        total_points: Some(6.0),
+    };
+    rt.reconcile_and_dispatch_tick(&bridge, 4).await.unwrap();
+    let filled = rt
+        .store
+        .load_staged_pass("D1", "metadata-receipt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(filled.run_id, Some(44));
+    assert_eq!(filled.total_points, Some(6.0));
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn metadata_fill_repairs_zero_points_and_missing_version_but_protects_frozen_passes() {
+    use pm_goldbach_adapter::problem_pass::StagedProblemPass;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = pm_goldbach_adapter::cutover_store::CutoverStore::open(
+        tmp.path().join("metadata-store.db"),
+    )
+    .unwrap();
+    let base = StagedProblemPass {
+        receipt_key: "zero-points".into(),
+        task_id: "L-meta".into(),
+        desk: Some("D1".into()),
+        run_id: Some(7),
+        version: None,
+        total_points: Some(0.0),
+        ..Default::default()
+    };
+    assert!(store.stage_pass(&base, 1.0).unwrap());
+    assert!(store
+        .fill_staged_pass_metadata(
+            "D1",
+            "zero-points",
+            "L-meta",
+            Some(7),
+            Some(3),
+            Some(4.0),
+            2.0
+        )
+        .unwrap());
+    let repaired = store
+        .load_staged_pass("D1", "zero-points")
+        .unwrap()
+        .unwrap();
+    assert_eq!(repaired.run_id, Some(7));
+    assert_eq!(repaired.version, Some(3));
+    assert_eq!(repaired.total_points, Some(4.0));
+
+    for (receipt, reported, frozen, confirmed) in [
+        ("reported", true, None, false),
+        ("frozen", false, Some("{}".to_string()), false),
+        ("confirmed", false, None, true),
+    ] {
+        let pass = StagedProblemPass {
+            receipt_key: receipt.into(),
+            task_id: "L-meta".into(),
+            desk: Some("D1".into()),
+            total_points: Some(0.0),
+            reported,
+            frozen_request_body: frozen,
+            confirmed,
+            ..Default::default()
+        };
+        assert!(store.stage_pass(&pass, 3.0).unwrap());
+        assert!(!store
+            .fill_staged_pass_metadata("D1", receipt, "L-meta", Some(9), Some(3), Some(5.0), 4.0)
+            .unwrap());
+        assert_eq!(
+            store.load_staged_pass("D1", receipt).unwrap().unwrap(),
+            pass
+        );
+    }
+}
