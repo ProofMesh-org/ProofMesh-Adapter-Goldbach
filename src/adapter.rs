@@ -175,10 +175,36 @@ pub struct Submission {
     pub next_retry_at_ms: Option<u64>,
     pub last_error: Option<String>,
     pub official_receipt: Option<OfficialReceipt>,
+    /// Host dispatch guard persisted before acquisition. While present, never
+    /// start another submit; recovery must reconcile the attempt and release it.
+    #[serde(default)]
+    pub dispatch_guard_id: Option<String>,
+    #[serde(default)]
+    pub dispatch_guard_work_id: Option<String>,
+    #[serde(default)]
+    pub dispatch_guard_project_id: Option<String>,
+    #[serde(default)]
+    pub dispatch_guard_host_digest: Option<String>,
+    #[serde(default)]
+    pub dispatch_guard_phase: Option<DispatchGuardPhase>,
+    #[serde(default)]
+    pub dispatch_prior_status: Option<SubmissionStatus>,
+    #[serde(default)]
+    pub dispatch_prior_attempts: Option<u32>,
+    #[serde(default)]
+    pub dispatch_prior_next_retry_at_ms: Option<u64>,
     pub withdrawn: bool,
     pub superseded_by_version: Option<u64>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchGuardPhase {
+    Acquiring,
+    Sending,
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -745,6 +771,14 @@ impl Adapter {
             next_retry_at_ms: None,
             last_error: None,
             official_receipt: None,
+            dispatch_guard_id: None,
+            dispatch_guard_work_id: None,
+            dispatch_guard_project_id: None,
+            dispatch_guard_host_digest: None,
+            dispatch_guard_phase: None,
+            dispatch_prior_status: None,
+            dispatch_prior_attempts: None,
+            dispatch_prior_next_retry_at_ms: None,
             withdrawn: false,
             superseded_by_version: None,
             created_at_ms: now_ms,

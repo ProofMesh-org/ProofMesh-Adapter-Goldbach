@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 #[derive(PartialEq, Eq)]
 pub(super) struct CheckedTarget {
     pub target: DispatchTarget,
-    generation: Option<(u64, String)>,
+    pub(super) generation: Option<(u64, String)>,
 }
 
 pub(super) enum TargetUse {
@@ -138,6 +138,7 @@ impl AdapterRuntime {
                 return Ok(None);
             };
             if manifest.is_empty()
+                || content_sha != sub.source_sha256
                 || detail["lease_epoch"] != epoch
                 || detail["manifest_version"] != manifest
                 || !meets_verification_policy(&work, &detail)

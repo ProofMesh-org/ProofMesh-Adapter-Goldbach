@@ -143,6 +143,18 @@ pub struct NewWorkRequest {
     pub source: Option<Value>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchGuardRequest {
+    pub guard_id: String,
+    pub delivery_id: String,
+    pub work_version: u64,
+    pub lease_epoch: u64,
+    pub manifest_version: String,
+    pub bench_id: String,
+    pub kind: String,
+    pub content_sha256: String,
+}
+
 /// Public HTTP client for ProofMesh Host `/api/v4/projects`.
 #[derive(Clone)]
 pub struct ProofMeshHostClient {
@@ -152,6 +164,14 @@ pub struct ProofMeshHostClient {
 }
 
 impl ProofMeshHostClient {
+    pub fn identity_digest(&self) -> String {
+        let origin = self.base_url.origin().ascii_serialization();
+        let prefix = self.base_url.path().trim_end_matches('/');
+        format!(
+            "{:x}",
+            Sha256::digest(format!("{origin}{prefix}").as_bytes())
+        )
+    }
     pub fn new(base_url: Url, token: Option<String>) -> Result<Self, TransportError> {
         Ok(Self {
             base_url,
@@ -239,6 +259,49 @@ impl ProofMeshHostClient {
     pub async fn get_work(&self, project_id: &str, work_id: &str) -> Result<Value, TransportError> {
         let url = self.endpoint(&format!("/api/v4/projects/{project_id}/work/{work_id}"))?;
         self.send_json(Method::GET, url, None).await
+    }
+
+    /// Atomically pin the exact Host work and delivery generation for one send.
+    /// A malformed success response is treated as failure because the guard may
+    /// nevertheless exist; callers must retain its ID and attempt release.
+    pub async fn acquire_dispatch_guard(
+        &self,
+        project_id: &str,
+        work_id: &str,
+        request: &DispatchGuardRequest,
+    ) -> Result<(), TransportError> {
+        let url = self.endpoint(&format!(
+            "/api/v4/projects/{project_id}/work/{work_id}/dispatch-guard"
+        ))?;
+        let payload = serde_json::to_value(request).map_err(|_| TransportError::Decode)?;
+        let response = self.send_json(Method::POST, url, Some(&payload)).await?;
+        if response["guard_id"].as_str() == Some(request.guard_id.as_str())
+            && response["active"] == true
+        {
+            Ok(())
+        } else {
+            Err(TransportError::Decode)
+        }
+    }
+
+    /// Idempotently release a known guard after submit outcome is durable.
+    pub async fn release_dispatch_guard(
+        &self,
+        project_id: &str,
+        work_id: &str,
+        guard_id: &str,
+    ) -> Result<(), TransportError> {
+        let url = self.endpoint(&format!(
+            "/api/v4/projects/{project_id}/work/{work_id}/dispatch-guard/release"
+        ))?;
+        let response = self
+            .send_json(Method::POST, url, Some(&json!({"guard_id": guard_id})))
+            .await?;
+        if response["guard_id"].as_str() == Some(guard_id) && response["active"] == false {
+            Ok(())
+        } else {
+            Err(TransportError::Decode)
+        }
     }
 
     /// `GET /api/v4/projects/{project}/deliveries?limit=...[&after=...]`
@@ -486,6 +549,30 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn optional_str<'a>(v: &'a Value, key: &str) -> Result<Option<&'a str>, ()> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        _ => Err(()),
+    }
+}
+
+fn optional_u64(v: &Value, key: &str) -> Result<Option<u64>, ()> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_u64().map(Some).ok_or(()),
+        _ => Err(()),
+    }
+}
+
+fn optional_bool(v: &Value, key: &str) -> Result<Option<bool>, ()> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        _ => Err(()),
+    }
+}
+
 /// Extract upstream retry window (seconds) from CLI stderr on a 429 exit.
 pub fn parse_cli_rate_limit_hint(stderr: &[u8]) -> Option<f64> {
     let text = std::str::from_utf8(stderr).ok()?.to_ascii_lowercase();
@@ -578,15 +665,6 @@ fn lease_declared_proof_file(checkout: &Path) -> Option<PathBuf> {
     let lease: Value = serde_json::from_slice(&lease_bytes).ok()?;
     let rel = lease["gap"]["file"].as_str()?;
     safe_checkout_subpath(checkout, rel)
-}
-
-/// Hash the proof file actually present on disk in `checkout` (checking lease
-/// `gap.file` first, then staged `proof.lean`).
-fn hash_checkout_proof(checkout: &Path) -> Option<String> {
-    let candidate =
-        lease_declared_proof_file(checkout).unwrap_or_else(|| checkout.join("proof.lean"));
-    let bytes = read_regular_bounded(checkout, &candidate, MAX_CATALOGUE_OUTPUT_BYTES)?;
-    Some(sha256_hex(&bytes))
 }
 
 /// Verify or stage `target.content` inside `checkout` and return the verified
@@ -826,8 +904,8 @@ impl GoldbachCliBridge {
                 retry_after_ms: None,
             };
         };
-        let disk_sha = match verify_or_stage_checkout_proof(&dir, target) {
-            Ok(sha) => sha,
+        match verify_or_stage_checkout_proof(&dir, target) {
+            Ok(_) => {}
             Err(status) => {
                 return SubmitOutcome::ConfirmedAbsent {
                     http_status: status,
@@ -851,24 +929,75 @@ impl GoldbachCliBridge {
                 let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
                     return SubmitOutcome::OutcomeUnknown;
                 };
-                if v["verdict"].as_str() == Some("REJECTED") {
+                let (Ok(submitted), Ok(verdict), Ok(version), Ok(source_sha), Ok(content_sha)) = (
+                    optional_bool(&v, "submitted"),
+                    optional_str(&v, "verdict"),
+                    optional_u64(&v, "version"),
+                    optional_str(&v, "source_sha256"),
+                    optional_str(&v, "content_sha256"),
+                ) else {
+                    return SubmitOutcome::OutcomeUnknown;
+                };
+                if version.is_some_and(|n| n == 0 || n != target.merge_version)
+                    || source_sha.is_some_and(|s| s != target.source_sha256)
+                    || content_sha.is_some_and(|s| s != target.source_sha256)
+                    || (submitted == Some(true) && verdict.is_some_and(|v| v != "ACCEPTED"))
+                {
                     return SubmitOutcome::OutcomeUnknown;
                 }
+                if v["verdict"].as_str() == Some("REJECTED")
+                    || v["submitted"] == false
+                    || v["conflict"] == true
+                    || v["rejected"] == true
+                {
+                    return SubmitOutcome::OutcomeUnknown;
+                }
+                if v["submitted"] == true
+                    && v["verdict"]
+                        .as_str()
+                        .is_none_or(|verdict| verdict == "ACCEPTED")
+                    && v["gap"].as_str() == Some(target.task_id.as_str())
+                    && v["submission_id"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    && v["verdict"].as_str() != Some("REJECTED")
+                    && version.is_none_or(|ver| ver == target.merge_version)
+                {
+                    let id = v["submission_id"].as_str().unwrap_or_default();
+                    return SubmitOutcome::Accepted {
+                        receipt_id: id.to_string(),
+                        source_sha256: target.source_sha256.clone(),
+                        run_id: v["run_id"].as_u64().filter(|&r| r > 0),
+                        version: (target.merge_version > 0).then_some(target.merge_version),
+                        total_points: None,
+                    };
+                }
                 if let Some(id) = v["submission_id"].as_str().filter(|s| !s.trim().is_empty()) {
-                    let reported_sha = v["source_sha256"]
+                    if v["verdict"].as_str() != Some("ACCEPTED") {
+                        return SubmitOutcome::OutcomeUnknown;
+                    }
+                    let Some(reported_sha) = v["source_sha256"]
                         .as_str()
                         .or_else(|| v["content_sha256"].as_str())
-                        .map(str::to_string)
-                        .unwrap_or(disk_sha);
-                    let version = v["version"]
-                        .as_u64()
-                        .filter(|&ver| ver > 0)
-                        .or_else(|| (target.merge_version > 0).then_some(target.merge_version));
+                    else {
+                        return SubmitOutcome::OutcomeUnknown;
+                    };
+                    let Some(version) = v["version"].as_u64().filter(|&ver| ver > 0) else {
+                        return SubmitOutcome::OutcomeUnknown;
+                    };
+                    if v["gap"].as_str() != Some(target.task_id.as_str())
+                        || reported_sha != target.source_sha256
+                        || source_sha.is_some_and(|sha| sha != target.source_sha256)
+                        || content_sha.is_some_and(|sha| sha != target.source_sha256)
+                        || version != target.merge_version
+                    {
+                        return SubmitOutcome::OutcomeUnknown;
+                    }
                     SubmitOutcome::Accepted {
                         receipt_id: id.to_string(),
-                        source_sha256: reported_sha,
+                        source_sha256: reported_sha.to_string(),
                         run_id: v["run_id"].as_u64().filter(|&r| r > 0),
-                        version,
+                        version: Some(version),
                         total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p >= 0.0),
                     }
                 } else {
@@ -896,36 +1025,53 @@ impl GoldbachCliBridge {
         let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
             return QueryStatusOutcome::Unavailable;
         };
+        let (Ok(submitted), Ok(verdict), Ok(version_field), Ok(source_sha), Ok(content_sha)) = (
+            optional_bool(&v, "submitted"),
+            optional_str(&v, "verdict"),
+            optional_u64(&v, "version"),
+            optional_str(&v, "source_sha256"),
+            optional_str(&v, "content_sha256"),
+        ) else {
+            return QueryStatusOutcome::Unavailable;
+        };
         let submission_id = v["submission_id"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         match submission_id {
             Some(id) => {
-                if v["verdict"].as_str() != Some("ACCEPTED") {
+                if verdict != Some("ACCEPTED")
+                    || submitted == Some(false)
+                    || v["conflict"] == true
+                    || v["rejected"] == true
+                {
                     return QueryStatusOutcome::Unavailable;
                 }
-                let Some(observed_sha) = v["source_sha256"]
-                    .as_str()
-                    .or_else(|| v["content_sha256"].as_str())
-                    .map(str::to_string)
-                    .or_else(|| hash_checkout_proof(&dir))
-                else {
+                let Some(observed_sha) = source_sha.or(content_sha).map(str::to_string) else {
                     return QueryStatusOutcome::Unavailable;
                 };
-                let version = v["version"]
-                    .as_u64()
-                    .filter(|&ver| ver > 0)
-                    .or_else(|| (target.merge_version > 0).then_some(target.merge_version));
+                let Some(version) = version_field.filter(|&ver| ver > 0) else {
+                    return QueryStatusOutcome::Unavailable;
+                };
+                if v["gap"].as_str() != Some(target.task_id.as_str())
+                    || observed_sha != target.source_sha256
+                    || source_sha.is_some_and(|sha| sha != target.source_sha256)
+                    || content_sha.is_some_and(|sha| sha != target.source_sha256)
+                    || version != target.merge_version
+                {
+                    return QueryStatusOutcome::Unavailable;
+                }
                 QueryStatusOutcome::Found {
                     receipt_id: id.to_string(),
                     source_sha256: observed_sha,
                     run_id: v["run_id"].as_u64().filter(|&r| r > 0),
-                    version,
+                    version: Some(version),
                     total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p >= 0.0),
                 }
             }
-            None if v["state"].as_str() == Some("working") => QueryStatusOutcome::NotFound,
+            // A working job without a receipt can still be the delayed result of our
+            // timed out submit. It is not evidence that no submission exists.
+            None if v["state"].as_str() == Some("working") => QueryStatusOutcome::Unavailable,
             None => QueryStatusOutcome::Unavailable,
         }
     }

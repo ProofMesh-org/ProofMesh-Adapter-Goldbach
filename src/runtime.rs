@@ -16,12 +16,15 @@ use crate::config::{ConfigError, RuntimeConfig};
 use crate::cutover_store::{CutoverStore, StoreError};
 use crate::goldbach_sync::Source;
 use crate::http_client::{
-    GatewayBridge, GoldbachSiteClient, ProofMeshHostClient, QueryStatusOutcome, SubmitOutcome,
-    TransportError,
+    DispatchGuardRequest, GatewayBridge, GoldbachSiteClient, ProofMeshHostClient,
+    QueryStatusOutcome, SubmitOutcome, TransportError,
 };
 use crate::problem_pass::{ratio_vector, StagedProblemPass};
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::time::MissedTickBehavior;
@@ -56,6 +59,42 @@ pub enum RuntimeError {
     Transport(#[from] TransportError),
     #[error("catalogue error: {0}")]
     Catalogue(String),
+    #[error("dispatch lock failed")]
+    DispatchLock,
+}
+
+/// Process-wide advisory lock for one adapter database. It remains held over
+/// async network work so a second process cannot recover/release an in-flight
+/// Host guard while the first process is still calling the gateway.
+struct DispatchLock(Connection);
+
+impl DispatchLock {
+    fn acquire(db_path: &std::path::Path) -> io::Result<Self> {
+        let mut lock_path = PathBuf::from(db_path);
+        let extension = lock_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sqlite");
+        lock_path.set_extension(format!("{extension}.dispatch-lock"));
+        let lock_db =
+            Connection::open(lock_path).map_err(|err| io::Error::other(err.to_string()))?;
+        lock_db
+            .busy_timeout(Duration::ZERO)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        // A sidecar SQLite write transaction is an OS-released, process-safe
+        // mutex. Zero busy timeout makes concurrent runtimes fail closed without
+        // blocking a Tokio worker thread.
+        lock_db
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        Ok(Self(lock_db))
+    }
+}
+
+impl Drop for DispatchLock {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("ROLLBACK");
+    }
 }
 
 pub fn now_secs() -> f64 {
@@ -82,7 +121,18 @@ pub struct AdapterRuntime {
 }
 
 impl AdapterRuntime {
+    fn guard_environment_digest(&self) -> String {
+        let identity = format!(
+            "{}|{}|{}",
+            self.host.identity_digest(),
+            self.config.goldbach_site,
+            self.config.desk
+        );
+        format!("{:x}", Sha256::digest(identity.as_bytes()))
+    }
     pub fn open(config: RuntimeConfig) -> Result<Self, RuntimeError> {
+        let _open_lock =
+            DispatchLock::acquire(&config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
         config.validate()?;
         let writer = Writer::new(config.writer_id.clone(), config.writer_epoch)?;
         let store = CutoverStore::open(&config.db_path)?;
@@ -137,6 +187,19 @@ impl AdapterRuntime {
     /// event positions (idempotent & atomic across ticks), and perform
     /// recheck both the historical delivery and the work's current revision.
     pub async fn ingest_deliveries_tick(&mut self, now: u64) -> Result<Value, RuntimeError> {
+        let _lock =
+            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
+        let fresh = Adapter::load(&self.config.db_path)?;
+        if fresh.writer != self.writer {
+            return Err(RuntimeError::Adapter(AdapterError::Fenced));
+        }
+        if fresh.checkpoint_revision() != self.adapter.checkpoint_revision() {
+            self.adapter = fresh;
+        }
+        self.ingest_deliveries_locked(now).await
+    }
+
+    async fn ingest_deliveries_locked(&mut self, now: u64) -> Result<Value, RuntimeError> {
         let ts = now.max(self.adapter.updated_at_ms);
         let project_grant = self.adapter.projects.get(&self.config.project_id).cloned();
         let auth_version = project_grant
@@ -198,9 +261,15 @@ impl AdapterRuntime {
                     continue;
                 };
                 let track_id = work_track_id(&self.config.project_id, work_id);
-                if self.adapter.projects.get(&track_id).is_none_or(|g| {
-                    g.authorized != project_authorized || g.authorization_version != auth_version
-                }) {
+                if let Some(existing) = self.adapter.projects.get(&track_id) {
+                    // Never overwrite an existing track grant here: it may be
+                    // an independent revocation. A parent-version mismatch is
+                    // not a valid grant for this new event, so leave its event
+                    // position unassigned until an explicit track grant exists.
+                    if !existing.authorized || existing.authorization_version != auth_version {
+                        continue;
+                    }
+                } else {
                     self.adapter.authorize_project(
                         &self.writer,
                         ProjectGrant {
@@ -375,6 +444,23 @@ impl AdapterRuntime {
         bridge: &dyn GatewayBridge,
         now: u64,
     ) -> Result<Value, RuntimeError> {
+        let _dispatch_lock =
+            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
+        // A second process may have waited here with a stale in-memory Adapter.
+        // Reload after acquiring the lock before any recovery or new send.
+        let mut fresh = Adapter::load(&self.config.db_path)?;
+        // Public adapter operations may have staged a newer local authorization
+        // or recovery change since the last explicit persist. Preserve those
+        // caller-owned changes while still discarding a waiting process's stale
+        // snapshot after another runtime has committed.
+        if self.adapter.checkpoint_revision() == fresh.checkpoint_revision() {
+            self.adapter.persist(&self.writer, &self.config.db_path)?;
+            fresh = Adapter::load(&self.config.db_path)?;
+        }
+        if fresh.writer != self.writer {
+            return Err(RuntimeError::Adapter(AdapterError::Fenced));
+        }
+        self.adapter = fresh;
         let ts = now.max(self.adapter.updated_at_ms);
         let mut reconciled = 0usize;
         let mut sent = 0usize;
@@ -386,6 +472,9 @@ impl AdapterRuntime {
             .submissions
             .values()
             .filter(|s| s.status == SubmissionStatus::Dispatching)
+            .filter(|s| {
+                s.dispatch_guard_phase != Some(crate::adapter::DispatchGuardPhase::Acquiring)
+            })
             .map(|s| (s.key.clone(), s.attempts))
             .collect();
         for (key, attempt) in crashed_dispatching {
@@ -395,8 +484,74 @@ impl AdapterRuntime {
                 ts,
             )?;
         }
+        let acquiring: Vec<String> = self
+            .adapter
+            .submissions
+            .values()
+            .filter(|s| {
+                s.dispatch_guard_phase == Some(crate::adapter::DispatchGuardPhase::Acquiring)
+            })
+            .map(|s| s.key.clone())
+            .collect();
+        for key in acquiring {
+            let sub = self.adapter.submissions[&key].clone();
+            if sub.dispatch_guard_project_id.as_deref() != Some(&self.config.project_id)
+                || sub.dispatch_guard_host_digest.as_deref()
+                    != Some(&self.guard_environment_digest())
+            {
+                continue;
+            }
+            if let (Some(work), Some(id)) = (&sub.dispatch_guard_work_id, &sub.dispatch_guard_id) {
+                self.host
+                    .release_dispatch_guard(&self.config.project_id, work, id)
+                    .await?;
+            }
+            if let Some(current) = self.adapter.submissions.get_mut(&key) {
+                current.status = sub
+                    .dispatch_prior_status
+                    .unwrap_or(SubmissionStatus::Pending);
+                current.attempts = sub
+                    .dispatch_prior_attempts
+                    .unwrap_or(current.attempts.saturating_sub(1));
+                current.next_retry_at_ms = sub.dispatch_prior_next_retry_at_ms;
+                current.dispatch_guard_id = None;
+                current.dispatch_guard_work_id = None;
+                current.dispatch_guard_project_id = None;
+                current.dispatch_guard_host_digest = None;
+                current.dispatch_guard_phase = None;
+                current.dispatch_prior_status = None;
+                current.dispatch_prior_attempts = None;
+                current.dispatch_prior_next_retry_at_ms = None;
+            }
+        }
         if !self.adapter.submissions.is_empty() {
             self.adapter.persist(&self.writer, &self.config.db_path)?;
+        }
+
+        // A terminal/settled outcome may have been durably recorded while the
+        // release response was lost. Retry only release; never repeat submit.
+        let stale_guards: Vec<(String, String)> = self
+            .adapter
+            .submissions
+            .values()
+            .filter(|s| {
+                s.dispatch_guard_id.is_some()
+                    && !matches!(
+                        s.status,
+                        SubmissionStatus::Dispatching | SubmissionStatus::UncertainAwaitingQuery
+                    )
+            })
+            .filter_map(|s| Some((s.key.clone(), s.dispatch_guard_work_id.clone()?)))
+            .collect();
+        for (key, work_id) in stale_guards {
+            let guard = self.adapter.submissions.get(&key).unwrap().clone();
+            if guard.dispatch_guard_project_id.as_deref() != Some(&self.config.project_id)
+                || guard.dispatch_guard_host_digest.as_deref()
+                    != Some(&self.guard_environment_digest())
+            {
+                continue;
+            }
+            self.release_submission_guard(&key, &work_id, ts).await?;
         }
 
         let queries = self.adapter.pending_queries();
@@ -404,6 +559,15 @@ impl AdapterRuntime {
             let Effect::QueryGateway { key, attempt, .. } = effect else {
                 continue;
             };
+            if let Some(sub) = self.adapter.submissions.get(&key) {
+                if sub.dispatch_guard_id.is_some()
+                    && (sub.dispatch_guard_project_id.as_deref() != Some(&self.config.project_id)
+                        || sub.dispatch_guard_host_digest.as_deref()
+                            != Some(&self.guard_environment_digest()))
+                {
+                    continue;
+                }
+            }
             let Some(candidate) = self
                 .build_dispatch_target(&key, TargetUse::Reconcile)
                 .await?
@@ -420,33 +584,53 @@ impl AdapterRuntime {
                     version,
                     total_points,
                 } => {
-                    self.adapter.record_fact(
-                        &self.writer,
-                        GatewayFact::Receipt {
-                            key: key.clone(),
-                            receipt_id: receipt_id.clone(),
-                            source_sha256,
-                        },
-                        ts,
-                    )?;
-                    self.persist_reconciled_with_staged_pass(
-                        &target.task_id,
-                        &receipt_id,
-                        run_id,
-                        version
-                            .or_else(|| (target.merge_version > 0).then_some(target.merge_version)),
-                        total_points,
-                        ts as f64 / 1000.0,
-                    )?;
+                    let expected = self.adapter.submissions.get(&key).unwrap();
+                    if source_sha256 != expected.source_sha256
+                        || version != Some(expected.merge_version)
+                    {
+                        uncertain += 1;
+                        continue;
+                    }
+                    let prior = self.adapter.clone();
+                    let committed = (|| -> Result<(), RuntimeError> {
+                        self.adapter.record_fact(
+                            &self.writer,
+                            GatewayFact::Receipt {
+                                key: key.clone(),
+                                receipt_id: receipt_id.clone(),
+                                source_sha256,
+                            },
+                            ts,
+                        )?;
+                        self.persist_reconciled_with_staged_pass(
+                            &target.task_id,
+                            &receipt_id,
+                            run_id,
+                            version,
+                            total_points,
+                            ts as f64 / 1000.0,
+                        )
+                    })();
+                    if let Err(error) = committed {
+                        self.adapter = prior;
+                        return Err(error);
+                    }
+                    self.release_submission_guard(&key, &target.task_id, ts)
+                        .await?;
                     reconciled += 1;
                 }
                 QueryStatusOutcome::NotFound => {
                     self.adapter.record_fact(
                         &self.writer,
-                        GatewayFact::StatusNotFound { key, attempt },
+                        GatewayFact::StatusNotFound {
+                            key: key.clone(),
+                            attempt,
+                        },
                         ts,
                     )?;
                     self.adapter.persist(&self.writer, &self.config.db_path)?;
+                    self.release_submission_guard(&key, &target.task_id, ts)
+                        .await?;
                 }
                 QueryStatusOutcome::Unavailable => {
                     uncertain += 1;
@@ -462,7 +646,7 @@ impl AdapterRuntime {
                 matches!(
                     s.status,
                     SubmissionStatus::Pending | SubmissionStatus::RetryScheduled
-                )
+                ) && s.dispatch_guard_id.is_none()
             })
             .map(|s| s.key.clone())
             .collect();
@@ -473,6 +657,13 @@ impl AdapterRuntime {
                 continue;
             };
             let before = self.adapter.submissions[&key].clone();
+            let (lease_epoch, manifest_version) = candidate
+                .generation
+                .clone()
+                .expect("submit target carries Host generation");
+            let target = candidate.target.clone();
+            let guard_id = uuid::Uuid::new_v4().to_string();
+            let environment_digest = self.guard_environment_digest();
             let effect = self.adapter.record_fact(
                 &self.writer,
                 GatewayFact::DispatchStarted { key: key.clone() },
@@ -489,7 +680,18 @@ impl AdapterRuntime {
                     continue;
                 }
             };
-            // Persist `Dispatching` to SQLite BEFORE performing any external submit.
+            {
+                let durable = self.adapter.submissions.get_mut(&key).unwrap();
+                durable.dispatch_guard_id = Some(guard_id.clone());
+                durable.dispatch_guard_work_id = Some(target.task_id.clone());
+                durable.dispatch_guard_project_id = Some(self.config.project_id.clone());
+                durable.dispatch_guard_host_digest = Some(environment_digest);
+                durable.dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Acquiring);
+                durable.dispatch_prior_status = Some(before.status);
+                durable.dispatch_prior_attempts = Some(before.attempts);
+                durable.dispatch_prior_next_retry_at_ms = before.next_retry_at_ms;
+            }
+            // First durable Dispatching checkpoint also records acquiring guard and rollback budget.
             self.adapter.persist(&self.writer, &self.config.db_path)?;
 
             // Bind the durable attempt to the same Host generation. No
@@ -502,7 +704,42 @@ impl AdapterRuntime {
                 deferred += 1;
                 continue;
             }
-            let target = candidate.target;
+            let guard_request = DispatchGuardRequest {
+                guard_id: guard_id.clone(),
+                delivery_id: target.delivery_id.clone(),
+                work_version: target.merge_version,
+                lease_epoch,
+                manifest_version,
+                bench_id: self.config.bench_id.clone(),
+                kind: self.config.work_kind.clone(),
+                content_sha256: target.source_sha256.clone(),
+            };
+            if self
+                .host
+                .acquire_dispatch_guard(&self.config.project_id, &target.task_id, &guard_request)
+                .await
+                .is_err()
+            {
+                // A failed response can still mean the Host created the guard.
+                // Keep its durable ID unless idempotent release confirms cleanup.
+                if self
+                    .host
+                    .release_dispatch_guard(&self.config.project_id, &target.task_id, &guard_id)
+                    .await
+                    .is_ok()
+                {
+                    self.adapter.submissions.insert(key.clone(), before);
+                    self.adapter.persist(&self.writer, &self.config.db_path)?;
+                }
+                deferred += 1;
+                continue;
+            }
+            self.adapter
+                .submissions
+                .get_mut(&key)
+                .unwrap()
+                .dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Sending);
+            self.adapter.persist(&self.writer, &self.config.db_path)?;
             match bridge.submit(&target).await {
                 SubmitOutcome::Accepted {
                     receipt_id,
@@ -511,24 +748,34 @@ impl AdapterRuntime {
                     version,
                     total_points,
                 } => {
-                    self.adapter.record_fact(
-                        &self.writer,
-                        GatewayFact::Receipt {
-                            key: key.clone(),
-                            receipt_id: receipt_id.clone(),
-                            source_sha256,
-                        },
-                        ts,
-                    )?;
-                    self.persist_reconciled_with_staged_pass(
-                        &target.task_id,
-                        &receipt_id,
-                        run_id,
-                        version
-                            .or_else(|| (target.merge_version > 0).then_some(target.merge_version)),
-                        total_points,
-                        ts as f64 / 1000.0,
-                    )?;
+                    let prior = self.adapter.clone();
+                    let committed = (|| -> Result<(), RuntimeError> {
+                        self.adapter.record_fact(
+                            &self.writer,
+                            GatewayFact::Receipt {
+                                key: key.clone(),
+                                receipt_id: receipt_id.clone(),
+                                source_sha256,
+                            },
+                            ts,
+                        )?;
+                        self.persist_reconciled_with_staged_pass(
+                            &target.task_id,
+                            &receipt_id,
+                            run_id,
+                            version.or_else(|| {
+                                (target.merge_version > 0).then_some(target.merge_version)
+                            }),
+                            total_points,
+                            ts as f64 / 1000.0,
+                        )
+                    })();
+                    if let Err(error) = committed {
+                        self.adapter = prior;
+                        return Err(error);
+                    }
+                    self.release_submission_guard(&key, &target.task_id, ts)
+                        .await?;
                     sent += 1;
                 }
                 SubmitOutcome::ConfirmedAbsent {
@@ -538,7 +785,7 @@ impl AdapterRuntime {
                     self.adapter.record_fact(
                         &self.writer,
                         GatewayFact::ConfirmedAbsent {
-                            key,
+                            key: key.clone(),
                             attempt,
                             http_status,
                             retry_after_ms,
@@ -546,12 +793,22 @@ impl AdapterRuntime {
                         ts,
                     )?;
                     self.adapter.persist(&self.writer, &self.config.db_path)?;
+                    self.release_submission_guard(&key, &target.task_id, ts)
+                        .await?;
                     deferred += 1;
                 }
                 SubmitOutcome::OutcomeUnknown => {
+                    self.adapter
+                        .submissions
+                        .get_mut(&key)
+                        .unwrap()
+                        .dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Unknown);
                     self.adapter.record_fact(
                         &self.writer,
-                        GatewayFact::OutcomeUnknown { key, attempt },
+                        GatewayFact::OutcomeUnknown {
+                            key: key.clone(),
+                            attempt,
+                        },
                         ts,
                     )?;
                     self.adapter.persist(&self.writer, &self.config.db_path)?;
@@ -566,6 +823,52 @@ impl AdapterRuntime {
             "deferred": deferred,
             "uncertain": uncertain
         }))
+    }
+
+    async fn release_submission_guard(
+        &mut self,
+        key: &str,
+        work_id: &str,
+        ts: u64,
+    ) -> Result<(), RuntimeError> {
+        let Some(guard_id) = self
+            .adapter
+            .submissions
+            .get(key)
+            .and_then(|s| s.dispatch_guard_id.clone())
+        else {
+            return Ok(());
+        };
+        let sub = self.adapter.submissions.get(key).unwrap();
+        let project = sub
+            .dispatch_guard_project_id
+            .as_deref()
+            .ok_or(RuntimeError::DispatchLock)?;
+        let host_digest = sub
+            .dispatch_guard_host_digest
+            .as_deref()
+            .ok_or(RuntimeError::DispatchLock)?;
+        if project != self.config.project_id || host_digest != self.guard_environment_digest() {
+            return Err(RuntimeError::DispatchLock);
+        }
+        self.host
+            .release_dispatch_guard(project, work_id, &guard_id)
+            .await?;
+        if let Some(sub) = self.adapter.submissions.get_mut(key) {
+            if sub.dispatch_guard_id.as_deref() == Some(&guard_id) {
+                sub.dispatch_guard_id = None;
+                sub.dispatch_guard_work_id = None;
+                sub.dispatch_guard_project_id = None;
+                sub.dispatch_guard_host_digest = None;
+                sub.dispatch_guard_phase = None;
+                sub.dispatch_prior_status = None;
+                sub.dispatch_prior_attempts = None;
+                sub.dispatch_prior_next_retry_at_ms = None;
+                sub.updated_at_ms = ts;
+            }
+        }
+        self.adapter.persist(&self.writer, &self.config.db_path)?;
+        Ok(())
     }
 
     /// Atomically commit `Adapter` (`SubmissionStatus::Reconciled`) together with
