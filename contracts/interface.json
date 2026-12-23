@@ -1,0 +1,257 @@
+{
+  "cli": {
+    "advertised": [
+      "breaker",
+      "congestion",
+      "daemon",
+      "dispatch",
+      "ingest",
+      "once",
+      "preview",
+      "reconcile",
+      "replay",
+      "settle",
+      "status",
+      "sync"
+    ],
+    "dispatched": [
+      "breaker",
+      "congestion",
+      "daemon",
+      "dispatch",
+      "ingest",
+      "once",
+      "preview",
+      "reconcile",
+      "replay",
+      "settle",
+      "status",
+      "sync"
+    ],
+    "exit_codes": [
+      {
+        "code": 0,
+        "meaning": "success: a decision was printed",
+        "present": true
+      },
+      {
+        "code": 1,
+        "meaning": "rejected input or runtime failure, nothing on stdout",
+        "present": true
+      },
+      {
+        "code": 2,
+        "meaning": "unknown command",
+        "present": true
+      }
+    ],
+    "stdin_limit_bytes": 16384
+  },
+  "env": {
+    "GOLDBACH_SITE": [
+      "src/config.rs"
+    ],
+    "GOLDBACH_TOKEN": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_ADAPTER_DAEMON_INTERVAL_SECS": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_ADAPTER_DB_PATH": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_BASE_URL": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_BENCH_ID": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_BREAKER_AUTO_PAUSE": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_BREAKER_FALSE_THRESHOLD": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_BREAKER_LEASE_THRESHOLD": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_GOLDBACH_DESK": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_GOLDBACH_DESKS": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_GOLDBACH_TASK_GATEWAY": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_MANIFEST_VERSION": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_PROJECT_ID": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_REFLUX_THRESHOLD_SECS": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_REPORT_SECRET": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_REPORT_SIGNER_UID": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_RUST_GOLDBACH_CLI": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_RUST_GOLDBACH_IMPORT_MAX": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_RUST_GOLDBACH_IMPORT_MIN_POINTS": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_RUST_GOLDBACH_PRIORITY_INTERVAL_SECS": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_RUST_GOLDBACH_STATE_DIR": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_SETTLEMENT_SINK_URL": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_TOKEN": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_WORK_KIND": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_WRITER_EPOCH": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_WRITER_ID": [
+      "src/config.rs"
+    ]
+  },
+  "http_outbound": [
+    {
+      "declared_only": false,
+      "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/admin/goldbach",
+      "templated": false
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/admin/goldbach/{id}",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "POST"
+      ],
+      "module": "src/goldbach_report.rs",
+      "path": "/api/internal/proofmesh/distributions",
+      "templated": false
+    },
+    {
+      "declared_as": "HEARTBEAT_PATH",
+      "declared_only": true,
+      "methods": [],
+      "module": "src/goldbach_report.rs",
+      "path": "/api/internal/proofmesh/heartbeat",
+      "templated": false
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/task",
+      "templated": false
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/v4/projects/{project_id}",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/v4/projects/{project_id}/deliveries",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/v4/projects/{project_id}/deliveries/{delivery_id}",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/v4/projects/{project_id}/work",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/v4/projects/{project_id}/work/{work_id}",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "POST"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/v4/projects/{project_id}/work/{work_id}/dispatch-guard",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "POST"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/v4/projects/{project_id}/work/{work_id}/dispatch-guard/release",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/problems/{slug}/api/task",
+      "templated": true
+    }
+  ],
+  "note": "Generated by tools/contract_dump.py; do not hand-edit.",
+  "schema": 1
+}

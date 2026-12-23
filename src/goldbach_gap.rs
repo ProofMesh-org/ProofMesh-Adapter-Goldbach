@@ -18,9 +18,18 @@ pub struct PublicGap {
 
 /// Parse the gap object itself. Only these four fields cross the import boundary.
 /// This validates the public text contract without elaborating the statement.
+///
+/// Upstream `/api/task` responses omit `module` and instead provide
+/// `"file": "lean/Conjectures/<Area>/<Target>.lean"`; when `module` is absent
+/// or null we derive the module name from `file` before validating it.
 pub fn public_gap(gap: &Value) -> Result<PublicGap, GapError> {
-    let module = gap["module"]
-        .as_str()
+    let derived_module = match gap.get("module") {
+        Some(Value::String(s)) => Some(s.clone()),
+        None | Some(Value::Null) => module_from_file(gap.get("file").and_then(Value::as_str)),
+        _ => None,
+    };
+    let module = derived_module
+        .as_deref()
         .filter(|s| valid_module(s))
         .ok_or_else(|| GapError("invalid gap module".into()))?;
     let imports = module_names(gap.get("imports"))?;
@@ -35,6 +44,16 @@ pub fn public_gap(gap: &Value) -> Result<PublicGap, GapError> {
         frozen_statement: proposition(&gap["statement"])?,
         imports,
     })
+}
+
+fn module_from_file(raw: Option<&str>) -> Option<String> {
+    let file = raw?.trim();
+    if file.is_empty() || file.contains('\\') || file.contains("..") {
+        return None;
+    }
+    let rel = file.strip_prefix("lean/").unwrap_or(file);
+    let stem = rel.strip_suffix(".lean")?;
+    Some(stem.replace('/', "."))
 }
 
 pub fn valid_module(name: &str) -> bool {
@@ -629,5 +648,58 @@ mod tests {
                 "line 6: \"sorry\" is not allowed in a proof file (code or comment)"
             )
         );
+    }
+
+    #[test]
+    fn derives_module_from_upstream_file_when_module_is_absent() {
+        let goldbach = json!({
+            "id": "L-goldbach-binary-pointwise-positivity",
+            "file": "lean/Conjectures/Goldbach/BinaryPointwisePositivity.lean",
+            "statement": "True",
+            "imports": []
+        });
+        let parsed = public_gap(&goldbach).unwrap();
+        assert_eq!(
+            parsed.module_name,
+            "Conjectures.Goldbach.BinaryPointwisePositivity"
+        );
+
+        let erdos = json!({
+            "id": "L-erdos-p10",
+            "module": Value::Null,
+            "file": "lean/Conjectures/Erdos/P10.lean",
+            "statement": "True",
+            "imports": ["Mathlib"]
+        });
+        assert_eq!(
+            public_gap(&erdos).unwrap().module_name,
+            "Conjectures.Erdos.P10"
+        );
+
+        // Explicit invalid module must NOT be masked by a valid `file`.
+        let invalid_explicit = json!({
+            "id": "L-erdos-p10",
+            "module": "Bad.Module",
+            "file": "lean/Conjectures/Erdos/P10.lean",
+            "statement": "True"
+        });
+        assert_eq!(
+            public_gap(&invalid_explicit).unwrap_err().to_string(),
+            "invalid gap module"
+        );
+
+        // Path traversal / non-.lean file paths are rejected.
+        for bad_file in [
+            "../Conjectures/Erdos/P10.lean",
+            "lean/Conjectures/Erdos/P10.txt",
+            "lean\\Conjectures\\Erdos\\P10.lean",
+        ] {
+            let bad = json!({
+                "id": "L-erdos-p10",
+                "file": bad_file,
+                "statement": "True"
+            });
+            assert!(public_gap(&bad).is_err(), "{bad_file}");
+        }
     }
 }

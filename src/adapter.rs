@@ -13,6 +13,14 @@ mod store;
 
 const STATE_SCHEMA: u32 = 1;
 
+pub(crate) fn expected_evidence(task_gateway: bool) -> &'static str {
+    if task_gateway {
+        "preflight_passed"
+    } else {
+        "l2_merged"
+    }
+}
+
 // Legacy replay fixtures omit this field. They can only describe the first attempt.
 fn first_attempt() -> u32 {
     1
@@ -175,10 +183,36 @@ pub struct Submission {
     pub next_retry_at_ms: Option<u64>,
     pub last_error: Option<String>,
     pub official_receipt: Option<OfficialReceipt>,
+    /// Host dispatch guard persisted before acquisition. While present, never
+    /// start another submit; recovery must reconcile the attempt and release it.
+    #[serde(default)]
+    pub dispatch_guard_id: Option<String>,
+    #[serde(default)]
+    pub dispatch_guard_work_id: Option<String>,
+    #[serde(default)]
+    pub dispatch_guard_project_id: Option<String>,
+    #[serde(default)]
+    pub dispatch_guard_host_digest: Option<String>,
+    #[serde(default)]
+    pub dispatch_guard_phase: Option<DispatchGuardPhase>,
+    #[serde(default)]
+    pub dispatch_prior_status: Option<SubmissionStatus>,
+    #[serde(default)]
+    pub dispatch_prior_attempts: Option<u32>,
+    #[serde(default)]
+    pub dispatch_prior_next_retry_at_ms: Option<u64>,
     pub withdrawn: bool,
     pub superseded_by_version: Option<u64>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchGuardPhase {
+    Acquiring,
+    Sending,
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -566,6 +600,18 @@ impl Adapter {
         envelope: EventEnvelope,
         now_ms: u64,
     ) -> Result<EventReceipt, AdapterError> {
+        self.ingest_from_feed(actor, envelope, now_ms, false)
+    }
+
+    // Only the authenticated Planner projection can supply full-file preflight
+    // evidence. Public v4 and replay ingestion still require l2_merged.
+    pub(crate) fn ingest_from_feed(
+        &mut self,
+        actor: &Writer,
+        envelope: EventEnvelope,
+        now_ms: u64,
+        task_gateway: bool,
+    ) -> Result<EventReceipt, AdapterError> {
         self.ensure_writer(actor)?;
         self.check_clock(now_ms)?;
         self.validate_event_shape(&envelope)?;
@@ -601,7 +647,7 @@ impl Adapter {
                 cursor = next;
             }
         }
-        let disposition = self.classify_event(event, envelope.position, now_ms)?;
+        let disposition = self.classify_event(event, envelope.position, now_ms, task_gateway)?;
         let receipt = EventReceipt {
             event_id: event.event_id.clone(),
             position: envelope.position,
@@ -627,6 +673,7 @@ impl Adapter {
         event: &GatewayEvent,
         position: u64,
         now_ms: u64,
+        task_gateway: bool,
     ) -> Result<Disposition, AdapterError> {
         let grant = self.projects.get(&event.project_id);
         if !grant.is_some_and(|g| g.authorized) {
@@ -663,7 +710,7 @@ impl Adapter {
                 reason: IgnoreReason::NotRootDelivery,
             });
         }
-        if event.evidence_level != "l2_merged" {
+        if event.evidence_level != expected_evidence(task_gateway) {
             return Ok(Disposition::Ignored {
                 reason: IgnoreReason::NotFinalEvidence,
             });
@@ -745,6 +792,14 @@ impl Adapter {
             next_retry_at_ms: None,
             last_error: None,
             official_receipt: None,
+            dispatch_guard_id: None,
+            dispatch_guard_work_id: None,
+            dispatch_guard_project_id: None,
+            dispatch_guard_host_digest: None,
+            dispatch_guard_phase: None,
+            dispatch_prior_status: None,
+            dispatch_prior_attempts: None,
+            dispatch_prior_next_retry_at_ms: None,
             withdrawn: false,
             superseded_by_version: None,
             created_at_ms: now_ms,

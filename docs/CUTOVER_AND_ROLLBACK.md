@@ -32,14 +32,25 @@
 
 ---
 
+### 多研究台与 Planner 整题提交
+
+- 设置 `PROOFMESH_GOLDBACH_DESKS=goldbach,erdos` 让同步轮询两个研究台。未设置时沿用单台配置。跨台出现相同题号会中止本轮同步。
+- 默认使用 v4 delivery。仅在 Host 已提供 `/api/admin/goldbach` 的 `preflight_candidates` 和任务详情、`PROOFMESH_TOKEN` 有 Planner 权限且已明确授权该项目时，设置 `PROOFMESH_GOLDBACH_TASK_GATEWAY=1` 改读整题。使用独立的 SQLite 文件和工作目录，切换前先对账并停用同一批题目的其他提交进程。
+- 整题模式仅接收已通过完整源码预检的 Lean 单文件任务，限 2 MiB。Host 须开启派发，配置提交账号、`source` 格式及 `before_submit` 或 `on_progress` 模式。预检回执与 v4 的 `l2_merged` 证据分开判断，不生成 KProof。
+- 运维为每题在 `$PROOFMESH_RUST_GOLDBACH_STATE_DIR/<题号>` 预置独立、干净的官方 Git 仓库和对应 Lean 目录，确保受控 CLI 能在清空环境后使用指定账号。未挂载时延后派发。适配器按研究台申请租约，只在本地提交租约指定的 Lean 文件，随后调用官方 CLI 的 `submit`。
+- 首轮核查 `status` 中的研究台和模式。仅收到登记号时继续用 `status --json` 对账，等同一题的 `ACCEPTED` 回执再记通过。回滚前保留对应 checkout 与 SQLite 以便继续对账。
+
 ## 2. 公开 HTTP API 契约清单与主仓缺口说明
 
 ### 已存在的 ProofMesh Host `/api/v4/projects` 契约（零主库直连）
 - `GET /api/v4/projects/{project}`：检查项目存在性与可见性。
 - `GET /api/v4/projects/{project}/work?limit=50&after=...`：分页列出已有工单，保障导入幂等与拥塞扫描。
 - `POST /api/v4/projects/{project}/work`：按 `pm_domain::projects::NewWork` 契约创建经 `public_gap()` 规范化校验的 Goldbach 证明工单。
-- `GET /api/v4/projects/{project}/deliveries?limit=50&after=...`：分页轮询已接受根交付。
-- `GET /api/v4/projects/{project}/deliveries/{delivery}`：权威复核交付的 `review_status`、`evidence_level`、`version` 与 `content_sha256`。
+- `GET /api/v4/projects/{project}/deliveries?limit=50&after=...` 返回包含旧版本的列表。只有项目一致、`is_current=true`、已复核接受的交付才可作为新候选。
+- `GET /api/v4/projects/{project}/work/{work}` 提供当前工单和锁定的研究台清单。核对项目、工单、`work_version`、`delivery_id`、`ACCEPTED` 状态及配置的研究台和工单类型。适配器导入的根工单以 `spec.task_id == work_id` 绑定外部题目。缺少绑定的历史工单暂停发送，需人工核实来源。
+- `GET /api/v4/projects/{project}/deliveries/{delivery}` 提供指定版本的详情。核对交付标识、工单、版本、复核结果、证据等级和内容摘要。按原始正文 UTF-8 字节重算 SHA-256，结果须同时匹配交付摘要和本地提交意图。
+
+当清单为该交付类型声明 `auto_verify_capability` 时，工单和交付详情的 `verification_status` 均须为 `verified`。自动验证尚未完成的交付留待复核。纯人工复核类型沿用 `accepted` 和 `l2_merged` 条件。主仓 v4 列表不提供 `root`，交付详情也不提供 `is_current`，请使用上述工单接口确认身份与当前版本。
 
 ### 外部 Goldbach 主站契约（严格对齐上游）
 - `GET /api/task?lemma=<gap_id>`：公开题目详情读取（尊重 `429 Retry-After`，1 MiB 流式响应上限，禁止重定向）。
@@ -81,7 +92,13 @@
 ## 5. 冒烟验证
 
 - `sync`：成功将合法 gap 通过 `POST /api/v4/projects/{project}/work` 导入，重复执行保持幂等且不重复建单。
-- `ingest` + `dispatch`：仅对已授权项目的 `accepted` + `l2_merged` 根交付且经 `GET /deliveries/{id}` 权威复核通过后，先落 SQLite `Dispatching` 再调用受控提交；网络超时/模糊失败进入 `UncertainAwaitingQuery` 而不盲目重发。
+- `ingest` 与 `dispatch` 在复核及每次发送前重新读取交付和当前工单，确认原授权版本仍有效。工单换版、撤权、复核变更或摘要不符时不得发送，也不得增加尝试次数。授权轮换或撤销时，尚未发送的意图在轮询时持久化为 `Paused`。恢复原版本授权后须重新复核，不得把旧事件重签为新版本。
+- 将 `Dispatching` 和唯一 UUIDv4 `guard_id` 先写入 SQLite，再调用 Host 的 `POST /api/v4/projects/{project}/work/{work}/dispatch-guard`。请求绑定 delivery、work version、lease epoch、manifest version、`work.kind`、bench 与正文 SHA-256。只有 Host 返回相同 `guard_id` 且 `active: true` 才允许调用 Gateway；Host 必须在创建 guard 的同一原子操作中核验当前工单/交付/研究台仍启用且所有绑定字段相同。
+- guard 覆盖整个 Gateway 调用。已知发送结果先持久化到 adapter SQLite，再调用 `/dispatch-guard/release`。释放请求须按 `guard_id` 幂等；Host 对已释放 guard 保留 tombstone，避免重放或乱序释放重新激活。
+- `OutcomeUnknown`、查询不可用或进程在途时保留 guard，不得仅凭超时释放或再次提交。恢复后按原提交身份查询 Gateway：`Found` 或权威 `NotFound` 的结果先落盘，再重试释放；查询仍不可用时继续保留 guard。若 release 失败，adapter 保留持久 guard ID，下轮只重试 release，不能重复 submit。
+- 同一 adapter DB 的 dispatch/reconcile tick 由旁路 SQLite `BEGIN IMMEDIATE` 独占锁串行化；竞争实例快速失败。获得锁后重新读取 Adapter 状态，防止等待中的旧实例覆盖或恢复另一实例的在途 guard。锁随进程崩溃由 SQLite 释放。
+- 部署依赖 Host 提供并启用上述 acquire/release 端点、原子绑定校验、项目 owner 授权以及幂等 release/tombstone 语义。Host 未部署该协议、端点拒绝或响应格式不匹配时，adapter fail closed，不会调用 Gateway；不要切换流量。
+- 发生超时或结果不明时，重启后按原项目、工单、交付、版本和摘要查询已发请求。即使工单已换版，仍应能找回原回执。对账查询不能直接触发重发。
 - `settle`：首次 `posted` 生成 `{desk}:{submission_id}:settle:{member_id}`；主站 `reversed` 后生成 `reversal:{event_id}` 冲销事件使净额归零；后续更正 `posted` 生成 `:g2`、`:g3` 代次键，且成员解绑后仍凭 `frozen_uid_members` 精确归属与冲销；不同 `desk` 同 `receipt_key` 严格隔离。
 - `congestion` / `breaker` / `status`：输出健康 JSON 且不含任何 Token 或 HMAC 密钥。
 
@@ -89,9 +106,10 @@
 
 ## 6. 完整回滚预案
 
-1. 向 `pm-goldbach-adapter daemon` 发送 `SIGTERM` 优雅停机，确认进程退出且无在途子进程。
-2. 使用 SQLite 一致性备份（`sqlite3 "$PROOFMESH_ADAPTER_DB_PATH" ".backup /secure/backup/adapter-rollback.sqlite3"`）保留完整现场（含 `score_ledger_events` 与 `staged_passes`）。
-3. 核对所有 `status IN ('DISPATCHING', 'UNCERTAIN_AWAITING_QUERY')` 意图与 `unpushed_ledger_events` 清单：
+1. 停止所有 adapter 实例和调度入口，确认 dispatch tick 已结束且无 Gateway 子进程；DB sidecar dispatch lock 应已释放。
+2. 对 `dispatch_guard_id` 非空的记录先用原 project/work/guard ID 重试 Host release；对于 `Dispatching` / `UncertainAwaitingQuery` 记录，先按原身份查询 Gateway 并持久化结果，再 release。release 未确认时不得在 Host 侧移除 guard 功能或强制清除 guard。
+3. 使用 SQLite 一致性备份（`sqlite3 "$PROOFMESH_ADAPTER_DB_PATH" ".backup /secure/backup/adapter-rollback.sqlite3"`）保留完整现场（含 `score_ledger_events`、`staged_passes` 和 guard 状态）。
+4. 核对所有 `status IN ('DISPATCHING', 'UNCERTAIN_AWAITING_QUERY')` 意图与 `unpushed_ledger_events` 清单：
    - 所有已获官方回执（`Reconciled`）的提交绝不可由旧主仓重发；
    - 所有本地已落账但尚未回流到主仓的 `problem_pass` / `reversal` 事件按 `idempotency_key` 补齐至主仓 `internal_score_events`，保留 `frozen_uid_members` 历史映射；
    - 禁止删改 append-only `score_ledger_events`。
