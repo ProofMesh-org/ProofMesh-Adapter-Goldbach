@@ -453,6 +453,49 @@ impl AdapterRuntime {
             // Persist `Dispatching` to SQLite BEFORE performing any external submit.
             self.adapter.persist(&self.writer, &self.config.db_path)?;
 
+            // Re-verify Host & upstream preconditions immediately before calling
+            // the external submit bridge to narrow the TOCTOU window after
+            // persisting `Dispatching` (without dead-lettering temporary pauses).
+            if self.config.task_gateway || self.config.problems() != ["goldbach"] {
+                let recheck = match self.build_dispatch_target(&key, false).await {
+                    Ok(Some(fresh)) if fresh == target => Ok(()),
+                    Ok(_) => Err((503, None)),
+                    Err(RuntimeError::Transport(TransportError::RateLimited {
+                        retry_after_secs,
+                    })) => Err((429, Some((retry_after_secs * 1000.0).round() as u64))),
+                    Err(RuntimeError::Transport(_)) => Err((503, None)),
+                    Err(err) => {
+                        let _ = self.adapter.record_fact(
+                            &self.writer,
+                            GatewayFact::ConfirmedAbsent {
+                                key: key.clone(),
+                                attempt,
+                                http_status: 503,
+                                retry_after_ms: None,
+                            },
+                            ts,
+                        );
+                        let _ = self.adapter.persist(&self.writer, &self.config.db_path);
+                        return Err(err);
+                    }
+                };
+                if let Err((http_status, retry_after_ms)) = recheck {
+                    self.adapter.record_fact(
+                        &self.writer,
+                        GatewayFact::ConfirmedAbsent {
+                            key,
+                            attempt,
+                            http_status,
+                            retry_after_ms,
+                        },
+                        ts,
+                    )?;
+                    self.adapter.persist(&self.writer, &self.config.db_path)?;
+                    deferred += 1;
+                    continue;
+                }
+            }
+
             match bridge.submit(&target).await {
                 SubmitOutcome::Accepted {
                     receipt_id,

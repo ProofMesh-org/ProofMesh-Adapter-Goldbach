@@ -402,6 +402,7 @@ impl GatewayBridge for MockGatewayBridge {
                 "readiness": "ready"
             });
             let manifest = json!({
+                "desk": problem,
                 "catalogue_revision": rev,
                 "gaps": [row.clone()]
             });
@@ -1504,4 +1505,157 @@ async fn planner_gateway_routes_two_desks_rechecks_and_recovers_erdos_receipt() 
         .unwrap()
         .is_some());
     assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn planner_gateway_pre_submit_recheck_blocks_interleaved_pause_and_version_bump() {
+    use sha2::{Digest, Sha256};
+    let content = "theorem Conjectures.Erdos.Race : True := by trivial";
+    let task = Arc::new(Mutex::new(json!({
+        "account":"team","mode":"before_submit","submit_format":"source","backend":"lean",
+        "task_id":"L-erdos-test","merge_version":1,"status":"PREFLIGHT_PASSED",
+        "catalogue_paused":false,"dispatch_enabled":true,"source":content,
+        "module_name":"Conjectures.Erdos.Race","imports":["Mathlib"],"frozen_statement":"True"
+    })));
+    let task_reads = Arc::new(AtomicUsize::new(0));
+    let pause_on_read = Arc::new(AtomicUsize::new(0));
+    let bump_on_read = Arc::new(AtomicUsize::new(0));
+
+    let current = task.clone();
+    let reads = task_reads.clone();
+    let pause_at = pause_on_read.clone();
+    let bump_at = bump_on_read.clone();
+    let host = Router::new()
+        .route(
+            "/api/admin/goldbach",
+            get(|| async {
+                Json(json!({
+                    "account":"team","mode":"before_submit","submit_format":"source",
+                    "preflight_candidates":["L-erdos-test"]
+                }))
+            }),
+        )
+        .route(
+            "/api/admin/goldbach/L-erdos-test",
+            get(move || {
+                let n = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut guard = current.lock().unwrap();
+                if pause_at.load(Ordering::SeqCst) == n {
+                    guard["catalogue_paused"] = json!(true);
+                }
+                if bump_at.load(Ordering::SeqCst) == n {
+                    guard["merge_version"] = json!(2);
+                }
+                let response = guard.clone();
+                async move { Json(response) }
+            }),
+        );
+    let site = Router::new().route(
+        "/problems/erdos/api/task",
+        get(|| async {
+            Json(json!({
+                "id":"L-erdos-test","proved":false,
+                "file":"lean/Conjectures/Erdos/Race.lean","statement":"True","imports":[]
+            }))
+        }),
+    );
+    let (host_url, _h) = spawn_router(host).await;
+    let (site_url, _s) = spawn_router(site).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path().join("race.sqlite3"), &host_url, &site_url);
+    cfg.desks = vec!["goldbach".into(), "erdos".into()];
+    cfg.task_gateway = true;
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::Accepted {
+            receipt_id: "R-race".into(),
+            source_sha256: format!("{:x}", Sha256::digest(content.as_bytes())),
+            version: Some(1),
+            run_id: Some(9),
+            total_points: Some(2.0),
+        },
+        QueryStatusOutcome::NotFound,
+    );
+
+    rt.sync_tick(&bridge, 1000.).await.unwrap();
+    let now = pm_goldbach_adapter::runtime::now_ms();
+    assert_eq!(
+        rt.ingest_deliveries_tick(now).await.unwrap()["rechecked"],
+        1
+    );
+    let sub_key = rt.adapter.submissions.keys().next().unwrap().clone();
+
+    // Race 1: Host pauses catalogue right AFTER initial build_dispatch_target + Dispatching persist,
+    // immediately BEFORE pre-submit recheck (2nd read after ingest's read).
+    let reads_before = task_reads.load(Ordering::SeqCst);
+    pause_on_read.store(reads_before + 2, Ordering::SeqCst);
+    let out1 = rt
+        .reconcile_and_dispatch_tick(&bridge, now + 10)
+        .await
+        .unwrap();
+    assert_eq!(out1["sent"], 0);
+    assert_eq!(out1["deferred"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        rt.adapter.submissions[&sub_key].status,
+        SubmissionStatus::RetryScheduled
+    );
+
+    // Race 2: Lift pause, advance past retry backoff, and bump `merge_version` during pre-submit recheck.
+    pause_on_read.store(0, Ordering::SeqCst);
+    task.lock().unwrap()["catalogue_paused"] = json!(false);
+    let reads_before2 = task_reads.load(Ordering::SeqCst);
+    bump_on_read.store(reads_before2 + 2, Ordering::SeqCst);
+    let after_backoff = rt.adapter.submissions[&sub_key]
+        .next_retry_at_ms
+        .unwrap_or(now + 10_000)
+        + 1;
+    let out2 = rt
+        .reconcile_and_dispatch_tick(&bridge, after_backoff)
+        .await
+        .unwrap();
+    assert_eq!(out2["sent"], 0);
+    assert_eq!(out2["deferred"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        rt.adapter.submissions[&sub_key].status,
+        SubmissionStatus::RetryScheduled
+    );
+
+    // Once stable, retry succeeds and calls submit exactly once.
+    bump_on_read.store(0, Ordering::SeqCst);
+    task.lock().unwrap()["merge_version"] = json!(1);
+    let after_backoff2 = rt.adapter.submissions[&sub_key]
+        .next_retry_at_ms
+        .unwrap_or(after_backoff + 10_000)
+        + 1;
+    let out3 = rt
+        .reconcile_and_dispatch_tick(&bridge, after_backoff2)
+        .await
+        .unwrap();
+    assert_eq!(out3["sent"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn single_desk_legacy_uppercase_desk_label_validates_and_syncs_goldbach() {
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState::default()));
+    let (host_url, _h) = spawn_router(mock_host_router(host_state)).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(tmp.path().join("legacy_desk.sqlite3"), &host_url, &site_url);
+    cfg.desk = "D1".into();
+    cfg.desks = vec![];
+    assert!(cfg.validate().is_ok());
+    assert_eq!(cfg.problems(), vec!["goldbach"]);
+
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let bridge =
+        MockGatewayBridge::new(SubmitOutcome::OutcomeUnknown, QueryStatusOutcome::NotFound);
+    let sync = rt.sync_tick(&bridge, 1000.0).await.unwrap();
+    assert_eq!(sync["tier"], "full");
+    let cache = rt.store.load_catalogue_cache().unwrap();
+    assert_eq!(cache["L-even-prime"].problem, "goldbach");
 }

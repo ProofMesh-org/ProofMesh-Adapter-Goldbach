@@ -19,7 +19,9 @@ fn require_cli_bridge(config: &RuntimeConfig) -> Result<GoldbachCliBridge, Strin
     let state_dir = config.gateway_state_dir.clone().ok_or_else(|| {
         "PROOFMESH_RUST_GOLDBACH_STATE_DIR is required for this command".to_string()
     })?;
+    let strict_desk = config.problems() != ["goldbach"];
     GoldbachCliBridge::new(cli, state_dir, config.goldbach_site.clone())
+        .map(|bridge| bridge.with_strict_desk(strict_desk))
         .map_err(|e| format!("invalid gateway CLI config: {e}"))
 }
 

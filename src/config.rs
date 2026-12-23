@@ -130,7 +130,7 @@ pub struct RuntimeConfig {
 impl RuntimeConfig {
     pub fn problems(&self) -> Vec<&str> {
         if self.desks.is_empty() {
-            vec![&self.desk]
+            vec!["goldbach"]
         } else {
             self.desks.iter().map(String::as_str).collect()
         }
@@ -334,6 +334,8 @@ impl fmt::Debug for RuntimeConfig {
             .field("report_signer_uid", &self.report_signer_uid)
             .field("project_id", &self.project_id)
             .field("desk", &self.desk)
+            .field("desks", &self.desks)
+            .field("task_gateway", &self.task_gateway)
             .field("writer_id", &self.writer_id)
             .field("writer_epoch", &self.writer_epoch)
             .finish()

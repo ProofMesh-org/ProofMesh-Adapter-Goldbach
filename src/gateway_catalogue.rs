@@ -82,7 +82,7 @@ fn gaps(source: &Value) -> Result<BTreeMap<&str, &Value>, MergeError> {
 }
 
 impl DeskSnapshot<'_> {
-    fn validate(&self) -> Result<&str, MergeError> {
+    fn validate(&self, multi_desk: bool) -> Result<&str, MergeError> {
         if self.problem.is_empty()
             || !self
                 .problem
@@ -91,6 +91,11 @@ impl DeskSnapshot<'_> {
             || self.available.is_some_and(|n| n != self.active.len())
         {
             return Err(MergeError::InvalidSnapshot);
+        }
+        match self.manifest.get("desk") {
+            Some(Value::String(desk)) if desk == self.problem => {}
+            None | Some(Value::Null) if !multi_desk && self.problem == "goldbach" => {}
+            _ => return Err(MergeError::InvalidSnapshot),
         }
         self.manifest["catalogue_revision"]
             .as_str()
@@ -216,9 +221,10 @@ pub fn merge(
     let mut items = BTreeMap::new();
     let mut problems = BTreeSet::new();
     let mut claimed_ids = BTreeSet::new();
+    let multi_desk = desks.len() > 1;
     for desk in desks {
         let problem = desk.problem;
-        let revision = desk.validate()?;
+        let revision = desk.validate(multi_desk)?;
         if !problems.insert(problem) {
             return Err(MergeError::Duplicate);
         }
@@ -523,5 +529,112 @@ mod active_tasks_tests {
         .await
         .unwrap();
         assert_eq!(restarted.into_keys().collect::<Vec<_>>(), ["L-fresh"]);
+    }
+
+    #[test]
+    fn merge_enforces_strict_desk_tag_in_multi_desk_and_non_goldbach_snapshots() {
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let g_row = json!({"id": "L-g1", "status": "open"});
+        let e_row = json!({"id": "L-e1", "status": "open"});
+        let g_no_desk = json!({"catalogue_revision": rev, "gaps": [g_row.clone()]});
+        let g_with_desk =
+            json!({"desk": "goldbach", "catalogue_revision": rev, "gaps": [g_row.clone()]});
+        let e_with_desk =
+            json!({"desk": "erdos", "catalogue_revision": rev, "gaps": [e_row.clone()]});
+        let e_wrong_desk =
+            json!({"desk": "goldbach", "catalogue_revision": rev, "gaps": [e_row.clone()]});
+        let empty_reg = json!({"catalogue_revision": rev, "gaps": []});
+        let existing = BTreeSet::new();
+
+        // Single-desk legacy goldbach without `desk` remains valid.
+        assert!(merge(
+            &[DeskSnapshot {
+                problem: "goldbach",
+                manifest: &g_no_desk,
+                registry: &empty_reg,
+                active: std::slice::from_ref(&g_row),
+                available: Some(1),
+            }],
+            &existing,
+            &Value::Null,
+            100.0,
+        )
+        .is_ok());
+
+        // Multi-desk rejects missing `desk` on goldbach OR mismatched `desk` on erdos.
+        assert_eq!(
+            merge(
+                &[
+                    DeskSnapshot {
+                        problem: "goldbach",
+                        manifest: &g_no_desk,
+                        registry: &empty_reg,
+                        active: std::slice::from_ref(&g_row),
+                        available: Some(1),
+                    },
+                    DeskSnapshot {
+                        problem: "erdos",
+                        manifest: &e_with_desk,
+                        registry: &empty_reg,
+                        active: std::slice::from_ref(&e_row),
+                        available: Some(1),
+                    },
+                ],
+                &existing,
+                &Value::Null,
+                100.0,
+            ),
+            Err(MergeError::InvalidSnapshot)
+        );
+        assert_eq!(
+            merge(
+                &[
+                    DeskSnapshot {
+                        problem: "goldbach",
+                        manifest: &g_with_desk,
+                        registry: &empty_reg,
+                        active: std::slice::from_ref(&g_row),
+                        available: Some(1),
+                    },
+                    DeskSnapshot {
+                        problem: "erdos",
+                        manifest: &e_wrong_desk,
+                        registry: &empty_reg,
+                        active: std::slice::from_ref(&e_row),
+                        available: Some(1),
+                    },
+                ],
+                &existing,
+                &Value::Null,
+                100.0,
+            ),
+            Err(MergeError::InvalidSnapshot)
+        );
+
+        // Multi-desk with matching `desk` tags succeeds.
+        let merged = merge(
+            &[
+                DeskSnapshot {
+                    problem: "goldbach",
+                    manifest: &g_with_desk,
+                    registry: &empty_reg,
+                    active: std::slice::from_ref(&g_row),
+                    available: Some(1),
+                },
+                DeskSnapshot {
+                    problem: "erdos",
+                    manifest: &e_with_desk,
+                    registry: &empty_reg,
+                    active: std::slice::from_ref(&e_row),
+                    available: Some(1),
+                },
+            ],
+            &existing,
+            &Value::Null,
+            100.0,
+        )
+        .unwrap();
+        assert_eq!(merged.items["L-g1"].problem, "goldbach");
+        assert_eq!(merged.items["L-e1"].problem, "erdos");
     }
 }

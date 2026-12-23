@@ -475,7 +475,7 @@ pub enum QueryStatusOutcome {
 }
 
 /// Request metadata passed to `GatewayBridge::submit` and `query_status`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatchTarget {
     /// Expected official lease desk and optional gateway account.
     pub binding: Option<(String, String)>,
@@ -694,66 +694,184 @@ fn verify_or_stage_checkout_proof(checkout: &Path, target: &DispatchTarget) -> R
     Ok(disk_sha)
 }
 
+fn run_git(dir: &Path, args: &[&std::ffi::OsStr]) -> Option<std::process::Output> {
+    let path = std::env::var_os("PATH")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("/usr/local/bin:/usr/bin:/bin"));
+    Command::new("git")
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", path)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=ProofMesh",
+            "-c",
+            "user.email=proofmesh@localhost",
+        ])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+}
+
+fn git_path_status(dir: &Path, rel: &Path) -> Option<Vec<u8>> {
+    let out = run_git(
+        dir,
+        &[
+            std::ffi::OsStr::new("status"),
+            std::ffi::OsStr::new("--porcelain"),
+            std::ffi::OsStr::new("--ignored=matching"),
+            std::ffi::OsStr::new("--"),
+            rel.as_os_str(),
+        ],
+    )?;
+    out.status.success().then_some(out.stdout)
+}
+
 /// Prepare the single assigned file in an operator-provisioned dedicated
-/// checkout. Never replace user edits, stage unrelated changes, or push Git.
+/// checkout. Allows updating clean tracked stubs or prior committed merge
+/// versions and completing interrupted commits, while never clobbering
+/// uncommitted user edits, staging unrelated changes, or pushing Git.
 fn stage_task_file(dir: &Path, target: &DispatchTarget) -> bool {
     use std::io::Write;
+    if target.content.is_empty() || sha256_hex(target.content.as_bytes()) != target.source_sha256 {
+        return false;
+    }
     let Some(file) = lease_declared_proof_file(dir) else {
         return false;
     };
     let Ok(rel) = file.strip_prefix(dir) else {
         return false;
     };
-    if !rel.starts_with("lean/Conjectures") || rel.extension().is_none_or(|ext| ext != "lean") {
+    if !rel.starts_with("lean")
+        || rel.components().count() < 3
+        || rel.extension().is_none_or(|ext| ext != "lean")
+        || rel
+            .components()
+            .any(|c| c.as_os_str().to_str().is_none_or(|s| s.starts_with('.')))
+    {
         return false;
     }
     let Some(parent) = file.parent() else {
         return false;
     };
-    if parent.canonicalize().ok().as_deref() != Some(parent) {
+    if parent.canonicalize().ok().as_deref() != Some(parent) || !parent.starts_with(dir) {
         return false;
     }
-    if file.symlink_metadata().is_ok() {
-        return hash_checkout_proof(dir).as_deref() == Some(&target.source_sha256);
-    }
-    let Ok(mut out) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&file)
-    else {
+    let Some(status_before) = git_path_status(dir, rel) else {
         return false;
     };
-    if out.write_all(target.content.as_bytes()).is_err() || out.sync_all().is_err() {
+    if status_before.starts_with(b"!!") {
         return false;
     }
-    drop(out);
-    for args in [
-        vec!["add", "--"],
-        vec!["commit", "--only", "-m", "Submit verified Lean proof", "--"],
-    ] {
-        if !Command::new("git")
-            .current_dir(dir)
-            .env_clear()
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "user.name=ProofMesh",
-                "-c",
-                "user.email=proofmesh@localhost",
-            ])
-            .args(args)
-            .arg(rel)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
+    let dirty = !status_before.is_empty();
+
+    enum StageWrite {
+        Create,
+        Replace,
+        CommitOnly,
+    }
+    let write_mode = match file.symlink_metadata() {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+            let matches = hash_checkout_proof(dir).as_deref() == Some(&target.source_sha256);
+            match (dirty, matches) {
+                (false, true) => return true,
+                (true, false) => return false,
+                (true, true) => StageWrite::CommitOnly,
+                (false, false) => StageWrite::Replace,
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !dirty => StageWrite::Create,
+        Err(_) => return false,
+    };
+
+    match write_mode {
+        StageWrite::Replace => {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = parent.join(format!(".pm-stage-{}-{nonce}.tmp", std::process::id()));
+            let Ok(mut out) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            else {
+                return false;
+            };
+            if out.write_all(target.content.as_bytes()).is_err() || out.sync_all().is_err() {
+                drop(out);
+                let _ = std::fs::remove_file(&tmp);
+                return false;
+            }
+            drop(out);
+            if !file
+                .symlink_metadata()
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                || std::fs::rename(&tmp, &file).is_err()
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return false;
+            }
+        }
+        StageWrite::Create => {
+            let Ok(mut out) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)
+            else {
+                return false;
+            };
+            if out.write_all(target.content.as_bytes()).is_err() || out.sync_all().is_err() {
+                drop(out);
+                let _ = std::fs::remove_file(&file);
+                return false;
+            }
+        }
+        StageWrite::CommitOnly => {}
+    }
+
+    let add_ok = run_git(
+        dir,
+        &[
+            std::ffi::OsStr::new("add"),
+            std::ffi::OsStr::new("--"),
+            rel.as_os_str(),
+        ],
+    )
+    .is_some_and(|out| out.status.success());
+    if !add_ok {
+        return false;
+    }
+    let Some(status_after_add) = git_path_status(dir, rel) else {
+        return false;
+    };
+    if !status_after_add.is_empty() {
+        let commit_ok = run_git(
+            dir,
+            &[
+                std::ffi::OsStr::new("commit"),
+                std::ffi::OsStr::new("--only"),
+                std::ffi::OsStr::new("-m"),
+                std::ffi::OsStr::new("Submit verified Lean proof"),
+                std::ffi::OsStr::new("--"),
+                rel.as_os_str(),
+            ],
+        )
+        .is_some_and(|out| out.status.success());
+        if !commit_ok {
             return false;
         }
     }
-    true
+    git_path_status(dir, rel).is_some_and(|s| s.is_empty())
+        && hash_checkout_proof(dir).as_deref() == Some(&target.source_sha256)
 }
 
 /// Production CLI bridge invoking the operator-configured absolute `goldbach` binary
@@ -766,6 +884,7 @@ pub struct GoldbachCliBridge {
     submit_timeout: Duration,
     status_timeout: Duration,
     catalogue_timeout: Duration,
+    strict_desk: bool,
 }
 
 impl GoldbachCliBridge {
@@ -789,7 +908,15 @@ impl GoldbachCliBridge {
             submit_timeout: Duration::from_secs(300),
             status_timeout: Duration::from_secs(30),
             catalogue_timeout: Duration::from_secs(120),
+            strict_desk: false,
         })
+    }
+
+    /// Require `catalogue-status` output to explicitly echo `"desk": "<problem>"`
+    /// even when querying `"goldbach"` (always enabled in multi-desk deployments).
+    pub fn with_strict_desk(mut self, strict: bool) -> Self {
+        self.strict_desk = strict;
+        self
     }
 
     /// Override per-command timeouts (useful for bounded tests).
@@ -938,11 +1065,10 @@ impl GoldbachCliBridge {
             MAX_CATALOGUE_OUTPUT_BYTES,
         )?;
         let manifest: Value = serde_json::from_slice(&bytes).map_err(|_| TransportError::Decode)?;
-        if manifest["desk"]
-            .as_str()
-            .is_some_and(|desk| desk != problem)
-        {
-            return Err(TransportError::Decode);
+        match manifest.get("desk") {
+            Some(Value::String(desk)) if desk == problem => {}
+            None | Some(Value::Null) if !self.strict_desk && problem == "goldbach" => {}
+            _ => return Err(TransportError::Decode),
         }
         let active = manifest["gaps"]
             .as_array()
