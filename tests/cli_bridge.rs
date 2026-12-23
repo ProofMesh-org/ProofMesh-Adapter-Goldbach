@@ -124,6 +124,8 @@ async fn cli_bridge_stages_and_hashes_proof_enforces_verdict_and_populates_versi
     let gap_dir = state_dir.join("L-demo-gap");
     fs::create_dir_all(&bin_dir).unwrap();
     fs::create_dir_all(&gap_dir).unwrap();
+    let content = "theorem demo_gap : True := True.intro\n";
+    let good_sha = sha256_hex(content.as_bytes());
 
     let mode_file = tmp.path().join("mode.txt");
     let env_dump = tmp.path().join("env.txt");
@@ -137,31 +139,53 @@ mode="$(cat "{mode_file}")"
 case "$1" in
   submit)
     test -f proof.lean
-    if [ "$mode" = "wrong_sha" ]; then
-      echo '{{"submission_id":"sub-1","run_id":11,"points":5.0,"source_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}}'
+    if [ "$mode" = "submitted_false" ]; then
+      echo '{{"submitted":false,"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","version":2}}'
+    elif [ "$mode" = "checking_id" ]; then
+      echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","verdict":"checking"}}'
+    elif [ "$mode" = "id_only_accepted" ]; then
+      echo '{{"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED"}}'
+    elif [ "$mode" = "digest_mismatch" ]; then
+      echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","source_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}}'
+    elif [ "$mode" = "version_mismatch" ]; then
+      echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","version":3}}'
+    elif [ "$mode" = "dual_digest_conflict" ]; then
+      echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","content_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","version":2}}'
+    elif [ "$mode" = "bad_optional_type" ]; then
+      echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED","version":"2"}}'
+    elif [ "$mode" = "sync_metadata" ]; then
+      echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","version":2,"run_id":11,"points":5.0,"points_locked":99.0}}'
+    elif [ "$mode" = "wrong_sha" ]; then
+      echo '{{"gap":"L-demo-gap","version":2,"submission_id":"sub-1","run_id":11,"points":5.0,"source_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}}'
     else
-      echo '{{"submission_id":"sub-1","run_id":11,"points":5.0}}'
+      echo '{{"submitted":true,"confidential":true,"gap":"L-demo-gap","submission_id":"sub-1","points_locked":5.0}}'
     fi
     ;;
   status)
     case "$mode" in
+      submitted_false) echo '{{"submitted":false,"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","version":2}}' ;;
+      checking_id) echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","verdict":"checking"}}' ;;
+      id_only_accepted) echo '{{"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED"}}' ;;
+      digest_mismatch) echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","source_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}}' ;;
+      version_mismatch) echo '{{"submitted":true,"gap":"L-demo-gap","submission_id":"sub-1","version":3}}' ;;
+      dual_digest_conflict) echo '{{"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","content_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","version":2}}' ;;
+      bad_optional_type) echo '{{"gap":"L-demo-gap","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","version":"2"}}' ;;
       working) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"working","submission_id":null}}' ;;
       checking) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"checking","submission_id":"sub-1","verdict":null}}' ;;
       rejected) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"done","submission_id":"sub-1","verdict":"REJECTED"}}' ;;
-      accepted) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"done","submission_id":"sub-1","verdict":"ACCEPTED","run_id":11,"points":5.0}}' ;;
+      accepted) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"done","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","version":2,"run_id":11,"points":5.0}}' ;;
     esac
     ;;
 esac
 "#,
             env_dump = env_dump.display(),
-            mode_file = mode_file.display()
+            mode_file = mode_file.display(),
+            good_sha = good_sha
         ),
     );
     let site = Url::parse("https://www.goldbach.tech").unwrap();
     let bridge = GoldbachCliBridge::new(cli, state_dir.clone(), site).unwrap();
 
-    let content = "theorem demo_gap : True := True.intro\n";
-    let good_sha = sha256_hex(content.as_bytes());
     let wrong_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     // 1. Tampered delivery content vs source_sha256 is refused BEFORE invoking CLI.
@@ -183,8 +207,19 @@ esac
         SubmitOutcome::Accepted {
             receipt_id: "sub-1".into(),
             source_sha256: good_sha.clone(),
+            run_id: None,
+            version: Some(2), // bound locally to the verified synchronous send
+            total_points: None,
+        }
+    );
+    fs::write(&mode_file, "sync_metadata").unwrap();
+    assert_eq!(
+        bridge.submit(&target).await,
+        SubmitOutcome::Accepted {
+            receipt_id: "sub-1".into(),
+            source_sha256: good_sha.clone(),
             run_id: Some(11),
-            version: Some(2), // derived from target.merge_version when CLI omits version
+            version: Some(2),
             total_points: Some(5.0),
         }
     );
@@ -196,19 +231,32 @@ esac
     assert!(env_text.contains("GOLDBACH_SITE=https://www.goldbach.tech"));
     assert!(!env_text.contains("PROOFMESH_TOKEN"));
 
-    // 3. When CLI reports a different source_sha256, GoldbachCliBridge surfaces it verbatim
-    //    so Adapter's SourceMismatch guard catches it (no blind echo of target.source_sha256!).
+    // 3. A CLI receipt for another source is not accepted as this request's receipt.
     fs::write(&mode_file, "wrong_sha").unwrap();
-    match bridge.submit(&target).await {
-        SubmitOutcome::Accepted { source_sha256, .. } => assert_ne!(source_sha256, good_sha),
-        other => panic!("expected Accepted with reported sha for mismatch guard, got {other:?}"),
+    assert_eq!(bridge.submit(&target).await, SubmitOutcome::OutcomeUnknown);
+
+    for mode in [
+        "submitted_false",
+        "checking_id",
+        "id_only_accepted",
+        "digest_mismatch",
+        "version_mismatch",
+        "dual_digest_conflict",
+        "bad_optional_type",
+    ] {
+        fs::write(&mode_file, mode).unwrap();
+        assert_eq!(
+            bridge.submit(&target).await,
+            SubmitOutcome::OutcomeUnknown,
+            "{mode}"
+        );
     }
 
-    // 4. query_status checks verdict == "ACCEPTED", rejects checking/REJECTED, and reads disk sha.
+    // 4. Status with no receipt is ambiguous while work may still be in flight.
     fs::write(&mode_file, "working").unwrap();
     assert_eq!(
         bridge.query_status(&target).await,
-        QueryStatusOutcome::NotFound
+        QueryStatusOutcome::Unavailable
     );
 
     fs::write(&mode_file, "checking").unwrap();
@@ -216,6 +264,24 @@ esac
         bridge.query_status(&target).await,
         QueryStatusOutcome::Unavailable
     );
+
+    // Ambiguous or contradictory receipt shapes never imply acceptance.
+    for mode in [
+        "submitted_false",
+        "checking_id",
+        "id_only_accepted",
+        "digest_mismatch",
+        "version_mismatch",
+        "dual_digest_conflict",
+        "bad_optional_type",
+    ] {
+        fs::write(&mode_file, mode).unwrap();
+        assert_eq!(
+            bridge.query_status(&target).await,
+            QueryStatusOutcome::Unavailable,
+            "{mode}"
+        );
+    }
 
     fs::write(&mode_file, "rejected").unwrap();
     assert_eq!(
@@ -259,17 +325,22 @@ esac
         assert!(pass.reportable());
     }
 
-    // 5. If disk proof file is mutated after submit, query_status hashes the actual mutated bytes
-    //    (not target.source_sha256!), preserving Adapter::SourceMismatch integrity!
+    // 5. Local checkout bytes cannot stand in for missing remote digest evidence.
     fs::write(
         gap_dir.join("proof.lean"),
         "theorem tampered : False := sorry\n",
     )
     .unwrap();
-    match bridge.query_status(&target).await {
-        QueryStatusOutcome::Found { source_sha256, .. } => assert_ne!(source_sha256, good_sha),
-        other => panic!("expected Found with disk hash, got {other:?}"),
-    }
+    assert_eq!(
+        bridge.query_status(&target).await,
+        QueryStatusOutcome::Found {
+            receipt_id: "sub-1".into(),
+            source_sha256: good_sha.clone(),
+            run_id: Some(11),
+            version: Some(2),
+            total_points: Some(5.0),
+        }
+    );
 }
 
 #[tokio::test]

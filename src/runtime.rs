@@ -3,10 +3,12 @@
 //! `ProofMeshHostClient` (`/api/v4/projects`), `GoldbachSiteClient` (`/api/task`,
 //! signed `/api/internal/proofmesh/distributions`), and `GatewayBridge`.
 
+mod delivery;
 mod settle;
 mod sync;
 mod tasks;
 
+use self::delivery::{allows_root, TargetUse};
 use crate::adapter::{
     Adapter, AdapterError, Disposition, Effect, EventEnvelope, GatewayEvent, GatewayFact,
     ProjectGrant, SubmissionStatus, Writer,
@@ -15,12 +17,14 @@ use crate::config::{ConfigError, RuntimeConfig};
 use crate::cutover_store::{CutoverStore, StoreError};
 use crate::goldbach_sync::Source;
 use crate::http_client::{
-    DispatchTarget, GatewayBridge, GoldbachSiteClient, ProofMeshHostClient, QueryStatusOutcome,
-    SubmitOutcome, TransportError,
+    DispatchGuardRequest, DispatchTarget, GatewayBridge, GoldbachSiteClient, ProofMeshHostClient,
+    QueryStatusOutcome, SubmitOutcome, TransportError,
 };
 use crate::problem_pass::{ratio_vector, StagedProblemPass};
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::time::MissedTickBehavior;
@@ -55,6 +59,67 @@ pub enum RuntimeError {
     Transport(#[from] TransportError),
     #[error("catalogue error: {0}")]
     Catalogue(String),
+    #[error("dispatch lock failed")]
+    DispatchLock,
+}
+
+/// Process-wide advisory lock for one adapter database. It remains held over
+/// async network work so a second process cannot recover/release an in-flight
+/// Host guard while the first process is still calling the gateway.
+struct DispatchLock(Connection);
+
+impl DispatchLock {
+    fn acquire(db_path: &std::path::Path) -> io::Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        // Resolve aliases (including a symlink at the database path) before
+        // deriving the lock sidecar, so every spelling shares one lock.
+        let path_meta = std::fs::symlink_metadata(db_path).ok();
+        if path_meta
+            .as_ref()
+            .is_some_and(|meta| meta.file_type().is_symlink() && !db_path.exists())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "database path is a dangling symlink",
+            ));
+        }
+        let canonical_db_path = if db_path.exists() {
+            std::fs::canonicalize(db_path)?
+        } else {
+            let parent = db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            std::fs::canonicalize(parent)?.join(db_path.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "database path has no filename")
+            })?)
+        };
+        let mut lock_os = canonical_db_path.into_os_string();
+        lock_os.push(".dispatch-lock");
+        let lock_path = std::path::PathBuf::from(lock_os);
+        let lock_db =
+            Connection::open(lock_path).map_err(|err| io::Error::other(err.to_string()))?;
+        lock_db
+            .busy_timeout(Duration::ZERO)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        // A sidecar SQLite write transaction is an OS-released, process-safe
+        // mutex. Zero busy timeout makes concurrent runtimes fail closed without
+        // blocking a Tokio worker thread.
+        lock_db
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        Ok(Self(lock_db))
+    }
+}
+
+impl Drop for DispatchLock {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("ROLLBACK");
+    }
 }
 
 pub fn now_secs() -> f64 {
@@ -81,8 +146,19 @@ pub struct AdapterRuntime {
 }
 
 impl AdapterRuntime {
+    fn guard_environment_digest(&self) -> String {
+        let identity = format!(
+            "{}|{}|{}",
+            self.host.identity_digest(),
+            self.config.goldbach_site,
+            self.config.desk
+        );
+        format!("{:x}", Sha256::digest(identity.as_bytes()))
+    }
     pub fn open(config: RuntimeConfig) -> Result<Self, RuntimeError> {
         config.validate()?;
+        let _open_lock =
+            DispatchLock::acquire(&config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
         let writer = Writer::new(config.writer_id.clone(), config.writer_epoch)?;
         let store = CutoverStore::open(&config.db_path)?;
         let adapter = match Adapter::load(&config.db_path) {
@@ -134,8 +210,21 @@ impl AdapterRuntime {
     /// Poll `/api/v4/projects/{project}/deliveries`, ingest accepted root
     /// deliveries into `Adapter` using per-work tracks and stable SQLite-assigned
     /// event positions (idempotent & atomic across ticks), and perform
-    /// authoritative recheck via `GET /api/v4/projects/{project}/deliveries/{delivery}`.
+    /// recheck both the historical delivery and the work's current revision.
     pub async fn ingest_deliveries_tick(&mut self, now: u64) -> Result<Value, RuntimeError> {
+        let _lock =
+            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
+        let fresh = Adapter::load(&self.config.db_path)?;
+        if fresh.writer != self.writer {
+            return Err(RuntimeError::Adapter(AdapterError::Fenced));
+        }
+        if fresh.checkpoint_revision() != self.adapter.checkpoint_revision() {
+            self.adapter = fresh;
+        }
+        self.ingest_deliveries_locked(now).await
+    }
+
+    async fn ingest_deliveries_locked(&mut self, now: u64) -> Result<Value, RuntimeError> {
         let ts = now.max(self.adapter.updated_at_ms);
         let project_grant = self.adapter.projects.get(&self.config.project_id).cloned();
         let auth_version = project_grant
@@ -186,14 +275,31 @@ impl AdapterRuntime {
                     "retracted" | "withdrawn" => "delivery.retracted",
                     _ => continue,
                 };
-                let work_id = item["work_id"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(delivery_id);
+                let root = allows_root(item);
+                if kind == "delivery.accepted"
+                    && (!project_authorized
+                        || !root
+                        || (!self.config.task_gateway
+                            && (item["project_id"].as_str()
+                                != Some(self.config.project_id.as_str())
+                                || item["is_current"].as_bool() != Some(true))))
+                {
+                    continue;
+                }
+                let work_id = item["work_id"].as_str().filter(|s| !s.trim().is_empty());
+                let Some(work_id) = work_id else {
+                    continue;
+                };
                 let track_id = work_track_id(&self.config.project_id, work_id);
-                if self.adapter.projects.get(&track_id).is_none_or(|g| {
-                    g.authorized != project_authorized || g.authorization_version != auth_version
-                }) {
+                if let Some(existing) = self.adapter.projects.get(&track_id) {
+                    // Never overwrite an existing track grant here: it may be
+                    // an independent revocation. A parent-version mismatch is
+                    // not a valid grant for this new event, so leave its event
+                    // position unassigned until an explicit track grant exists.
+                    if !existing.authorized || existing.authorization_version != auth_version {
+                        continue;
+                    }
+                } else {
                     self.adapter.authorize_project(
                         &self.writer,
                         ProjectGrant {
@@ -212,7 +318,6 @@ impl AdapterRuntime {
                     .unwrap_or("")
                     .to_string();
                 let evidence_level = item["evidence_level"].as_str().unwrap_or("").to_string();
-                let root = item["root"].as_bool().unwrap_or(true);
                 let event_id = format!("ev:{delivery_id}:{merge_version}:{kind}");
 
                 let (position, is_new_pos) = match self.store.event_position(&event_id)? {
@@ -220,6 +325,31 @@ impl AdapterRuntime {
                     None => (next_position, true),
                 };
 
+                // Real v4 list rows have no root flag. Resolve the gap binding
+                // before a new accepted event can advance this track's version.
+                if !self.config.task_gateway
+                    && is_new_pos
+                    && kind == "delivery.accepted"
+                    && evidence_level == "l2_merged"
+                    && self
+                        .current_gap_work(work_id, delivery_id, merge_version)
+                        .await?
+                        .is_none()
+                {
+                    continue;
+                }
+
+                // Authorization changes must not mutate the fingerprint of a
+                // previously persisted event. Send eligibility uses today's grant.
+                let event_grant = if !is_new_pos && kind == "delivery.accepted" {
+                    let key = crate::adapter::submission_key(&track_id, delivery_id, merge_version);
+                    self.adapter
+                        .submissions
+                        .get(&key)
+                        .map_or(auth_version, |s| s.authorization_version)
+                } else {
+                    auth_version
+                };
                 let envelope = EventEnvelope {
                     position,
                     event: GatewayEvent {
@@ -232,7 +362,7 @@ impl AdapterRuntime {
                         evidence_level,
                         merge_version,
                         source_sha256,
-                        authorization_version: auth_version,
+                        authorization_version: event_grant,
                     },
                 };
                 match self.adapter.ingest_from_feed(
@@ -266,54 +396,65 @@ impl AdapterRuntime {
             after = next_after;
         }
 
-        let awaiting: Vec<(String, String, u64, String)> = self
+        // A grant belongs to the original event. Never silently re-sign it
+        // under a new epoch, even when the list no longer includes this row.
+        for sub in self.adapter.submissions.values_mut() {
+            if matches!(
+                sub.status,
+                SubmissionStatus::AwaitingRecheck
+                    | SubmissionStatus::Pending
+                    | SubmissionStatus::RetryScheduled
+            ) && (!project_authorized || sub.authorization_version != auth_version)
+            {
+                sub.status = SubmissionStatus::Paused;
+                sub.updated_at_ms = ts;
+                self.adapter.updated_at_ms = ts;
+                sub.last_error = Some("project_authorization_changed".into());
+            } else if sub.status == SubmissionStatus::Paused
+                && project_authorized
+                && sub.authorization_version == auth_version
+                && self
+                    .adapter
+                    .projects
+                    .get(&sub.project_id)
+                    .is_some_and(|track| {
+                        track.authorized && track.authorization_version == auth_version
+                    })
+            {
+                // Revocation skips accepted list rows, so the track grant may
+                // never have changed. Recheck even if the row has paged out.
+                sub.status = SubmissionStatus::AwaitingRecheck;
+                sub.updated_at_ms = ts;
+                self.adapter.updated_at_ms = ts;
+                sub.last_error = None;
+            }
+        }
+
+        let awaiting: Vec<String> = self
             .adapter
             .submissions
             .values()
             .filter(|s| s.status == SubmissionStatus::AwaitingRecheck)
-            .map(|s| {
-                (
-                    s.key.clone(),
-                    s.delivery_id.clone(),
-                    s.merge_version,
-                    s.source_sha256.clone(),
-                )
-            })
+            .map(|s| s.key.clone())
             .collect();
 
-        for (key, delivery_id, merge_version, expected_sha) in awaiting {
-            let detail = if self.config.task_gateway {
-                self.task_detail(&delivery_id).await?
-            } else {
-                self.host
-                    .get_delivery(&self.config.project_id, &delivery_id)
-                    .await?
+        for key in awaiting {
+            let Some(candidate) = self.build_dispatch_target(&key, TargetUse::Submit).await? else {
+                continue;
             };
-            let review_status = detail["review_status"].as_str().unwrap_or("");
-            let evidence = detail["evidence_level"].as_str().unwrap_or("");
-            let version = detail["version"].as_u64().unwrap_or(0);
-            let sha = detail["content_sha256"]
-                .as_str()
-                .or_else(|| detail["source_sha256"].as_str())
-                .unwrap_or("");
-            if review_status == "accepted"
-                && evidence == crate::adapter::expected_evidence(self.config.task_gateway)
-                && version == merge_version
-                && sha == expected_sha
-            {
-                let effect = self.adapter.record_fact(
-                    &self.writer,
-                    GatewayFact::RecheckConfirmed {
-                        key,
-                        delivery_id,
-                        merge_version,
-                        source_sha256: sha.to_string(),
-                    },
-                    ts,
-                )?;
-                if matches!(effect, Effect::GatewaySendReady { .. }) {
-                    rechecked += 1;
-                }
+            let target = candidate.target;
+            let effect = self.adapter.record_fact(
+                &self.writer,
+                GatewayFact::RecheckConfirmed {
+                    key,
+                    delivery_id: target.delivery_id,
+                    merge_version: target.merge_version,
+                    source_sha256: target.source_sha256,
+                },
+                ts,
+            )?;
+            if matches!(effect, Effect::GatewaySendReady { .. }) {
+                rechecked += 1;
             }
         }
 
@@ -339,6 +480,23 @@ impl AdapterRuntime {
         bridge: &dyn GatewayBridge,
         now: u64,
     ) -> Result<Value, RuntimeError> {
+        let _dispatch_lock =
+            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
+        // A second process may have waited here with a stale in-memory Adapter.
+        // Reload after acquiring the lock before any recovery or new send.
+        let mut fresh = Adapter::load(&self.config.db_path)?;
+        // Public adapter operations may have staged a newer local authorization
+        // or recovery change since the last explicit persist. Preserve those
+        // caller-owned changes while still discarding a waiting process's stale
+        // snapshot after another runtime has committed.
+        if self.adapter.checkpoint_revision() == fresh.checkpoint_revision() {
+            self.adapter.persist(&self.writer, &self.config.db_path)?;
+            fresh = Adapter::load(&self.config.db_path)?;
+        }
+        if fresh.writer != self.writer {
+            return Err(RuntimeError::Adapter(AdapterError::Fenced));
+        }
+        self.adapter = fresh;
         let ts = now.max(self.adapter.updated_at_ms);
         let mut reconciled = 0usize;
         let mut sent = 0usize;
@@ -350,6 +508,9 @@ impl AdapterRuntime {
             .submissions
             .values()
             .filter(|s| s.status == SubmissionStatus::Dispatching)
+            .filter(|s| {
+                s.dispatch_guard_phase != Some(crate::adapter::DispatchGuardPhase::Acquiring)
+            })
             .map(|s| (s.key.clone(), s.attempts))
             .collect();
         for (key, attempt) in crashed_dispatching {
@@ -359,8 +520,77 @@ impl AdapterRuntime {
                 ts,
             )?;
         }
+        let acquiring: Vec<String> = self
+            .adapter
+            .submissions
+            .values()
+            .filter(|s| {
+                s.dispatch_guard_phase == Some(crate::adapter::DispatchGuardPhase::Acquiring)
+            })
+            .map(|s| s.key.clone())
+            .collect();
+        for key in acquiring {
+            let sub = self.adapter.submissions[&key].clone();
+            if sub.dispatch_guard_project_id.as_deref() != Some(&self.config.project_id)
+                || sub.dispatch_guard_host_digest.as_deref()
+                    != Some(&self.guard_environment_digest())
+            {
+                continue;
+            }
+            if let (Some(work), Some(id)) = (&sub.dispatch_guard_work_id, &sub.dispatch_guard_id) {
+                self.host
+                    .release_dispatch_guard(&self.config.project_id, work, id)
+                    .await?;
+            }
+            if let Some(current) = self.adapter.submissions.get_mut(&key) {
+                current.status = sub
+                    .dispatch_prior_status
+                    .unwrap_or(SubmissionStatus::Pending);
+                current.attempts = sub
+                    .dispatch_prior_attempts
+                    .unwrap_or(current.attempts.saturating_sub(1));
+                current.next_retry_at_ms = sub.dispatch_prior_next_retry_at_ms;
+                current.dispatch_guard_id = None;
+                current.dispatch_guard_work_id = None;
+                current.dispatch_guard_project_id = None;
+                current.dispatch_guard_host_digest = None;
+                current.dispatch_guard_phase = None;
+                current.dispatch_prior_status = None;
+                current.dispatch_prior_attempts = None;
+                current.dispatch_prior_next_retry_at_ms = None;
+                current.updated_at_ms = ts;
+            }
+            self.adapter.updated_at_ms = ts;
+            self.adapter.persist(&self.writer, &self.config.db_path)?;
+        }
         if !self.adapter.submissions.is_empty() {
             self.adapter.persist(&self.writer, &self.config.db_path)?;
+        }
+
+        // A terminal/settled outcome may have been durably recorded while the
+        // release response was lost. Retry only release; never repeat submit.
+        let stale_guards: Vec<(String, String)> = self
+            .adapter
+            .submissions
+            .values()
+            .filter(|s| {
+                s.dispatch_guard_id.is_some()
+                    && !matches!(
+                        s.status,
+                        SubmissionStatus::Dispatching | SubmissionStatus::UncertainAwaitingQuery
+                    )
+            })
+            .filter_map(|s| Some((s.key.clone(), s.dispatch_guard_work_id.clone()?)))
+            .collect();
+        for (key, work_id) in stale_guards {
+            let guard = self.adapter.submissions.get(&key).unwrap().clone();
+            if guard.dispatch_guard_project_id.as_deref() != Some(&self.config.project_id)
+                || guard.dispatch_guard_host_digest.as_deref()
+                    != Some(&self.guard_environment_digest())
+            {
+                continue;
+            }
+            self.release_submission_guard(&key, &work_id, ts).await?;
         }
 
         let queries = self.adapter.pending_queries();
@@ -368,9 +598,23 @@ impl AdapterRuntime {
             let Effect::QueryGateway { key, attempt, .. } = effect else {
                 continue;
             };
-            let Some(target) = self.build_dispatch_target(&key, true).await? else {
+            if let Some(sub) = self.adapter.submissions.get(&key) {
+                if sub.dispatch_guard_id.is_some()
+                    && (sub.dispatch_guard_project_id.as_deref() != Some(&self.config.project_id)
+                        || sub.dispatch_guard_host_digest.as_deref()
+                            != Some(&self.guard_environment_digest()))
+                {
+                    continue;
+                }
+            }
+            let Some(candidate) = self
+                .build_dispatch_target(&key, TargetUse::Reconcile)
+                .await?
+            else {
+                deferred += 1;
                 continue;
             };
+            let target = candidate.target;
             match bridge.query_status(&target).await {
                 QueryStatusOutcome::Found {
                     receipt_id,
@@ -379,33 +623,53 @@ impl AdapterRuntime {
                     version,
                     total_points,
                 } => {
-                    self.adapter.record_fact(
-                        &self.writer,
-                        GatewayFact::Receipt {
-                            key: key.clone(),
-                            receipt_id: receipt_id.clone(),
-                            source_sha256,
-                        },
-                        ts,
-                    )?;
-                    self.persist_reconciled_with_staged_pass(
-                        &target,
-                        &receipt_id,
-                        run_id,
-                        version
-                            .or_else(|| (target.merge_version > 0).then_some(target.merge_version)),
-                        total_points,
-                        ts as f64 / 1000.0,
-                    )?;
+                    let expected = self.adapter.submissions.get(&key).unwrap();
+                    if source_sha256 != expected.source_sha256
+                        || version != Some(expected.merge_version)
+                    {
+                        uncertain += 1;
+                        continue;
+                    }
+                    let prior = self.adapter.clone();
+                    let committed = (|| -> Result<(), RuntimeError> {
+                        self.adapter.record_fact(
+                            &self.writer,
+                            GatewayFact::Receipt {
+                                key: key.clone(),
+                                receipt_id: receipt_id.clone(),
+                                source_sha256,
+                            },
+                            ts,
+                        )?;
+                        self.persist_reconciled_with_staged_pass(
+                            &target,
+                            &receipt_id,
+                            run_id,
+                            version,
+                            total_points,
+                            ts as f64 / 1000.0,
+                        )
+                    })();
+                    if let Err(error) = committed {
+                        self.adapter = prior;
+                        return Err(error);
+                    }
+                    self.release_submission_guard(&key, &target.task_id, ts)
+                        .await?;
                     reconciled += 1;
                 }
                 QueryStatusOutcome::NotFound => {
                     self.adapter.record_fact(
                         &self.writer,
-                        GatewayFact::StatusNotFound { key, attempt },
+                        GatewayFact::StatusNotFound {
+                            key: key.clone(),
+                            attempt,
+                        },
                         ts,
                     )?;
                     self.adapter.persist(&self.writer, &self.config.db_path)?;
+                    self.release_submission_guard(&key, &target.task_id, ts)
+                        .await?;
                 }
                 QueryStatusOutcome::Unavailable => {
                     uncertain += 1;
@@ -421,19 +685,27 @@ impl AdapterRuntime {
                 matches!(
                     s.status,
                     SubmissionStatus::Pending | SubmissionStatus::RetryScheduled
-                )
+                ) && s.dispatch_guard_id.is_none()
             })
             .map(|s| s.key.clone())
             .collect();
 
         for key in candidates {
-            let Some(target) = self.build_dispatch_target(&key, false).await? else {
+            let Some(candidate) = self.build_dispatch_target(&key, TargetUse::Submit).await? else {
+                deferred += 1;
                 continue;
             };
+            let target = candidate.target.clone();
             if self.config.task_gateway && !bridge.checkout_ready(&target.task_id) {
                 deferred += 1;
                 continue;
             }
+            let before = self.adapter.submissions[&key].clone();
+            let guard_id = candidate
+                .generation
+                .as_ref()
+                .map(|_| uuid::Uuid::new_v4().to_string());
+            let environment_digest = self.guard_environment_digest();
             let effect = self.adapter.record_fact(
                 &self.writer,
                 GatewayFact::DispatchStarted { key: key.clone() },
@@ -450,52 +722,74 @@ impl AdapterRuntime {
                     continue;
                 }
             };
-            // Persist `Dispatching` to SQLite BEFORE performing any external submit.
+            if let Some(ref gid) = guard_id {
+                let durable = self.adapter.submissions.get_mut(&key).unwrap();
+                durable.dispatch_guard_id = Some(gid.clone());
+                durable.dispatch_guard_work_id = Some(target.task_id.clone());
+                durable.dispatch_guard_project_id = Some(self.config.project_id.clone());
+                durable.dispatch_guard_host_digest = Some(environment_digest);
+                durable.dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Acquiring);
+                durable.dispatch_prior_status = Some(before.status);
+                durable.dispatch_prior_attempts = Some(before.attempts);
+                durable.dispatch_prior_next_retry_at_ms = before.next_retry_at_ms;
+            }
+            // First durable Dispatching checkpoint also records acquiring guard and rollback budget.
             self.adapter.persist(&self.writer, &self.config.db_path)?;
 
-            // Re-verify Host & upstream preconditions immediately before calling
-            // the external submit bridge to narrow the TOCTOU window after
-            // persisting `Dispatching` (without dead-lettering temporary pauses).
-            if self.config.task_gateway || self.config.problems() != ["goldbach"] {
-                let recheck = match self.build_dispatch_target(&key, false).await {
-                    Ok(Some(fresh)) if fresh == target => Ok(()),
-                    Ok(_) => Err((503, None)),
-                    Err(RuntimeError::Transport(TransportError::RateLimited {
-                        retry_after_secs,
-                    })) => Err((429, Some((retry_after_secs * 1000.0).round() as u64))),
-                    Err(RuntimeError::Transport(_)) => Err((503, None)),
-                    Err(err) => {
-                        let _ = self.adapter.record_fact(
-                            &self.writer,
-                            GatewayFact::ConfirmedAbsent {
-                                key: key.clone(),
-                                attempt,
-                                http_status: 503,
-                                retry_after_ms: None,
-                            },
-                            ts,
-                        );
-                        let _ = self.adapter.persist(&self.writer, &self.config.db_path);
-                        return Err(err);
-                    }
+            // Bind the durable attempt to the same Host generation / task state.
+            // No gateway call has begun, so a failed check is safe to roll back.
+            let checked = self.build_dispatch_target(&key, TargetUse::Submit).await;
+            if !matches!(&checked, Ok(Some(current)) if current == &candidate) {
+                self.adapter.submissions.insert(key, before);
+                self.adapter.persist(&self.writer, &self.config.db_path)?;
+                checked?;
+                deferred += 1;
+                continue;
+            }
+            if let (Some((lease_epoch, manifest_version)), Some(gid)) =
+                (candidate.generation.clone(), guard_id)
+            {
+                let guard_request = DispatchGuardRequest {
+                    guard_id: gid.clone(),
+                    delivery_id: target.delivery_id.clone(),
+                    work_version: target.merge_version,
+                    lease_epoch,
+                    manifest_version,
+                    bench_id: self.config.bench_id.clone(),
+                    kind: self.config.work_kind.clone(),
+                    content_sha256: target.source_sha256.clone(),
                 };
-                if let Err((http_status, retry_after_ms)) = recheck {
-                    self.adapter.record_fact(
-                        &self.writer,
-                        GatewayFact::ConfirmedAbsent {
-                            key,
-                            attempt,
-                            http_status,
-                            retry_after_ms,
-                        },
-                        ts,
-                    )?;
-                    self.adapter.persist(&self.writer, &self.config.db_path)?;
+                if self
+                    .host
+                    .acquire_dispatch_guard(
+                        &self.config.project_id,
+                        &target.task_id,
+                        &guard_request,
+                    )
+                    .await
+                    .is_err()
+                {
+                    // A failed response can still mean the Host created the guard.
+                    // Keep its durable ID unless idempotent release confirms cleanup.
+                    if self
+                        .host
+                        .release_dispatch_guard(&self.config.project_id, &target.task_id, &gid)
+                        .await
+                        .is_ok()
+                    {
+                        self.adapter.submissions.insert(key.clone(), before);
+                        self.adapter.persist(&self.writer, &self.config.db_path)?;
+                    }
                     deferred += 1;
                     continue;
                 }
+                self.adapter
+                    .submissions
+                    .get_mut(&key)
+                    .unwrap()
+                    .dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Sending);
+                self.adapter.persist(&self.writer, &self.config.db_path)?;
             }
-
             match bridge.submit(&target).await {
                 SubmitOutcome::Accepted {
                     receipt_id,
@@ -504,24 +798,34 @@ impl AdapterRuntime {
                     version,
                     total_points,
                 } => {
-                    self.adapter.record_fact(
-                        &self.writer,
-                        GatewayFact::Receipt {
-                            key: key.clone(),
-                            receipt_id: receipt_id.clone(),
-                            source_sha256,
-                        },
-                        ts,
-                    )?;
-                    self.persist_reconciled_with_staged_pass(
-                        &target,
-                        &receipt_id,
-                        run_id,
-                        version
-                            .or_else(|| (target.merge_version > 0).then_some(target.merge_version)),
-                        total_points,
-                        ts as f64 / 1000.0,
-                    )?;
+                    let prior = self.adapter.clone();
+                    let committed = (|| -> Result<(), RuntimeError> {
+                        self.adapter.record_fact(
+                            &self.writer,
+                            GatewayFact::Receipt {
+                                key: key.clone(),
+                                receipt_id: receipt_id.clone(),
+                                source_sha256,
+                            },
+                            ts,
+                        )?;
+                        self.persist_reconciled_with_staged_pass(
+                            &target,
+                            &receipt_id,
+                            run_id,
+                            version.or_else(|| {
+                                (target.merge_version > 0).then_some(target.merge_version)
+                            }),
+                            total_points,
+                            ts as f64 / 1000.0,
+                        )
+                    })();
+                    if let Err(error) = committed {
+                        self.adapter = prior;
+                        return Err(error);
+                    }
+                    self.release_submission_guard(&key, &target.task_id, ts)
+                        .await?;
                     sent += 1;
                 }
                 SubmitOutcome::ConfirmedAbsent {
@@ -531,7 +835,7 @@ impl AdapterRuntime {
                     self.adapter.record_fact(
                         &self.writer,
                         GatewayFact::ConfirmedAbsent {
-                            key,
+                            key: key.clone(),
                             attempt,
                             http_status,
                             retry_after_ms,
@@ -539,16 +843,84 @@ impl AdapterRuntime {
                         ts,
                     )?;
                     self.adapter.persist(&self.writer, &self.config.db_path)?;
+                    self.release_submission_guard(&key, &target.task_id, ts)
+                        .await?;
                     deferred += 1;
                 }
                 SubmitOutcome::OutcomeUnknown => {
+                    let sub = self.adapter.submissions.get_mut(&key).unwrap();
+                    if sub.dispatch_guard_id.is_some() {
+                        sub.dispatch_guard_phase =
+                            Some(crate::adapter::DispatchGuardPhase::Unknown);
+                    }
                     self.adapter.record_fact(
                         &self.writer,
-                        GatewayFact::OutcomeUnknown { key, attempt },
+                        GatewayFact::OutcomeUnknown {
+                            key: key.clone(),
+                            attempt,
+                        },
                         ts,
                     )?;
                     self.adapter.persist(&self.writer, &self.config.db_path)?;
                     uncertain += 1;
+                }
+            }
+        }
+
+        // A synchronous receipt may have been safely committed without all
+        // settlement metadata. Re-query that exact receipt only; never submit it again.
+        for pass in self.store.list_staged_passes()? {
+            if pass.confirmed
+                || pass.reported
+                || pass.report_stuck
+                || pass.frozen_request_body.is_some()
+                || (pass.run_id.is_some()
+                    && pass.version.is_some_and(|version| version > 0)
+                    && pass
+                        .total_points
+                        .is_some_and(|points| points.is_finite() && points > 0.0))
+            {
+                continue;
+            }
+            let expected_desk = pass.desk.as_deref().unwrap_or(&self.config.desk);
+            let Some(sub) = self.adapter.submissions.values().find(|s| {
+                s.status == SubmissionStatus::Reconciled
+                    && s.official_receipt
+                        .as_ref()
+                        .is_some_and(|r| r.receipt_id == pass.receipt_key)
+                    && (self.config.desk == expected_desk
+                        || self.config.problems().contains(&expected_desk))
+                    && s.project_id == work_track_id(&self.config.project_id, &pass.task_id)
+            }) else {
+                continue;
+            };
+            let Some(target) = self
+                .build_dispatch_target(&sub.key, TargetUse::Reconcile)
+                .await?
+            else {
+                continue;
+            };
+            if let QueryStatusOutcome::Found {
+                receipt_id,
+                source_sha256,
+                run_id,
+                version,
+                total_points,
+            } = bridge.query_status(&target.target).await
+            {
+                if receipt_id == pass.receipt_key
+                    && source_sha256 == sub.source_sha256
+                    && version == Some(sub.merge_version)
+                {
+                    self.store.fill_staged_pass_metadata(
+                        expected_desk,
+                        &pass.receipt_key,
+                        &pass.task_id,
+                        run_id,
+                        version,
+                        total_points,
+                        ts as f64 / 1000.0,
+                    )?;
                 }
             }
         }
@@ -561,81 +933,50 @@ impl AdapterRuntime {
         }))
     }
 
-    async fn build_dispatch_target(
-        &self,
+    async fn release_submission_guard(
+        &mut self,
         key: &str,
-        query_only: bool,
-    ) -> Result<Option<DispatchTarget>, RuntimeError> {
-        let Some(sub) = self.adapter.submissions.get(key) else {
-            return Ok(None);
+        work_id: &str,
+        ts: u64,
+    ) -> Result<(), RuntimeError> {
+        let Some(guard_id) = self
+            .adapter
+            .submissions
+            .get(key)
+            .and_then(|s| s.dispatch_guard_id.clone())
+        else {
+            return Ok(());
         };
-        let mut binding = None;
-        let detail = if self.config.task_gateway {
-            let Some((desk, id)) = sub
-                .delivery_id
-                .strip_prefix("merged:")
-                .and_then(|v| v.split_once(':'))
-            else {
-                return Ok(None);
-            };
-            if query_only {
-                binding = Some((desk.to_string(), String::new()));
-                json!({"work_id":id})
-            } else {
-                let task = self.task_detail(&sub.delivery_id).await?;
-                if task["version"] != sub.merge_version
-                    || task["content_sha256"] != sub.source_sha256
-                    || !self.check_task_for_send(desk, id, &task).await?
-                {
-                    return Ok(None);
-                }
-                binding = Some((
-                    desk.to_string(),
-                    task["account"].as_str().unwrap_or_default().to_owned(),
-                ));
-                task
-            }
-        } else {
-            self.host
-                .get_delivery(&self.config.project_id, &sub.delivery_id)
-                .await?
-        };
-        let task_id = detail["work_id"]
-            .as_str()
-            .unwrap_or(&sub.delivery_id)
-            .to_string();
-        let content = detail["content"].as_str().unwrap_or("").to_string();
-        let model = detail["model"]
-            .as_str()
-            .unwrap_or("proofmesh-adapter")
-            .to_string();
-        let harness = detail["harness"]
-            .as_str()
-            .unwrap_or("proofmesh-v4")
-            .to_string();
-        if !self.config.task_gateway && self.config.problems() != ["goldbach"] {
-            let cache = self.store.load_catalogue_cache()?;
-            let Some(entry) = cache.get(&task_id) else {
-                return Ok(None);
-            };
-            if !query_only
-                && (!entry.listed || !self.config.problems().contains(&entry.problem.as_str()))
-            {
-                return Ok(None);
-            }
-            binding = Some((entry.problem.clone(), String::new()));
+        let sub = self.adapter.submissions.get(key).unwrap();
+        let project = sub
+            .dispatch_guard_project_id
+            .as_deref()
+            .ok_or(RuntimeError::DispatchLock)?;
+        let host_digest = sub
+            .dispatch_guard_host_digest
+            .as_deref()
+            .ok_or(RuntimeError::DispatchLock)?;
+        if project != self.config.project_id || host_digest != self.guard_environment_digest() {
+            return Err(RuntimeError::DispatchLock);
         }
-        Ok(Some(DispatchTarget {
-            binding,
-            submission_key: sub.key.clone(),
-            task_id,
-            delivery_id: sub.delivery_id.clone(),
-            merge_version: sub.merge_version,
-            source_sha256: sub.source_sha256.clone(),
-            content,
-            model,
-            harness,
-        }))
+        self.host
+            .release_dispatch_guard(project, work_id, &guard_id)
+            .await?;
+        if let Some(sub) = self.adapter.submissions.get_mut(key) {
+            if sub.dispatch_guard_id.as_deref() == Some(&guard_id) {
+                sub.dispatch_guard_id = None;
+                sub.dispatch_guard_work_id = None;
+                sub.dispatch_guard_project_id = None;
+                sub.dispatch_guard_host_digest = None;
+                sub.dispatch_guard_phase = None;
+                sub.dispatch_prior_status = None;
+                sub.dispatch_prior_attempts = None;
+                sub.dispatch_prior_next_retry_at_ms = None;
+                sub.updated_at_ms = ts;
+            }
+        }
+        self.adapter.persist(&self.writer, &self.config.db_path)?;
+        Ok(())
     }
 
     /// Atomically commit `Adapter` (`SubmissionStatus::Reconciled`) together with
@@ -789,5 +1130,100 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod dispatch_lock_tests {
+    use super::DispatchLock;
+
+    #[test]
+    fn lock_creates_missing_parent_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp
+            .path()
+            .join("missing")
+            .join("nested")
+            .join("adapter.sqlite3");
+        let lock = DispatchLock::acquire(&db).unwrap();
+        assert!(db.parent().unwrap().is_dir());
+        drop(lock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_database_alias_uses_canonical_sidecar_lock() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_db = tmp.path().join("real.sqlite3");
+        let alias_db = tmp.path().join("alias.sqlite3");
+        rusqlite::Connection::open(&real_db).unwrap();
+        symlink(&real_db, &alias_db).unwrap();
+
+        let first = DispatchLock::acquire(&real_db).unwrap();
+        assert!(DispatchLock::acquire(&alias_db).is_err());
+        drop(first);
+        assert!(DispatchLock::acquire(&alias_db).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_database_symlink_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let alias_db = tmp.path().join("dangling.sqlite3");
+        symlink(tmp.path().join("later.sqlite3"), &alias_db).unwrap();
+        assert!(DispatchLock::acquire(&alias_db).is_err());
+    }
+
+    #[test]
+    fn extensionless_db_does_not_collide_with_sqlite_extension_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("adapter");
+        let with_ext = tmp.path().join("adapter.sqlite");
+        let lock_plain = DispatchLock::acquire(&plain).unwrap();
+        let lock_ext = DispatchLock::acquire(&with_ext).unwrap();
+        drop(lock_ext);
+        drop(lock_plain);
+    }
+
+    #[test]
+    fn open_validates_config_before_creating_lock_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested_dir = tmp.path().join("should_not_exist");
+        let cfg = crate::config::RuntimeConfig {
+            db_path: nested_dir.join("adapter.sqlite3"),
+            proofmesh_base_url: reqwest::Url::parse("https://pm.example").unwrap(),
+            proofmesh_token: None,
+            settlement_sink_url: None,
+            goldbach_site: reqwest::Url::parse("https://www.goldbach.tech").unwrap(),
+            goldbach_token: None,
+            goldbach_cli: None,
+            gateway_state_dir: None,
+            report_secret: None,
+            report_signer_uid: None,
+            project_id: "".into(), // invalid!
+            bench_id: "lean4".into(),
+            manifest_version: "0.1.0".into(),
+            work_kind: "theorem".into(),
+            desk: "D1".into(),
+            desks: vec![],
+            task_gateway: false,
+            writer_id: "w1".into(),
+            writer_epoch: 1,
+            full_sync_interval_secs: 300.,
+            priority_sync_interval_secs: 15.,
+            import_max: 25,
+            import_min_points: 0,
+            daemon_interval_secs: 15,
+            congestion_threshold_secs: 60.,
+            breaker_false_threshold: 10,
+            breaker_lease_threshold: 5,
+            breaker_auto_pause: false,
+        };
+        assert!(super::AdapterRuntime::open(cfg).is_err());
+        assert!(!nested_dir.exists());
     }
 }

@@ -73,6 +73,9 @@ impl Ledger {
 }
 
 impl Adapter {
+    pub(crate) fn checkpoint_revision(&self) -> i64 {
+        self.store.as_ref().map_or(0, |saved| saved.revision)
+    }
     /// Import legacy JSON with load(), then save to a new SQLite path.
     /// A live checkpoint must stay with its own receipt ledger.
     pub fn persist(&mut self, actor: &Writer, path: &Path) -> Result<(), AdapterError> {
