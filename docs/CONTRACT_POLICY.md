@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | 环境变量（仅 `PROOFMESH_`/`GOLDBACH_` 前缀） | `src/config.rs` 的 `env::var` / `*_env("NAME")` | `contracts/interface.json` | `python3 tools/contract_dump.py --check` |
 | 出站 HTTP（`/api/*`、`/problems/*`） | `src/http_client.rs`、`src/goldbach_report.rs` 的调用点与 `*_PATH` 常量 | 同上 | 同上 |
-| CLI 子命令、退出码 0/1/2、stdin 16 KiB 上限 | `src/main.rs` | 同上 | 同上 |
+| CLI 子命令、退出码 0/1/2、`preview` stdin 16 KiB 上限（`replay` 为 1 MiB） | `src/main.rs` | 同上 | 同上 |
 | 状态机迁移矩阵（outbox / gateway） | `src/goldbach_outbox.rs` 的两个函数 | `contracts/states.json` | `cargo test --test contract_states` |
 | 本地持久化结构 | `src/cutover_store.rs` | 待补（阶段 2） | — |
 | `status` 输出字段 | `src/runtime.rs` | 待补（阶段 2） | — |
@@ -56,7 +56,7 @@ git diff contracts/states.json
 
 - 不手写"接口清单"Markdown 表格来复述 `interface.json` 的内容——那正是会腐烂的部分。
 - 不把语义塞进 JSON：`contracts/*.json` 只记可观测事实（名字、动词、路径、上限、允许的迁移），
-  "为什么这样设计"写在本文档与 `docs/CUTOVER_AND_ROLLBACK.md`。
+  "为什么这样设计"写在本文档与 [CUTOVER_AND_ROLLBACK.md](CUTOVER_AND_ROLLBACK.md)。
 
 ## 合并冲突时怎么办
 
