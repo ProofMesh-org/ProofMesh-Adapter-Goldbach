@@ -3057,7 +3057,7 @@ async fn unknown_outcome_found_then_release_failure_recovers_without_resubmittin
     .await;
     let tmp = tempfile::tempdir().unwrap();
     let config = test_config(tmp.path().join("unknown-release.db"), &host_url, &site_url);
-    let mut runtime = AdapterRuntime::open(config).unwrap();
+    let mut runtime = AdapterRuntime::open(config.clone()).unwrap();
     let t0 = runtime.adapter.updated_at_ms + 1;
     runtime.ingest_deliveries_tick(t0).await.unwrap();
 
@@ -3094,15 +3094,27 @@ async fn unknown_outcome_found_then_release_failure_recovers_without_resubmittin
         .load_staged_pass("D1", "unknown-release-receipt")
         .unwrap()
         .is_some());
+    drop(runtime);
+
+    let mut recovered = AdapterRuntime::open(config).unwrap();
+    let recovered_submission = recovered.adapter.submissions.values().next().unwrap();
+    assert_eq!(recovered_submission.status, SubmissionStatus::Reconciled);
+    assert!(recovered_submission.dispatch_guard_id.is_some());
+    assert!(recovered
+        .store
+        .load_staged_pass("D1", "unknown-release-receipt")
+        .unwrap()
+        .is_some());
+    assert_eq!(state.lock().unwrap().active_guards.len(), 1);
 
     state.lock().unwrap().fail_guard_release = false;
-    runtime
+    recovered
         .reconcile_and_dispatch_tick(&bridge, t0 + 3)
         .await
         .unwrap();
     assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
     assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 1);
-    assert!(runtime
+    assert!(recovered
         .adapter
         .submissions
         .values()
