@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
 };
 use pm_goldbach_adapter::{
-    adapter::{GatewayFact, ProjectGrant, SubmissionStatus},
+    adapter::{DispatchGuardPhase, GatewayFact, ProjectGrant, SubmissionStatus},
     config::RuntimeConfig,
     cutover_store::StoreError,
     goldbach_report::{
@@ -57,6 +57,8 @@ struct MockHostState {
     change_after_read: Option<Value>,
     change_after_work_reads: Option<(usize, Value)>,
     change_after_guard: Option<Value>,
+    fail_work_reads: usize,
+    fail_work_after_guard: bool,
     active_guards: HashMap<String, Value>,
     guard_acquires: usize,
     guard_releases: usize,
@@ -290,6 +292,10 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                     if !check_host_bearer(&headers, &mut guard) {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
+                    if guard.fail_work_reads > 0 {
+                        guard.fail_work_reads -= 1;
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                     let snapshot = current_work(&guard, &project, &work);
                     if let Some((remaining, next)) = guard.change_after_work_reads.take() {
                         if remaining <= 1 {
@@ -350,6 +356,10 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                     }
                     guard.guard_acquires += 1;
                     guard.active_guards.insert(id.clone(), body);
+                    if guard.fail_work_after_guard {
+                        guard.fail_work_after_guard = false;
+                        guard.fail_work_reads = guard.fail_work_reads.saturating_add(1);
+                    }
                     if let Some(next) = guard.change_after_guard.take() {
                         if next["manifest_version"] != snapshot["manifest_version"] {
                             guard.deliveries[0]["manifest_version"] =
@@ -2400,6 +2410,127 @@ async fn guard_release_failure_recovers_without_resubmitting() {
         state.lock().unwrap().guard_releases,
     );
     assert!(state.lock().unwrap().active_guards.is_empty());
+}
+
+#[tokio::test]
+async fn final_get_failure_and_release_failure_recovers_acquiring_on_restart() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-final-get-failure",
+            "del-final-get-failure",
+            1,
+            EVEN_CONTENT,
+        )],
+        fail_guard_release: true,
+        fail_work_after_guard: true,
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(
+        tmp.path().join("final-get-failure.db"),
+        &url,
+        "http://127.0.0.1:1",
+    );
+    let mut rt = AdapterRuntime::open(config.clone()).unwrap();
+    rt.ingest_deliveries_tick(1).await.unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Unavailable,
+    );
+
+    assert!(rt.reconcile_and_dispatch_tick(&bridge, 2).await.is_err());
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0);
+    let submission = rt.adapter.submissions.values().next().unwrap();
+    assert_eq!(submission.status, SubmissionStatus::Dispatching);
+    assert_eq!(
+        submission.dispatch_guard_phase,
+        Some(DispatchGuardPhase::Acquiring)
+    );
+    drop(rt);
+
+    // Host is healthy again after the restart. Recovery releases the durable
+    // guard and restores the pre-dispatch Pending state without dispatching in
+    // the same tick.
+    state.lock().unwrap().fail_guard_release = false;
+    let mut recovered = AdapterRuntime::open(config).unwrap();
+    recovered
+        .reconcile_and_dispatch_tick(&bridge, 3)
+        .await
+        .unwrap();
+    let submission = recovered.adapter.submissions.values().next().unwrap();
+    assert_eq!(submission.status, SubmissionStatus::Pending);
+    assert_eq!(submission.attempts, 0);
+    assert!(submission.dispatch_guard_id.is_none());
+    assert!(submission.dispatch_guard_phase.is_none());
+    assert!(state.lock().unwrap().active_guards.is_empty());
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn final_state_mismatch_and_release_failure_recovers_acquiring_on_restart() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-final-state-mismatch",
+            "del-final-state-mismatch",
+            1,
+            EVEN_CONTENT,
+        )],
+        fail_guard_release: true,
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(
+        tmp.path().join("final-state-mismatch.db"),
+        &url,
+        "http://127.0.0.1:1",
+    );
+    let mut rt = AdapterRuntime::open(config.clone()).unwrap();
+    rt.ingest_deliveries_tick(1).await.unwrap();
+    let mut changed = current_work(&state.lock().unwrap(), "goldbach", "L-final-state-mismatch");
+    changed["lease_epoch"] = json!(2);
+    state.lock().unwrap().change_after_guard = Some(changed);
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Unavailable,
+    );
+
+    let result = rt.reconcile_and_dispatch_tick(&bridge, 2).await.unwrap();
+    assert_eq!(result["deferred"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0);
+    let submission = rt.adapter.submissions.values().next().unwrap();
+    assert_eq!(submission.status, SubmissionStatus::Dispatching);
+    assert_eq!(
+        submission.dispatch_guard_phase,
+        Some(DispatchGuardPhase::Acquiring)
+    );
+    drop(rt);
+
+    // Restore the authoritative Host snapshot before the recovery tick.
+    {
+        let mut host = state.lock().unwrap();
+        host.fail_guard_release = false;
+        host.work_overrides.clear();
+    }
+    let mut recovered = AdapterRuntime::open(config).unwrap();
+    recovered
+        .reconcile_and_dispatch_tick(&bridge, 3)
+        .await
+        .unwrap();
+    let submission = recovered.adapter.submissions.values().next().unwrap();
+    assert_eq!(submission.status, SubmissionStatus::Pending);
+    assert_eq!(submission.attempts, 0);
+    assert!(submission.dispatch_guard_id.is_none());
+    assert!(submission.dispatch_guard_phase.is_none());
+    assert!(state.lock().unwrap().active_guards.is_empty());
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

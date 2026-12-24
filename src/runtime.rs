@@ -24,6 +24,7 @@ use crate::problem_pass::{ratio_vector, StagedProblemPass};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -502,6 +503,7 @@ impl AdapterRuntime {
         let mut sent = 0usize;
         let mut deferred = 0usize;
         let mut uncertain = 0usize;
+        let mut recovered_acquiring = BTreeSet::new();
 
         let crashed_dispatching: Vec<(String, u32)> = self
             .adapter
@@ -562,6 +564,7 @@ impl AdapterRuntime {
             }
             self.adapter.updated_at_ms = ts;
             self.adapter.persist(&self.writer, &self.config.db_path)?;
+            recovered_acquiring.insert(key);
         }
         if !self.adapter.submissions.is_empty() {
             self.adapter.persist(&self.writer, &self.config.db_path)?;
@@ -686,6 +689,7 @@ impl AdapterRuntime {
                     s.status,
                     SubmissionStatus::Pending | SubmissionStatus::RetryScheduled
                 ) && s.dispatch_guard_id.is_none()
+                    && !recovered_acquiring.contains(&s.key)
             })
             .map(|s| s.key.clone())
             .collect();
@@ -783,12 +787,6 @@ impl AdapterRuntime {
                     deferred += 1;
                     continue;
                 }
-                self.adapter
-                    .submissions
-                    .get_mut(&key)
-                    .unwrap()
-                    .dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Sending);
-                self.adapter.persist(&self.writer, &self.config.db_path)?;
             }
             // Re-read the authoritative Host state after acquiring the guard.
             // This closes the final revocation/version window between the
@@ -816,6 +814,18 @@ impl AdapterRuntime {
                 final_checked?;
                 deferred += 1;
                 continue;
+            }
+            // Only mark the attempt as Sending after every final Host check has
+            // passed, immediately before the irreversible gateway call. Until
+            // this checkpoint, recovery must treat the attempt as Acquiring so
+            // it can idempotently release the guard and restore the prior state.
+            if candidate.generation.is_some() {
+                self.adapter
+                    .submissions
+                    .get_mut(&key)
+                    .unwrap()
+                    .dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Sending);
+                self.adapter.persist(&self.writer, &self.config.db_path)?;
             }
             match bridge.submit(&target).await {
                 SubmitOutcome::Accepted {
