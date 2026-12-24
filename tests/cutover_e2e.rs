@@ -56,6 +56,7 @@ struct MockHostState {
     delivery_overrides: HashMap<String, Value>,
     change_after_read: Option<Value>,
     change_after_work_reads: Option<(usize, Value)>,
+    change_after_guard: Option<Value>,
     active_guards: HashMap<String, Value>,
     guard_acquires: usize,
     guard_releases: usize,
@@ -349,6 +350,13 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                     }
                     guard.guard_acquires += 1;
                     guard.active_guards.insert(id.clone(), body);
+                    if let Some(next) = guard.change_after_guard.take() {
+                        if next["manifest_version"] != snapshot["manifest_version"] {
+                            guard.deliveries[0]["manifest_version"] =
+                                next["manifest_version"].clone();
+                        }
+                        guard.work_overrides.insert(work, next);
+                    }
                     Json(json!({"guard_id":id,"active":true})).into_response()
                 },
             ),
@@ -2290,6 +2298,47 @@ async fn dispatch_guard_closes_change_after_final_read_window() {
     assert_eq!(submission.attempts, 0);
     let host = state.lock().unwrap();
     assert_eq!(host.guard_acquires, 0);
+    assert_eq!(host.guard_releases, 1);
+    assert!(host.active_guards.is_empty());
+}
+
+#[tokio::test]
+async fn dispatch_guard_rechecks_after_acquisition_before_submit() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-guard-after-acquire",
+            "del-guard-after-acquire",
+            1,
+            EVEN_CONTENT,
+        )],
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(
+        tmp.path().join("guard-after-acquire.db"),
+        &url,
+        "http://127.0.0.1:1",
+    );
+    let mut rt = AdapterRuntime::open(config).unwrap();
+    rt.ingest_deliveries_tick(1).await.unwrap();
+    let mut next = current_work(&state.lock().unwrap(), "goldbach", "L-guard-after-acquire");
+    next["lease_epoch"] = json!(2);
+    state.lock().unwrap().change_after_guard = Some(next);
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Unavailable,
+    );
+
+    let result = rt.reconcile_and_dispatch_tick(&bridge, 2).await.unwrap();
+    assert_eq!(result["deferred"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    let submission = rt.adapter.submissions.values().next().unwrap();
+    assert_eq!(submission.status, SubmissionStatus::Pending);
+    assert_eq!(submission.attempts, 0);
+    let host = state.lock().unwrap();
+    assert_eq!(host.guard_acquires, 1);
     assert_eq!(host.guard_releases, 1);
     assert!(host.active_guards.is_empty());
 }

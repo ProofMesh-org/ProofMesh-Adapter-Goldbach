@@ -790,6 +790,35 @@ impl AdapterRuntime {
                     .dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Sending);
                 self.adapter.persist(&self.writer, &self.config.db_path)?;
             }
+            // Re-read the authoritative Host state after acquiring the guard.
+            // This closes the final revocation/version window between the
+            // guard request and the irreversible gateway submission.
+            let final_checked = self.build_dispatch_target(&key, TargetUse::Submit).await;
+            let final_matches =
+                matches!(&final_checked, Ok(Some(current)) if current == &candidate);
+            if !final_matches {
+                let release_result = if let Some(gid) = self
+                    .adapter
+                    .submissions
+                    .get(&key)
+                    .and_then(|sub| sub.dispatch_guard_id.clone())
+                {
+                    self.host
+                        .release_dispatch_guard(&self.config.project_id, &target.task_id, &gid)
+                        .await
+                } else {
+                    Ok(())
+                };
+                if release_result.is_ok() {
+                    self.adapter.submissions.insert(key.clone(), before);
+                    self.adapter.persist(&self.writer, &self.config.db_path)?;
+                }
+                if let Err(error) = final_checked {
+                    return Err(error);
+                }
+                deferred += 1;
+                continue;
+            }
             match bridge.submit(&target).await {
                 SubmitOutcome::Accepted {
                     receipt_id,
