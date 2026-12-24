@@ -813,9 +813,7 @@ impl AdapterRuntime {
                     self.adapter.submissions.insert(key.clone(), before);
                     self.adapter.persist(&self.writer, &self.config.db_path)?;
                 }
-                if let Err(error) = final_checked {
-                    return Err(error);
-                }
+                final_checked?;
                 deferred += 1;
                 continue;
             }
