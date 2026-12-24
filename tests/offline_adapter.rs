@@ -1099,6 +1099,192 @@ fn gateway_offline_preserves_uncertain_intent_until_compensating_receipt() {
 }
 
 #[test]
+fn gateway_offline_window_survives_checkpoint_and_expires_without_burning_attempts() {
+    let (mut adapter, actor) = setup();
+    let sub = ready(
+        &mut adapter,
+        &actor,
+        accepted("e-offline-checkpoint", "demo", "d1", 1, &digest('a')),
+        100,
+    );
+    let key = sub.key.clone();
+    assert_eq!(
+        adapter
+            .record_fact(&actor, GatewayFact::GatewayOffline { until_ms: 5_000 }, 150)
+            .unwrap(),
+        Effect::GatewayOffline { until_ms: 5_000 }
+    );
+
+    let path = temp_state("offline-checkpoint");
+    adapter.persist(&actor, &path).unwrap();
+    let mut restored = Adapter::load(&path).unwrap();
+    assert_eq!(restored.gateway_offline_until_ms, Some(5_000));
+    assert_eq!(
+        dispatch(&mut restored, &actor, &key, 4_999),
+        Effect::Deferred {
+            key: key.clone(),
+            until_ms: 5_000
+        }
+    );
+    assert_eq!(restored.submissions[&key].attempts, 0);
+
+    assert_eq!(
+        dispatch(&mut restored, &actor, &key, 5_000),
+        Effect::DispatchRecorded {
+            key: key.clone(),
+            attempt: 1
+        }
+    );
+    assert_eq!(restored.gateway_offline_until_ms, None);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn dispatch_state_boundaries_allow_only_pending_and_due_retry() {
+    let cases = [
+        (SubmissionStatus::AwaitingRecheck, None, false, false),
+        (SubmissionStatus::Pending, None, false, true),
+        (SubmissionStatus::Dispatching, None, false, false),
+        (SubmissionStatus::RetryScheduled, Some(0), false, true),
+        (SubmissionStatus::UncertainAwaitingQuery, None, false, false),
+        (SubmissionStatus::Paused, None, false, false),
+        (SubmissionStatus::Reconciled, None, false, false),
+        (SubmissionStatus::FailedTerminal, None, false, false),
+        (SubmissionStatus::Superseded, None, true, false),
+        (SubmissionStatus::Withdrawn, None, false, false),
+    ];
+
+    for (status, next_retry_at_ms, superseded, can_dispatch) in cases {
+        let (mut adapter, actor) = setup();
+        let sub = ready(
+            &mut adapter,
+            &actor,
+            accepted("e-state-boundary", "demo", "d1", 1, &digest('a')),
+            100,
+        );
+        let key = sub.key;
+        let current = adapter.submissions.get_mut(&key).unwrap();
+        current.status = status;
+        current.next_retry_at_ms = next_retry_at_ms;
+        current.superseded_by_version = superseded.then_some(2);
+        current.withdrawn = status == SubmissionStatus::Withdrawn;
+        let before_attempts = current.attempts;
+
+        let effect = try_dispatch(&mut adapter, &actor, &key, 200);
+        if can_dispatch {
+            assert!(
+                matches!(effect, Ok(Effect::DispatchRecorded { attempt: 1, .. })),
+                "{status:?} should be dispatchable: {effect:?}"
+            );
+        } else if status == SubmissionStatus::Superseded {
+            assert_eq!(
+                effect,
+                Ok(Effect::Superseded {
+                    key: key.clone(),
+                    by_version: 2
+                })
+            );
+        } else if status == SubmissionStatus::Withdrawn {
+            assert_eq!(effect, Ok(Effect::Withdrawn { key: key.clone() }));
+        } else {
+            assert!(
+                matches!(effect, Err(AdapterError::InvalidTransition { .. })),
+                "{status:?} unexpectedly accepted DispatchStarted: {effect:?}"
+            );
+        }
+
+        if !can_dispatch {
+            assert_eq!(adapter.submissions[&key].attempts, before_attempts);
+            assert_eq!(adapter.submissions[&key].status, status);
+        }
+    }
+}
+
+#[test]
+fn unknown_result_and_late_receipt_remain_idempotent_across_sqlite_restart() {
+    let (mut adapter, actor) = setup();
+    let sub = ready(
+        &mut adapter,
+        &actor,
+        accepted("e-restart-receipt", "demo", "d1", 1, &digest('a')),
+        100,
+    );
+    let key = sub.key.clone();
+    dispatch(&mut adapter, &actor, &key, 102);
+    adapter
+        .record_fact(
+            &actor,
+            GatewayFact::OutcomeUnknown {
+                key: key.clone(),
+                attempt: 1,
+            },
+            103,
+        )
+        .unwrap();
+
+    let path = temp_state("unknown-receipt-restart");
+    adapter.persist(&actor, &path).unwrap();
+    let mut restored = Adapter::load(&path).unwrap();
+    assert_eq!(
+        restored
+            .record_fact(
+                &actor,
+                GatewayFact::StatusNotFound {
+                    key: key.clone(),
+                    attempt: 1,
+                },
+                104,
+            )
+            .unwrap(),
+        Effect::RetryScheduled {
+            key: key.clone(),
+            at_ms: 2_104,
+            attempt: 1,
+        }
+    );
+    restored.persist(&actor, &path).unwrap();
+
+    let mut retry = Adapter::load(&path).unwrap();
+    retry
+        .record_fact(
+            &actor,
+            GatewayFact::Receipt {
+                key: key.clone(),
+                receipt_id: "late-receipt".into(),
+                source_sha256: digest('a'),
+            },
+            105,
+        )
+        .unwrap();
+    retry.persist(&actor, &path).unwrap();
+    let mut final_state = Adapter::load(&path).unwrap();
+    assert_eq!(
+        final_state.submissions[&key].status,
+        SubmissionStatus::Reconciled
+    );
+    assert_eq!(final_state.submissions[&key].attempts, 1);
+    assert_eq!(
+        final_state
+            .record_fact(
+                &actor,
+                GatewayFact::Receipt {
+                    key: key.clone(),
+                    receipt_id: "late-receipt".into(),
+                    source_sha256: digest('a'),
+                },
+                106,
+            )
+            .unwrap(),
+        Effect::Reconciled {
+            key,
+            receipt_id: "late-receipt".into()
+        }
+    );
+    assert_eq!(final_state.submissions.len(), 1);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn single_writer_takeover_fences_old_instance_and_rollback_needs_fresh_epoch() {
     let actor_a = Writer::new("adapter-a", 1).unwrap();
     let mut first = Adapter::new(&actor_a.id, 1).unwrap();
