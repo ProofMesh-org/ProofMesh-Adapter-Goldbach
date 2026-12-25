@@ -1,8 +1,13 @@
-# Goldbach 离线适配器
+# Goldbach 独立适配器
 
 ProofMesh 4.0 的 Goldbach 受控提交前置层：在正式网关之前判断**哪些合成事件值得进入提交意图**，并保证重放、重启、乱序、网关离线与补偿不会导致重复提交。
 
-本仓当前只做离线状态机与规则迁移，**不包含网络传输、官方工具、凭据、真实待核验材料或 KProof，也没有任何外部写副作用**。
+本仓有两层，别混为一谈：
+
+- **离线状态机**（`preview` / `replay`）：纯本地的规则推导与回放，不读系统时钟、不随机抖动、不发请求、不读凭据，也没有外部写副作用。
+- **在线 Cutover-2A 运行时**（`status` / `sync` / `ingest` / `reconcile` / `dispatch` / `settle` / `congestion` / `breaker` / `once` / `daemon`）：会出站 HTTP、调用受控 `goldbach` CLI、使用环境变量里的凭据，写本地 SQLite 和每题 checkout 目录，并对 ProofMesh Host 与 Goldbach 主站产生外部写入。
+
+在线的网络、凭据、写入和重试边界见下文「边界与在线 Cutover-2A 运行时」一节。凭据只从环境变量注入（变量映射见 [docs/CUTOVER_AND_ROLLBACK.md](docs/CUTOVER_AND_ROLLBACK.md)），仓内不存凭据；本仓不生成 KProof。
 
 ## 复现
 
@@ -65,7 +70,7 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 
 ### 3. 未知结果、退避与熔断
 
-`schema_version=1` 的事件进入 `AWAITING_RECHECK`。只有调用方注入权威复核事实 `RecheckConfirmed` 后才变为 `PENDING` 并产生发送就绪意图；本仓自身不向网关发出请求。`DispatchStarted` 只是记录调用方已经开始的合成派发，增加尝试计数。
+`schema_version=1` 的事件进入 `AWAITING_RECHECK`。只有调用方注入权威复核事实 `RecheckConfirmed` 后才变为 `PENDING` 并产生发送就绪意图；离线状态机自身不向网关发出请求（在线运行时由 `runtime` 在状态机放行后经受控 `goldbach` CLI 发出，见下一节）。`DispatchStarted` 只是记录调用方已经开始的合成派发，增加尝试计数。
 
 - `DispatchRecorded` 和 `QueryGateway` 返回派发轮次 `attempt`。`OutcomeUnknown`、`StatusNotFound`、`ConfirmedAbsent` 必须回传相同的业务键和轮次。每次派发只有一次进入待查询状态的机会，旧轮次的否定结果会被拒绝。旧 JSON 脚本缺失轮次时只按第 1 次派发处理。
 - 项目停用期间确认未登记时，可重试的意图进入 `PAUSED`，不增加共享熔断计数。恢复同一版本授权后必须重新复核，仍遵守退避及 `Retry-After`。撤回或已被替代的意图允许补录已核实的正式回执，保留原标记并禁止重发。
@@ -88,7 +93,7 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 
 ## 边界与在线 Cutover-2A 运行时
 
-在保留原有 `preview` / `replay` 离线状态机与单文件 SQLite fencing 检查点的前提下，Cutover-2A 迁入了主仓 Goldbach 抓题同步、出站提交对账、拥塞/熔断监测与 `#507/#949` 签名结算冲销闭环，并严守**零 ProofMesh 主库直连**边界：
+在保留原有 `preview` / `replay` 离线状态机与单文件 SQLite fencing 检查点的前提下，Cutover-2A 迁入了主仓 Goldbach 抓题同步、出站提交对账、拥塞/熔断监测与 `#507/#949` 签名结算冲销闭环，并严守**零 ProofMesh 主库直连**边界。**从这一节开始都是在线行为**：会出站 HTTP、用凭据、写外部，和上面的纯离线状态机不是一回事。
 
 | 本仓模块 | 主仓来源 | 职责与接线 |
 | --- | --- | --- |
@@ -99,7 +104,40 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 | `src/goldbach_report.rs` + `src/goldbach_report/settlement.rs` | `pm-data/src/goldbach_report/*` | `UNIT_SCALE` 权重守恒、HMAC-SHA256 签名、`{desk}:{submission_id}:settle:{member}`、`:g2/:g3` 更正代次与 `reversal:{event_id}` 冲销 |
 | `src/reflux_congestion.rs` / `src/task_breaker.rs` | `pm-data/src/reflux_congestion.rs` / `task_breaker.rs` | 拥塞接管清单与毒题熔断快照，持久化至本地 SQLite |
 | `src/cutover_store.rs` | 扩展 `dev` 本地 SQLite 存储 | 共享适配器 SQLite 库（`BEGIN IMMEDIATE` + `synchronous=FULL` + append-only 触发器） |
-| `src/http_client.rs` + `src/runtime.rs` | 对齐 `pm-router/src/routes/projects.rs`、`host_sync.rs`、`proofmesh_report.rs` | 仅调用真实 `/api/v4/projects`、`/api/task`、`/api/internal/proofmesh/distributions` 与受控 `goldbach` CLI；严禁跨信任域回退 Token、严禁自动重试 POST |
+| `src/http_client.rs` + `src/runtime.rs` | 对齐 `pm-router/src/routes/projects.rs`、`host_sync.rs`、`proofmesh_report.rs` | 只调用真实出站面：ProofMesh Host 的 `/api/v4/projects*`（含 `dispatch-guard`）、可选的 `/api/admin/goldbach` 整题网关与 `PROOFMESH_SETTLEMENT_SINK_URL`，Goldbach 主站的 `GET /api/task` 与签名 `POST /api/internal/proofmesh/distributions`，以及受控 `goldbach` CLI；严禁跨信任域回退 Token、严禁自动重试 POST |
+
+### 在线运行时的边界：网络、凭据、写入、重试
+
+**出站目标与凭据**
+
+- ProofMesh Host（`PROOFMESH_BASE_URL`，`Authorization: Bearer $PROOFMESH_TOKEN`）：`/api/v4/projects` 系列读接口、`POST .../work`、`POST .../work/{work}/dispatch-guard` 与 `.../dispatch-guard/release`、可选的 `/api/admin/goldbach`（`PROOFMESH_GOLDBACH_TASK_GATEWAY=1` 打开）。可选的 `PROOFMESH_SETTLEMENT_SINK_URL` 必须与 `PROOFMESH_BASE_URL` 同源，否则配置校验直接拒绝。
+- Goldbach 主站（`GOLDBACH_SITE`，可选 `GOLDBACH_TOKEN`）：`GET /api/task?lemma=<id>`（默认题桌）、`GET /problems/{slug}/api/task?lemma=<id>`（非默认题桌）与 HMAC-SHA256 签名的 `POST /api/internal/proofmesh/distributions`（`PROOFMESH_REPORT_SECRET` + `PROOFMESH_REPORT_SIGNER_UID`，请求头 `X-PM-Uid` / `X-PM-Time` / `X-PM-Signature`）。`PROOFMESH_TOKEN` 绝不发往主站；`GOLDBACH_TOKEN` 也不会拿来顶替它。
+- 受控 `goldbach` CLI（`PROOFMESH_RUST_GOLDBACH_CLI` 绝对路径 + `PROOFMESH_RUST_GOLDBACH_STATE_DIR`）：子进程环境先清空，只带回 `GOLDBACH_SITE` 和代理/证书类变量（`HTTP(S)_PROXY`、`ALL_PROXY`、`NO_PROXY`、`SSL_CERT_FILE/DIR`），stdin 关闭；`catalogue-status` 在 CLI 可执行文件所在目录跑，`status --json` / `submit` / `claim` 在每题 checkout 里跑。超时：`submit`/`claim` 300 秒、`status` 30 秒、`catalogue-status` 120 秒；stdout 上限 `catalogue-status` 16 MiB、其余 1 MiB，stderr 64 KiB。
+- 所有 URL 只接受 HTTPS，或测试用的字面回环地址（`localhost` / `127.0.0.1` / `[::1]`）；HTTP 客户端不开重定向。
+
+**出站 HTTP 的重试与上限**
+
+- 连接超时 10 秒、单请求 30 秒；响应边读边计数，Host 常规 JSON（含整题网关列表 `GET /api/admin/goldbach`）上限 1 MiB，整题详情 `GET /api/admin/goldbach/{id}` 上限 5 MiB；`distributions` 请求与响应各 64 KiB。
+- 关闭 reqwest 的自动重试：POST 不会被传输层盲目重发。429 的处理按路径区分：`sync` 读目录/题目时保存 `retry_after`（`Retry-After`，1–3600 秒截断）并返回 `deferred`，到期后再试；`settle` 上报时只置 `rate_limited` 并结束本轮上报、不增加尝试次数，待上报记录会在下一个 daemon 周期（默认 15 秒）再试，不等 `Retry-After`。`settle` 上报遇其它非 2xx（如 5xx）时不结束本轮也不报 tick 错误，而是按批次累加尝试次数并继续处理其它批次，`settle_tick` 仍返回成功（`errors` 只统计本地应用失败，排障要看批次状态）；同一批次累计 10 次（`MAX_REPORT_ATTEMPTS`）后置 `report_stuck`，之后不再自动上报。`sync` 等其它路径的非 2xx 才作为本轮错误返回，`daemon` 记日志后在下一轮 tick 继续，不在原地重试。
+- 结果不明（超时、连接中断、CLI 非零退出或输出解析失败）时先对账/查询，再决定是否重试；不确定状态下的 dispatch guard 保留，不靠超时释放。详见 [docs/CUTOVER_AND_ROLLBACK.md](docs/CUTOVER_AND_ROLLBACK.md) 第 5 节。
+
+**写入点（远端 + 本机，就这些）**
+
+| 写入 | 去向 | 触发的命令 |
+| --- | --- | --- |
+| `POST /api/v4/projects/{project}/work` | ProofMesh Host | `sync` / `once` / `daemon`（导入新工单） |
+| `POST .../work/{work}/dispatch-guard` 与 `.../dispatch-guard/release` | ProofMesh Host | `reconcile` / `dispatch` / `once` / `daemon` |
+| `POST $PROOFMESH_SETTLEMENT_SINK_URL` | ProofMesh Host（必须同源，可选） | `settle` / `once` / `daemon` |
+| `POST /api/internal/proofmesh/distributions` | Goldbach 主站 | `settle` / `once` / `daemon` |
+| 受控 `goldbach` CLI 的 `submit` / `claim` | Gateway | `reconcile` / `dispatch` / `once` / `daemon` |
+| 写 `proof.lean`（或租约指定的 Lean 文件）并 `git add` / `git commit --only` 该文件 | 本机 `PROOFMESH_RUST_GOLDBACH_STATE_DIR/<题号>` 的官方 checkout | `reconcile` / `dispatch` / `once` / `daemon` 的提交路径 |
+| SQLite（`PROOFMESH_ADAPTER_DB_PATH`，含单写入方 dispatch 锁文件） | 本机 | 所有在线命令 |
+
+其余出站都是只读 GET（项目、工单、交付、主站题目；`congestion` / `breaker` 的统计也只读）。`git` 子进程同样以清空环境 + 仅 `PATH` 的方式运行，并带 `-c core.hooksPath=/dev/null`。
+
+**契约文件是生成的，不要手改**
+
+环境变量、出站路由、CLI 子命令与退出码由 `tools/contract_dump.py` 从 `src/` 抽出写到 `contracts/interface.json`；状态机迁移由 `tests/contract_states.rs` 固定到 `contracts/states.json`。CI 用 `python3 tools/contract_dump.py --check` 加契约测试拦漂移；改了代码就按 [docs/CONTRACT_POLICY.md](docs/CONTRACT_POLICY.md) 重新生成再提交，`contracts/*.json` 不要手改。
 
 ### 在线 CLI / Daemon 命令
 
@@ -108,10 +146,12 @@ pm-goldbach-adapter status
 pm-goldbach-adapter sync
 pm-goldbach-adapter ingest
 pm-goldbach-adapter reconcile   # 先对账所有 Dispatching / UncertainAwaitingQuery，再派发
+pm-goldbach-adapter dispatch    # 与 reconcile 同一实现
 pm-goldbach-adapter settle [--recheck <desk>:<receipt_key>]
 pm-goldbach-adapter congestion
+pm-goldbach-adapter breaker
 pm-goldbach-adapter once
 pm-goldbach-adapter daemon      # 支持 SIGINT / SIGTERM 优雅停机
 ```
 
-完整环境变量映射、公开 HTTP API 契约清单、停服切流与回滚步骤见 [docs/CUTOVER_AND_ROLLBACK.md](docs/CUTOVER_AND_ROLLBACK.md)。
+完整子命令、退出码和环境变量以 `contracts/interface.json` 为准（从源码生成）；环境变量映射、公开 HTTP API 契约、停服切流与回滚步骤见 [docs/CUTOVER_AND_ROLLBACK.md](docs/CUTOVER_AND_ROLLBACK.md)。

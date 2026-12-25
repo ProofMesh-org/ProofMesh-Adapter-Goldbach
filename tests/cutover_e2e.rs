@@ -16,16 +16,16 @@ use axum::{
     Json, Router,
 };
 use pm_goldbach_adapter::{
-    adapter::{DispatchGuardPhase, GatewayFact, ProjectGrant, SubmissionStatus},
+    adapter::{Adapter, DispatchGuardPhase, GatewayFact, ProjectGrant, SubmissionStatus},
     config::RuntimeConfig,
     cutover_store::StoreError,
     goldbach_report::{
-        apply_report_result, sign_headers, ReportOutcome, Roster, DISTRIBUTIONS_PATH,
+        apply_report_result, sign_headers, ApplyOutcome, ReportOutcome, Roster, DISTRIBUTIONS_PATH,
     },
     http_client::{
         parse_cli_rate_limit_hint, parse_retry_after_secs, BoxFuture, CatalogueBundle,
-        DispatchTarget, GatewayBridge, ProofMeshHostClient, QueryStatusOutcome, SubmitOutcome,
-        TransportError,
+        DispatchGuardRequest, DispatchTarget, GatewayBridge, GoldbachSiteClient,
+        ProofMeshHostClient, QueryStatusOutcome, SubmitOutcome, TransportError,
     },
     problem_pass::StagedProblemPass,
     runtime::{AdapterRuntime, RuntimeError},
@@ -34,7 +34,7 @@ use pm_goldbach_adapter::{
 use reqwest::Url;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -60,8 +60,19 @@ struct MockHostState {
     fail_work_reads: usize,
     fail_work_after_guard: bool,
     active_guards: HashMap<String, Value>,
+    /// Durable guard -> (project, work) binding, retained after release as a
+    /// tombstone so repeated releases stay idempotent and wrong bindings fail.
+    guard_bindings: HashMap<String, (String, String)>,
     guard_acquires: usize,
+    guard_acquire_attempts: usize,
     guard_releases: usize,
+    guard_release_replays: usize,
+    guard_release_unknown: usize,
+    invalid_guard_requests: usize,
+    invalid_guard_releases: usize,
+    fail_acquire_503: bool,
+    acquire_wrong_guard_id: bool,
+    acquire_inactive: bool,
     fail_guard_release: bool,
     fail_settlement_pushes: usize,
     hide_delivery_list: bool,
@@ -136,6 +147,17 @@ fn current_work(state: &MockHostState, project: &str, work: &str) -> Value {
     })
 }
 
+/// Expected frozen batch identity for the distributions request endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExpectedDistribution {
+    desk: String,
+    gap: String,
+    submission_id: String,
+    run_id: u64,
+    version: u64,
+    total: u64,
+}
+
 #[derive(Default)]
 struct MockGoldbachState {
     verdict_status: String,
@@ -146,6 +168,14 @@ struct MockGoldbachState {
     force_redirect: bool,
     saw_host_token_leak: bool,
     saw_invalid_hmac: bool,
+    /// Optional exact frozen request identity to compare every POST against.
+    expected_distribution: Option<ExpectedDistribution>,
+    /// Most recent distributions request body (even if contract validation failed).
+    last_distribution_body: Option<Value>,
+    /// Every distributions request body that passed HMAC authentication.
+    distribution_bodies: Vec<Value>,
+    /// Contract violations observed on authenticated distributions requests.
+    distribution_validation_errors: Vec<String>,
 }
 
 async fn spawn_router(app: Router) -> (String, oneshot::Sender<()>) {
@@ -332,15 +362,24 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                     if !check_host_bearer(&headers, &mut guard) {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
+                    guard.guard_acquire_attempts += 1;
+                    if guard.fail_acquire_503 {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                     let id = body["guard_id"].as_str().unwrap_or_default().to_owned();
+                    // A guard identity is a client-generated UUID. Reject
+                    // malformed requests before any snapshot/binding check.
+                    if uuid::Uuid::parse_str(&id).is_err() {
+                        guard.invalid_guard_requests += 1;
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
                     let snapshot = current_work(&guard, &project, &work);
                     let current_delivery = guard.deliveries.iter().rev().find(|delivery| {
                         delivery["project_id"] == project
                             && delivery["work_id"] == work
                             && delivery["is_current"] == true
                     });
-                    if id.is_empty()
-                        || snapshot["enabled"] != true
+                    if snapshot["enabled"] != true
                         || snapshot["status"] != "ACCEPTED"
                         || body["delivery_id"] != snapshot["delivery_id"]
                         || body["work_version"] != snapshot["work_version"]
@@ -357,6 +396,9 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                     }
                     guard.guard_acquires += 1;
                     guard.active_guards.insert(id.clone(), body);
+                    guard
+                        .guard_bindings
+                        .insert(id.clone(), (project.clone(), work.clone()));
                     if guard.fail_work_after_guard {
                         guard.fail_work_after_guard = false;
                         guard.fail_work_reads = guard.fail_work_reads.saturating_add(1);
@@ -366,7 +408,19 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                             guard.deliveries[0]["manifest_version"] =
                                 next["manifest_version"].clone();
                         }
-                        guard.work_overrides.insert(work, next);
+                        guard.work_overrides.insert(work.clone(), next);
+                    }
+                    // Ambiguous success failures: the guard may exist even
+                    // though the client cannot accept the response.
+                    if guard.acquire_inactive {
+                        return Json(json!({"guard_id": id, "active": false})).into_response();
+                    }
+                    if guard.acquire_wrong_guard_id {
+                        return Json(json!({
+                            "guard_id": format!("{id}-mismatch"),
+                            "active": true
+                        }))
+                        .into_response();
                     }
                     Json(json!({"guard_id":id,"active":true})).into_response()
                 },
@@ -377,7 +431,7 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
             post(
                 |State(st): State<Arc<Mutex<MockHostState>>>,
                  headers: HeaderMap,
-                 Path((_project, _work)): Path<(String, String)>,
+                 Path((project, work)): Path<(String, String)>,
                  Json(body): Json<Value>| async move {
                     let mut guard = st.lock().unwrap();
                     if !check_host_bearer(&headers, &mut guard) {
@@ -390,9 +444,31 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                     if guard.fail_guard_release {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
-                    guard.guard_releases += 1;
-                    guard.active_guards.remove(&id);
-                    Json(json!({"guard_id":id,"active":false})).into_response()
+                    match guard.guard_bindings.get(&id).cloned() {
+                        Some((bound_project, bound_work)) => {
+                            // Release is bound to the project/work that acquired
+                            // the guard; a mismatched binding is never released.
+                            if bound_project != project || bound_work != work {
+                                guard.invalid_guard_releases += 1;
+                                return StatusCode::CONFLICT.into_response();
+                            }
+                            guard.guard_releases += 1;
+                            if guard.active_guards.remove(&id).is_none() {
+                                // Repeated release of the tombstoned guard is
+                                // idempotent and returns the same shape.
+                                guard.guard_release_replays += 1;
+                            }
+                            Json(json!({"guard_id": id, "active": false})).into_response()
+                        }
+                        None => {
+                            // Releasing a guard this mock never issued is
+                            // idempotent success (already released / never
+                            // created), matching Host tombstone semantics.
+                            guard.guard_releases += 1;
+                            guard.guard_release_unknown += 1;
+                            Json(json!({"guard_id": id, "active": false})).into_response()
+                        }
+                    }
                 },
             ),
         )
@@ -467,6 +543,149 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
             ),
         )
         .with_state(state)
+}
+
+/// Contract validation for `POST /api/internal/proofmesh/distributions`.
+///
+/// This deliberately hardcodes the published contract (`contract_version = 1`)
+/// instead of importing `REPORT_CONTRACT_VERSION`, so a constant/builder drift
+/// makes the mock reject the request and fails the e2e test.
+fn validate_distribution_request(
+    headers: &HeaderMap,
+    body: &Value,
+    expected: Option<&ExpectedDistribution>,
+) -> Result<(), String> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media_type != "application/json" {
+        return Err(format!(
+            "Content-Type must be application/json, got {content_type:?}"
+        ));
+    }
+    let object = body
+        .as_object()
+        .ok_or("request body is not a JSON object")?;
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let expected_keys = [
+        "contract_version",
+        "desk",
+        "gap",
+        "members",
+        "run_id",
+        "submission_id",
+        "total",
+        "version",
+    ];
+    if keys != expected_keys {
+        return Err(format!(
+            "request body keys drifted: got {keys:?}, expected {expected_keys:?}"
+        ));
+    }
+    if object.get("contract_version").and_then(Value::as_u64) != Some(1) {
+        return Err(format!(
+            "contract_version must be 1, got {:?}",
+            object.get("contract_version")
+        ));
+    }
+    let desk = object
+        .get("desk")
+        .and_then(Value::as_str)
+        .filter(|desk| !desk.is_empty() && !desk.contains(':'))
+        .ok_or("desk must be a non-empty string without ':'")?;
+    let gap = object
+        .get("gap")
+        .and_then(Value::as_str)
+        .filter(|gap| !gap.trim().is_empty())
+        .ok_or("gap must be a non-empty string")?;
+    let submission_id = object
+        .get("submission_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("submission_id must be a non-empty string")?;
+    let run_id = object
+        .get("run_id")
+        .and_then(Value::as_u64)
+        .filter(|run_id| *run_id > 0)
+        .ok_or("run_id must be a positive integer")?;
+    let version = object
+        .get("version")
+        .and_then(Value::as_u64)
+        .filter(|version| *version > 0)
+        .ok_or("version must be a positive integer")?;
+    let total = object
+        .get("total")
+        .and_then(Value::as_u64)
+        .filter(|total| *total > 0)
+        .ok_or("total must be a positive integer in 1e-6 point units")?;
+    let members = object
+        .get("members")
+        .and_then(Value::as_array)
+        .filter(|members| !members.is_empty())
+        .ok_or("members must be a non-empty array")?;
+    let mut uids = std::collections::BTreeSet::new();
+    let mut weight_sum: u128 = 0;
+    for member in members {
+        let member = member
+            .as_object()
+            .ok_or("each member must be a JSON object")?;
+        let mut member_keys: Vec<&str> = member.keys().map(String::as_str).collect();
+        member_keys.sort_unstable();
+        if member_keys != ["login", "uid", "weight"] {
+            return Err(format!(
+                "member keys drifted: got {member_keys:?}, expected [\"login\", \"uid\", \"weight\"]"
+            ));
+        }
+        let uid = member
+            .get("uid")
+            .and_then(Value::as_u64)
+            .filter(|uid| *uid > 0)
+            .ok_or("member uid must be a positive integer")?;
+        if !uids.insert(uid) {
+            return Err(format!("duplicate member uid {uid}"));
+        }
+        member
+            .get("login")
+            .and_then(Value::as_str)
+            .filter(|login| !login.trim().is_empty())
+            .ok_or("member login must be a non-empty string")?;
+        let weight = member
+            .get("weight")
+            .and_then(Value::as_u64)
+            .filter(|weight| *weight > 0)
+            .ok_or("member weight must be a positive integer")?;
+        weight_sum = weight_sum
+            .checked_add(weight as u128)
+            .ok_or("member weight sum overflow")?;
+    }
+    if weight_sum > total as u128 {
+        return Err(format!(
+            "member weight sum {weight_sum} exceeds total {total}"
+        ));
+    }
+    if let Some(expected) = expected {
+        if desk != expected.desk
+            || gap != expected.gap
+            || submission_id != expected.submission_id
+            || run_id != expected.run_id
+            || version != expected.version
+            || total != expected.total
+        {
+            return Err(format!(
+                "batch identity drift: got desk={desk} gap={gap} submission_id={submission_id} \
+                 run_id={run_id} version={version} total={total}, expected {expected:?}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn mock_goldbach_router(state: Arc<Mutex<MockGoldbachState>>) -> Router {
@@ -564,6 +783,37 @@ fn mock_goldbach_router(state: Arc<Mutex<MockGoldbachState>>) -> Router {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
                     guard.distribution_calls += 1;
+
+                    // Validate the authenticated request against the published
+                    // distributions contract; reject drift with HTTP 400.
+                    let parsed_body: Value = match serde_json::from_str(body_str) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            guard
+                                .distribution_validation_errors
+                                .push(format!("invalid JSON request body: {error}"));
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error": "invalid_distribution_request"})),
+                            )
+                                .into_response();
+                        }
+                    };
+                    guard.last_distribution_body = Some(parsed_body.clone());
+                    guard.distribution_bodies.push(parsed_body.clone());
+                    let validation = validate_distribution_request(
+                        &headers,
+                        &parsed_body,
+                        guard.expected_distribution.as_ref(),
+                    );
+                    if let Err(error) = validation {
+                        guard.distribution_validation_errors.push(error);
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "invalid_distribution_request"})),
+                        )
+                            .into_response();
+                    }
 
                     let response: Response = match guard.verdict_status.as_str() {
                         "posted" => {
@@ -3545,4 +3795,1213 @@ async fn live_upstream_contract_sync_imports_file_only_open_and_skips_refuted_an
     assert!(host_works.contains(&"L-erdos-open-one".to_string()));
     assert!(!host_works.contains(&"L-goldbach-refuted-one".to_string()));
     assert!(!host_works.contains(&"L-goldbach-proved-one".to_string()));
+}
+
+// ---------------------------------------------------------------------------
+// #21 follow-up: guarded Sending crash window, replay idempotence, post-success
+// ledger crash, and contract-validating upstream mocks.
+// ---------------------------------------------------------------------------
+
+/// Drive a real runtime through ingest/recheck/dispatch until the durable
+/// `Dispatching + dispatch_guard_phase = Sending + dispatch_guard_id` checkpoint
+/// is persisted and `GatewayBridge::submit` has been entered. Aborting the
+/// in-flight task then simulates SIGKILL at that exact window: the runtime,
+/// future, and dispatch lock are dropped while the Host guard remains active.
+async fn crash_in_sending_phase(
+    tmp: &tempfile::TempDir,
+    work_id: &str,
+    delivery_id: &str,
+) -> (
+    RuntimeConfig,
+    Arc<Mutex<MockHostState>>,
+    Arc<PausedGatewayBridge>,
+    String,
+    oneshot::Sender<()>,
+) {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            work_id,
+            delivery_id,
+            1,
+            EVEN_CONTENT,
+        )],
+        ..Default::default()
+    }));
+    let (host_url, host_stop) = spawn_router(mock_host_router(state.clone())).await;
+    let config = test_config(
+        tmp.path().join(format!("{work_id}-sending-crash.db")),
+        &host_url,
+        "http://127.0.0.1:1",
+    );
+    let mut runtime = AdapterRuntime::open(config.clone()).unwrap();
+    runtime.ingest_deliveries_tick(1).await.unwrap();
+    let bridge = Arc::new(PausedGatewayBridge {
+        started: Arc::new(Notify::new()),
+        resume: Arc::new(Notify::new()),
+        calls: AtomicUsize::new(0),
+    });
+    let started = bridge.started.clone();
+    let task_bridge = bridge.clone();
+    let task = tokio::spawn(async move {
+        runtime
+            .reconcile_and_dispatch_tick(task_bridge.as_ref(), 2)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("submit was never entered");
+
+    let persisted = Adapter::load(&config.db_path).unwrap();
+    let key = persisted.submissions.keys().next().unwrap().clone();
+    let sub = &persisted.submissions[&key];
+    assert_eq!(sub.status, SubmissionStatus::Dispatching);
+    assert_eq!(sub.dispatch_guard_phase, Some(DispatchGuardPhase::Sending));
+    assert!(sub.dispatch_guard_id.is_some());
+    assert_eq!(sub.attempts, 1);
+    {
+        let host = state.lock().unwrap();
+        assert_eq!(host.guard_acquires, 1);
+        assert_eq!(host.active_guards.len(), 1);
+        assert_eq!(host.guard_releases, 0);
+    }
+    // Process dies mid-submit: drop the future/runtime without resuming.
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(bridge.calls.load(Ordering::SeqCst), 1);
+    (config, state, bridge, key, host_stop)
+}
+
+#[tokio::test]
+async fn sending_phase_crash_with_guard_reconciles_found_on_restart_without_resubmit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (config, state, paused, key, _host_stop) =
+        crash_in_sending_phase(&tmp, "L-sending-found", "del-sending-found").await;
+    let mut recovered = AdapterRuntime::open(config).unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Found {
+            receipt_id: "R-sending-found".into(),
+            source_sha256: content_digest(EVEN_CONTENT),
+            run_id: Some(4),
+            version: Some(1),
+            total_points: Some(5.0),
+        },
+    );
+
+    let tick = recovered
+        .reconcile_and_dispatch_tick(&bridge, 3)
+        .await
+        .unwrap();
+    assert_eq!(tick["reconciled"], 1);
+    assert_eq!(tick["sent"], 0);
+    assert_eq!(paused.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 1);
+    let sub = &recovered.adapter.submissions[&key];
+    assert_eq!(sub.status, SubmissionStatus::Reconciled);
+    assert!(sub.dispatch_guard_id.is_none());
+    assert!(sub.dispatch_guard_phase.is_none());
+    assert!(recovered
+        .store
+        .load_staged_pass("D1", "R-sending-found")
+        .unwrap()
+        .is_some());
+    {
+        let host = state.lock().unwrap();
+        assert!(host.active_guards.is_empty());
+        assert_eq!(host.guard_releases, 1);
+        assert_eq!(host.invalid_guard_releases, 0);
+    }
+
+    // Reconciled is final: no further query, release, or resubmit.
+    let after = recovered
+        .reconcile_and_dispatch_tick(&bridge, 4)
+        .await
+        .unwrap();
+    assert_eq!(after["reconciled"], 0);
+    assert_eq!(after["sent"], 0);
+    assert_eq!(paused.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.lock().unwrap().guard_releases, 1);
+}
+
+#[tokio::test]
+async fn sending_phase_crash_with_guard_stays_uncertain_while_query_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (config, state, paused, key, _host_stop) =
+        crash_in_sending_phase(&tmp, "L-sending-uncertain", "del-sending-uncertain").await;
+    let mut recovered = AdapterRuntime::open(config).unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Unavailable,
+    );
+
+    let first = recovered
+        .reconcile_and_dispatch_tick(&bridge, 3)
+        .await
+        .unwrap();
+    assert_eq!(first["uncertain"], 1);
+    assert_eq!(first["reconciled"], 0);
+    assert_eq!(paused.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 1);
+    let sub = &recovered.adapter.submissions[&key];
+    assert_eq!(sub.status, SubmissionStatus::UncertainAwaitingQuery);
+    assert!(sub.dispatch_guard_id.is_some());
+    {
+        let host = state.lock().unwrap();
+        assert_eq!(host.active_guards.len(), 1);
+        assert_eq!(host.guard_releases, 0);
+    }
+
+    // Repeated unavailable queries must not submit or release the guard.
+    let second = recovered
+        .reconcile_and_dispatch_tick(&bridge, 4)
+        .await
+        .unwrap();
+    assert_eq!(second["uncertain"], 1);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(paused.calls.load(Ordering::SeqCst), 1);
+    let sub = &recovered.adapter.submissions[&key];
+    assert_eq!(sub.status, SubmissionStatus::UncertainAwaitingQuery);
+    assert!(sub.dispatch_guard_id.is_some());
+    {
+        let host = state.lock().unwrap();
+        assert_eq!(host.active_guards.len(), 1);
+        assert_eq!(host.guard_releases, 0);
+    }
+
+    // An authoritative Found result reconciles and releases without resubmitting.
+    *bridge.query_mode.lock().unwrap() = QueryStatusOutcome::Found {
+        receipt_id: "R-sending-uncertain".into(),
+        source_sha256: content_digest(EVEN_CONTENT),
+        run_id: Some(5),
+        version: Some(1),
+        total_points: Some(5.0),
+    };
+    let third = recovered
+        .reconcile_and_dispatch_tick(&bridge, 5)
+        .await
+        .unwrap();
+    assert_eq!(third["reconciled"], 1);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(paused.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        recovered.adapter.submissions[&key].status,
+        SubmissionStatus::Reconciled
+    );
+    assert!(recovered.adapter.submissions[&key]
+        .dispatch_guard_id
+        .is_none());
+    assert!(recovered
+        .store
+        .load_staged_pass("D1", "R-sending-uncertain")
+        .unwrap()
+        .is_some());
+    {
+        let host = state.lock().unwrap();
+        assert!(host.active_guards.is_empty());
+        assert_eq!(host.guard_releases, 1);
+    }
+}
+
+#[tokio::test]
+async fn sending_phase_crash_with_guard_not_found_retries_only_after_backoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (config, state, paused, key, _host_stop) =
+        crash_in_sending_phase(&tmp, "L-sending-absent", "del-sending-absent").await;
+    let mut recovered = AdapterRuntime::open(config).unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::Accepted {
+            receipt_id: "R-sending-retry".into(),
+            source_sha256: content_digest(EVEN_CONTENT),
+            run_id: Some(6),
+            version: Some(1),
+            total_points: Some(5.0),
+        },
+        QueryStatusOutcome::NotFound,
+    );
+
+    let absent = recovered
+        .reconcile_and_dispatch_tick(&bridge, 3)
+        .await
+        .unwrap();
+    assert_eq!(absent["sent"], 0);
+    assert_eq!(paused.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 1);
+    let sub = &recovered.adapter.submissions[&key];
+    assert_eq!(sub.status, SubmissionStatus::RetryScheduled);
+    assert_eq!(sub.attempts, 1);
+    let retry_at = sub.next_retry_at_ms.unwrap();
+    // Runtime ticks are clamped to the persisted clock, which starts at the
+    // SQLite open time; the retry deadline is that tick time plus the 2s
+    // first-attempt backoff (jitter sample fixed at 0.5 by the adapter).
+    assert_eq!(retry_at, recovered.adapter.updated_at_ms + 2_000);
+    assert!(sub.dispatch_guard_id.is_none());
+    {
+        let host = state.lock().unwrap();
+        assert!(host.active_guards.is_empty());
+        assert_eq!(host.guard_releases, 1);
+    }
+
+    // Before the backoff deadline: no submit.
+    let before_due = recovered
+        .reconcile_and_dispatch_tick(&bridge, retry_at - 1)
+        .await
+        .unwrap();
+    assert_eq!(before_due["sent"], 0);
+    assert_eq!(paused.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 1);
+
+    // At the deadline: exactly one retry attempt, then reconcile and release.
+    let due = recovered
+        .reconcile_and_dispatch_tick(&bridge, retry_at)
+        .await
+        .unwrap();
+    assert_eq!(due["sent"], 1);
+    assert_eq!(paused.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 1);
+    let sub = &recovered.adapter.submissions[&key];
+    assert_eq!(sub.status, SubmissionStatus::Reconciled);
+    assert_eq!(sub.attempts, 2);
+    assert!(sub.dispatch_guard_id.is_none());
+    assert!(recovered
+        .store
+        .load_staged_pass("D1", "R-sending-retry")
+        .unwrap()
+        .is_some());
+    let host = state.lock().unwrap();
+    assert!(host.active_guards.is_empty());
+    assert_eq!(host.guard_acquires, 2);
+    assert_eq!(host.guard_releases, 2);
+}
+
+#[test]
+fn replayed_posted_and_reversed_verdicts_do_not_double_settle_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = pm_goldbach_adapter::cutover_store::CutoverStore::open(
+        tmp.path().join("verdict-replay-store.sqlite3"),
+    )
+    .unwrap();
+    let roster: Roster = BTreeMap::from([
+        ("alice".into(), (101, "alice-gh".into())),
+        ("bob".into(), (102, "bob-gh".into())),
+    ]);
+    let pass = StagedProblemPass {
+        receipt_key: "R-replay".into(),
+        task_id: "L-replay".into(),
+        desk: Some("D1".into()),
+        ratio_vector: BTreeMap::from([("alice".into(), 0.5), ("bob".into(), 0.5)]),
+        captured_at: 1.0,
+        gap: Some("L-replay".into()),
+        run_id: Some(7),
+        version: Some(1),
+        total_points: Some(5.0),
+        ..Default::default()
+    };
+    store.stage_pass(&pass, 1.0).unwrap();
+
+    let posted = ReportOutcome::Posted {
+        awards: vec![(101, 3), (102, 2)],
+    };
+    assert_eq!(
+        apply_report_result(&store, "D1", "R-replay", &posted, &roster, 2.0).unwrap(),
+        ApplyOutcome::Applied
+    );
+    let events = store.list_ledger_events().unwrap();
+    assert_eq!(events.len(), 2);
+    let settle_keys: BTreeSet<String> = events
+        .iter()
+        .map(|event| event.idempotency_key.clone())
+        .collect();
+    assert_eq!(
+        settle_keys,
+        BTreeSet::from([
+            "D1:R-replay:settle:alice".to_string(),
+            "D1:R-replay:settle:bob".to_string(),
+        ])
+    );
+    let original_ids: Vec<String> = events.iter().map(|event| event.event_id.clone()).collect();
+    let balances = store.member_balances().unwrap();
+    assert!((balances["alice"] - 3.0).abs() < 1e-9);
+    assert!((balances["bob"] - 2.0).abs() < 1e-9);
+
+    // Replaying the exact same Posted verdict (same awards) must be a no-op.
+    assert_eq!(
+        apply_report_result(&store, "D1", "R-replay", &posted, &roster, 3.0).unwrap(),
+        ApplyOutcome::Applied
+    );
+    let after_posted_replay = store.list_ledger_events().unwrap();
+    assert_eq!(after_posted_replay.len(), 2);
+    assert_eq!(
+        after_posted_replay
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect::<Vec<_>>(),
+        original_ids
+    );
+    assert_eq!(store.member_balances().unwrap(), balances);
+
+    // First Reversed books exactly one reversal per original award.
+    assert_eq!(
+        apply_report_result(
+            &store,
+            "D1",
+            "R-replay",
+            &ReportOutcome::Reversed,
+            &roster,
+            4.0
+        )
+        .unwrap(),
+        ApplyOutcome::Applied
+    );
+    let reversed_events = store.list_ledger_events().unwrap();
+    assert_eq!(reversed_events.len(), 4);
+    let reversals: Vec<_> = reversed_events
+        .iter()
+        .filter(|event| event.source == "reversal")
+        .collect();
+    assert_eq!(reversals.len(), 2);
+    let reversal_of: BTreeSet<String> = reversals
+        .iter()
+        .filter_map(|event| event.reversal_of.clone())
+        .collect();
+    assert_eq!(reversal_of, original_ids.iter().cloned().collect());
+    let reversal_ids: Vec<String> = reversals
+        .iter()
+        .map(|event| event.event_id.clone())
+        .collect();
+    let zero_balances = store.member_balances().unwrap();
+    assert!(zero_balances["alice"].abs() < 1e-9);
+    assert!(zero_balances["bob"].abs() < 1e-9);
+
+    // Replaying the exact same Reversed verdict must not add another reversal
+    // generation or change the ledger.
+    assert_eq!(
+        apply_report_result(
+            &store,
+            "D1",
+            "R-replay",
+            &ReportOutcome::Reversed,
+            &roster,
+            5.0
+        )
+        .unwrap(),
+        ApplyOutcome::Applied
+    );
+    let after_reversed_replay = store.list_ledger_events().unwrap();
+    assert_eq!(after_reversed_replay.len(), 4);
+    assert_eq!(
+        after_reversed_replay
+            .iter()
+            .filter(|event| event.source == "reversal")
+            .map(|event| event.event_id.clone())
+            .collect::<Vec<_>>(),
+        reversal_ids
+    );
+    assert!(after_reversed_replay
+        .iter()
+        .all(|event| !event.idempotency_key.contains(":g2")));
+    assert_eq!(store.member_balances().unwrap(), zero_balances);
+    let confirmed = store.load_staged_pass("D1", "R-replay").unwrap().unwrap();
+    assert_eq!(confirmed.confirmed_verdict.as_deref(), Some("reversed"));
+}
+
+#[tokio::test]
+async fn replayed_posted_and_reversed_verdicts_do_not_double_settle_after_restart() {
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState {
+        verdict_status: "posted".into(),
+        awards: vec![(101, 3), (102, 2)],
+        ..Default::default()
+    }));
+    let (host_url, _host_stop) = spawn_router(mock_host_router(host_state.clone())).await;
+    let (site_url, _site_stop) = spawn_router(mock_goldbach_router(gb_state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(tmp.path().join("verdict-replay.db"), &host_url, &site_url);
+    let roster: Roster = BTreeMap::from([
+        ("alice".into(), (101, "alice-gh".into())),
+        ("bob".into(), (102, "bob-gh".into())),
+    ]);
+    let mut runtime = AdapterRuntime::open(config.clone()).unwrap();
+    runtime.store.save_roster(&roster).unwrap();
+    runtime
+        .store
+        .stage_pass(
+            &StagedProblemPass {
+                receipt_key: "R-replay".into(),
+                task_id: "L-replay".into(),
+                desk: Some("D1".into()),
+                ratio_vector: BTreeMap::from([("alice".into(), 0.5), ("bob".into(), 0.5)]),
+                captured_at: 1.0,
+                gap: Some("L-replay".into()),
+                run_id: Some(7),
+                version: Some(1),
+                total_points: Some(5.0),
+                ..Default::default()
+            },
+            1.0,
+        )
+        .unwrap();
+    let posted = ReportOutcome::Posted {
+        awards: vec![(101, 3), (102, 2)],
+    };
+
+    let first = runtime.settle_tick(&[], 2.0).await.unwrap();
+    assert_eq!(first["applied"], 1);
+    assert_eq!(gb_state.lock().unwrap().distribution_calls, 1);
+    let events = runtime.store.list_ledger_events().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(host_state.lock().unwrap().settlement_events.len(), 2);
+    let balances = runtime.store.member_balances().unwrap();
+    let expected_keys: BTreeSet<String> = BTreeSet::from([
+        "D1:R-replay:settle:alice".to_string(),
+        "D1:R-replay:settle:bob".to_string(),
+    ]);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.idempotency_key.clone())
+            .collect::<BTreeSet<_>>(),
+        expected_keys
+    );
+
+    // Replay the exact same formal Posted verdict through the apply path.
+    assert_eq!(
+        apply_report_result(&runtime.store, "D1", "R-replay", &posted, &roster, 2.5).unwrap(),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(runtime.store.list_ledger_events().unwrap().len(), 2);
+    assert_eq!(runtime.store.member_balances().unwrap(), balances);
+    drop(runtime);
+
+    // Restart: a normal settle tick skips the finalized pass: no POST, no ledger
+    // write, no additional Host settlement push.
+    let mut recovered = AdapterRuntime::open(config.clone()).unwrap();
+    let second = recovered.settle_tick(&[], 3.0).await.unwrap();
+    assert_eq!(second["applied"], 0);
+    assert_eq!(gb_state.lock().unwrap().distribution_calls, 1);
+    assert_eq!(recovered.store.list_ledger_events().unwrap().len(), 2);
+    assert_eq!(recovered.store.member_balances().unwrap(), balances);
+    assert_eq!(host_state.lock().unwrap().settlement_events.len(), 2);
+
+    // An explicit operator recheck reversal books one reversal per original award.
+    gb_state.lock().unwrap().verdict_status = "reversed".into();
+    let third = recovered
+        .settle_tick(&[("D1", "R-replay")], 4.0)
+        .await
+        .unwrap();
+    assert_eq!(third["reversed"], 1);
+    assert_eq!(gb_state.lock().unwrap().distribution_calls, 2);
+    let reversed_events = recovered.store.list_ledger_events().unwrap();
+    assert_eq!(reversed_events.len(), 4);
+    let original_ids: BTreeSet<String> = reversed_events
+        .iter()
+        .filter(|event| event.source == "problem_pass")
+        .map(|event| event.event_id.clone())
+        .collect();
+    assert_eq!(original_ids.len(), 2);
+    let reversal_ids: BTreeSet<String> = reversed_events
+        .iter()
+        .filter(|event| event.source == "reversal")
+        .map(|event| event.event_id.clone())
+        .collect();
+    assert_eq!(reversal_ids.len(), 2);
+    assert_eq!(
+        reversed_events
+            .iter()
+            .filter_map(|event| event.reversal_of.clone())
+            .collect::<BTreeSet<_>>(),
+        original_ids
+    );
+    let zero_balances = recovered.store.member_balances().unwrap();
+    assert!(zero_balances["alice"].abs() < 1e-9);
+    assert!(zero_balances["bob"].abs() < 1e-9);
+    assert_eq!(host_state.lock().unwrap().settlement_events.len(), 4);
+
+    // Replay the exact same Reversed verdict: no new rows or generation, and no
+    // new distributions POST.
+    let calls_before_replay = gb_state.lock().unwrap().distribution_calls;
+    for now in [4.5, 4.6] {
+        assert_eq!(
+            apply_report_result(
+                &recovered.store,
+                "D1",
+                "R-replay",
+                &ReportOutcome::Reversed,
+                &roster,
+                now
+            )
+            .unwrap(),
+            ApplyOutcome::Applied
+        );
+        let replay_events = recovered.store.list_ledger_events().unwrap();
+        assert_eq!(replay_events.len(), 4);
+        assert_eq!(
+            replay_events
+                .iter()
+                .filter(|event| event.source == "reversal")
+                .map(|event| event.event_id.clone())
+                .collect::<BTreeSet<_>>(),
+            reversal_ids
+        );
+        assert!(replay_events
+            .iter()
+            .all(|event| !event.idempotency_key.contains(":g2")));
+        assert_eq!(recovered.store.member_balances().unwrap(), zero_balances);
+    }
+    assert_eq!(
+        gb_state.lock().unwrap().distribution_calls,
+        calls_before_replay
+    );
+    let confirmed = recovered
+        .store
+        .load_staged_pass("D1", "R-replay")
+        .unwrap()
+        .unwrap();
+    assert_eq!(confirmed.confirmed_verdict.as_deref(), Some("reversed"));
+    {
+        let gb = gb_state.lock().unwrap();
+        assert_eq!(gb.distribution_bodies.len(), 2);
+        // The explicit reversal recheck reuses the exact frozen body.
+        assert_eq!(gb.distribution_bodies[0], gb.distribution_bodies[1]);
+        assert!(
+            gb.distribution_validation_errors.is_empty(),
+            "{:?}",
+            gb.distribution_validation_errors
+        );
+    }
+    drop(recovered);
+
+    // A further restart and normal settle tick still does not POST or re-settle.
+    let mut after_restart = AdapterRuntime::open(config).unwrap();
+    let fourth = after_restart.settle_tick(&[], 5.0).await.unwrap();
+    assert_eq!(fourth["applied"], 0);
+    assert_eq!(fourth["reversed"], 0);
+    assert_eq!(gb_state.lock().unwrap().distribution_calls, 2);
+    assert_eq!(after_restart.store.list_ledger_events().unwrap().len(), 4);
+    assert_eq!(
+        after_restart.store.member_balances().unwrap(),
+        zero_balances
+    );
+    assert_eq!(host_state.lock().unwrap().settlement_events.len(), 4);
+}
+
+#[tokio::test]
+async fn distribution_post_success_then_ledger_crash_reuses_frozen_body_once() {
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState {
+        verdict_status: "posted".into(),
+        awards: vec![(101, 3), (102, 2)],
+        expected_distribution: Some(ExpectedDistribution {
+            desk: "D1".into(),
+            gap: "L-ledger-crash".into(),
+            submission_id: "R-ledger-crash".into(),
+            run_id: 7,
+            version: 1,
+            total: 5_000_000,
+        }),
+        ..Default::default()
+    }));
+    let (host_url, _host_stop) = spawn_router(mock_host_router(host_state.clone())).await;
+    let (site_url, _site_stop) = spawn_router(mock_goldbach_router(gb_state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(tmp.path().join("ledger-crash.db"), &host_url, &site_url);
+    let roster: Roster = BTreeMap::from([
+        ("alice".into(), (101, "alice-gh".into())),
+        ("bob".into(), (102, "bob-gh".into())),
+    ]);
+    let mut runtime = AdapterRuntime::open(config.clone()).unwrap();
+    runtime.store.save_roster(&roster).unwrap();
+    runtime
+        .store
+        .stage_pass(
+            &StagedProblemPass {
+                receipt_key: "R-ledger-crash".into(),
+                task_id: "L-ledger-crash".into(),
+                desk: Some("D1".into()),
+                ratio_vector: BTreeMap::from([("alice".into(), 0.5), ("bob".into(), 0.5)]),
+                captured_at: 1.0,
+                gap: Some("L-ledger-crash".into()),
+                run_id: Some(7),
+                version: Some(1),
+                total_points: Some(5.0),
+                ..Default::default()
+            },
+            1.0,
+        )
+        .unwrap();
+
+    // Fault injection at the local commit boundary: the distributions POST
+    // succeeds, but the append-only ledger insert aborts.
+    let conn = rusqlite::Connection::open(&config.db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_ledger_insert BEFORE INSERT ON score_ledger_events \
+         BEGIN SELECT RAISE(ABORT, 'injected ledger commit failure'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let first = runtime.settle_tick(&[], 2.0).await.unwrap();
+    assert_eq!(first["applied"], 0);
+    assert_eq!(first["reversed"], 0);
+    assert_eq!(first["errors"], 1);
+    assert_eq!(first["host_events_pushed"], 0);
+    assert!(runtime.store.list_ledger_events().unwrap().is_empty());
+    {
+        let gb = gb_state.lock().unwrap();
+        assert_eq!(gb.distribution_calls, 1);
+        assert_eq!(gb.distribution_bodies.len(), 1);
+        assert!(
+            gb.distribution_validation_errors.is_empty(),
+            "{:?}",
+            gb.distribution_validation_errors
+        );
+        let body = &gb.distribution_bodies[0];
+        assert_eq!(body["contract_version"], 1);
+        assert_eq!(body["desk"], "D1");
+        assert_eq!(body["gap"], "L-ledger-crash");
+        assert_eq!(body["submission_id"], "R-ledger-crash");
+        assert_eq!(body["run_id"], 7);
+        assert_eq!(body["version"], 1);
+        assert_eq!(body["total"], 5_000_000);
+        assert_eq!(body["members"].as_array().unwrap().len(), 2);
+    }
+    let pass_after_crash = runtime
+        .store
+        .load_staged_pass("D1", "R-ledger-crash")
+        .unwrap()
+        .unwrap();
+    assert!(!pass_after_crash.confirmed);
+    assert!(!pass_after_crash.reported);
+    assert_eq!(pass_after_crash.report_attempts, 1);
+    let frozen_body = pass_after_crash
+        .frozen_request_body
+        .clone()
+        .expect("frozen request body must be persisted before the first POST");
+    let frozen_value: Value = serde_json::from_str(&frozen_body).unwrap();
+    assert_eq!(
+        frozen_value,
+        gb_state.lock().unwrap().distribution_bodies[0]
+    );
+    drop(runtime);
+
+    // Restart after removing the injected ledger fault.
+    let conn = rusqlite::Connection::open(&config.db_path).unwrap();
+    conn.execute("DROP TRIGGER reject_ledger_insert", [])
+        .unwrap();
+    drop(conn);
+    let mut recovered = AdapterRuntime::open(config.clone()).unwrap();
+    let second = recovered.settle_tick(&[], 3.0).await.unwrap();
+    assert_eq!(second["applied"], 1);
+    assert_eq!(second["reversed"], 0);
+    assert_eq!(second["errors"], 0);
+    assert_eq!(second["host_events_pushed"], 2);
+    {
+        let gb = gb_state.lock().unwrap();
+        assert_eq!(gb.distribution_calls, 2);
+        assert_eq!(gb.distribution_bodies.len(), 2);
+        // The retry after restart reuses the exact frozen body, bit-for-bit at
+        // the JSON value level (desk/submission_id/run_id/version/total/members).
+        assert_eq!(gb.distribution_bodies[0], gb.distribution_bodies[1]);
+        assert_eq!(gb.distribution_bodies[1], frozen_value);
+        assert!(
+            gb.distribution_validation_errors.is_empty(),
+            "{:?}",
+            gb.distribution_validation_errors
+        );
+    }
+    let ledger = recovered.store.list_ledger_events().unwrap();
+    assert_eq!(ledger.len(), 2);
+    assert!(ledger.iter().all(|event| event.source == "problem_pass"));
+    assert!(ledger.iter().all(|event| event.reversal_of.is_none()));
+    assert!(ledger.iter().any(
+        |event| event.idempotency_key == "D1:R-ledger-crash:settle:alice"
+            && (event.points - 3.0).abs() < 1e-9
+    ));
+    assert!(ledger.iter().any(
+        |event| event.idempotency_key == "D1:R-ledger-crash:settle:bob"
+            && (event.points - 2.0).abs() < 1e-9
+    ));
+    assert_eq!(recovered.store.unpushed_ledger_events().unwrap().len(), 0);
+    let balances = recovered.store.member_balances().unwrap();
+    assert!((balances["alice"] - 3.0).abs() < 1e-9);
+    assert!((balances["bob"] - 2.0).abs() < 1e-9);
+    {
+        let host = host_state.lock().unwrap();
+        assert_eq!(host.settlement_events.len(), 2);
+        let keys: BTreeSet<&str> = host
+            .settlement_events
+            .iter()
+            .filter_map(|event| event["idempotency_key"].as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                "D1:R-ledger-crash:settle:alice",
+                "D1:R-ledger-crash:settle:bob",
+            ])
+        );
+    }
+    let pass_after = recovered
+        .store
+        .load_staged_pass("D1", "R-ledger-crash")
+        .unwrap()
+        .unwrap();
+    assert!(pass_after.confirmed);
+    assert!(pass_after.reported);
+    assert_eq!(pass_after.report_attempts, 1);
+    assert_eq!(
+        pass_after.frozen_request_body.as_deref(),
+        Some(frozen_body.as_str())
+    );
+    drop(recovered);
+
+    // A later restart and settle tick must not POST, reverse, or double-book.
+    let mut settled = AdapterRuntime::open(config).unwrap();
+    let third = settled.settle_tick(&[], 4.0).await.unwrap();
+    assert_eq!(third["applied"], 0);
+    assert_eq!(third["reversed"], 0);
+    assert_eq!(third["host_events_pushed"], 0);
+    assert_eq!(gb_state.lock().unwrap().distribution_calls, 2);
+    assert_eq!(settled.store.list_ledger_events().unwrap().len(), 2);
+    assert_eq!(settled.store.unpushed_ledger_events().unwrap().len(), 0);
+    assert_eq!(host_state.lock().unwrap().settlement_events.len(), 2);
+}
+
+#[tokio::test]
+async fn distribution_request_body_matches_published_contract() {
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState {
+        verdict_status: "posted".into(),
+        awards: vec![(101, 3), (102, 2)],
+        expected_distribution: Some(ExpectedDistribution {
+            desk: "D1".into(),
+            gap: "L-contract-body".into(),
+            submission_id: "R-contract-body".into(),
+            run_id: 7,
+            version: 1,
+            total: 5_000_000,
+        }),
+        ..Default::default()
+    }));
+    let (host_url, _host_stop) = spawn_router(mock_host_router(host_state)).await;
+    let (site_url, _site_stop) = spawn_router(mock_goldbach_router(gb_state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(tmp.path().join("contract-body.db"), &host_url, &site_url);
+    let mut runtime = AdapterRuntime::open(config.clone()).unwrap();
+    runtime
+        .store
+        .save_roster(&BTreeMap::from([
+            ("alice".into(), (101, "alice-gh".into())),
+            ("bob".into(), (102, "bob-gh".into())),
+        ]))
+        .unwrap();
+    runtime
+        .store
+        .stage_pass(
+            &StagedProblemPass {
+                receipt_key: "R-contract-body".into(),
+                task_id: "L-contract-body".into(),
+                desk: Some("D1".into()),
+                ratio_vector: BTreeMap::from([("alice".into(), 0.4), ("bob".into(), 0.6)]),
+                captured_at: 1.0,
+                gap: Some("L-contract-body".into()),
+                run_id: Some(7),
+                version: Some(1),
+                total_points: Some(5.0),
+                ..Default::default()
+            },
+            1.0,
+        )
+        .unwrap();
+
+    let out = runtime.settle_tick(&[], 2.0).await.unwrap();
+    assert_eq!(out["applied"], 1);
+    let gb = gb_state.lock().unwrap();
+    assert_eq!(gb.distribution_calls, 1);
+    assert!(
+        gb.distribution_validation_errors.is_empty(),
+        "{:?}",
+        gb.distribution_validation_errors
+    );
+    let body = gb
+        .last_distribution_body
+        .clone()
+        .expect("mock must record the distributions request body");
+    assert_eq!(
+        body,
+        json!({
+            "contract_version": 1,
+            "desk": "D1",
+            "gap": "L-contract-body",
+            "submission_id": "R-contract-body",
+            "run_id": 7,
+            "version": 1,
+            "total": 5_000_000,
+            "members": [
+                {"uid": 101, "login": "alice-gh", "weight": 2_000_000},
+                {"uid": 102, "login": "bob-gh", "weight": 3_000_000}
+            ]
+        })
+    );
+    assert_eq!(
+        body["members"][0]["weight"].as_u64().unwrap()
+            + body["members"][1]["weight"].as_u64().unwrap(),
+        body["total"].as_u64().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn mock_distribution_endpoint_rejects_contract_violations() {
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState::default()));
+    let (site_url, _site_stop) = spawn_router(mock_goldbach_router(gb_state.clone())).await;
+    let site = GoldbachSiteClient::new(Url::parse(&site_url).unwrap(), None).unwrap();
+    let base = json!({
+        "contract_version": 1,
+        "desk": "D1",
+        "gap": "L-contract",
+        "submission_id": "R-contract",
+        "run_id": 1,
+        "version": 1,
+        "total": 1000,
+        "members": [{"uid": 101, "login": "alice-gh", "weight": 1000}]
+    });
+
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    let mut bad = base.clone();
+    bad["contract_version"] = json!(2);
+    cases.push(("contract_version", bad));
+    let mut bad = base.clone();
+    bad["desk"] = json!("D:1");
+    cases.push(("colon desk", bad));
+    let mut bad = base.clone();
+    bad["desk"] = json!("");
+    cases.push(("empty desk", bad));
+    let mut bad = base.clone();
+    bad["gap"] = json!("");
+    cases.push(("empty gap", bad));
+    let mut bad = base.clone();
+    bad["submission_id"] = json!("");
+    cases.push(("empty submission_id", bad));
+    let mut bad = base.clone();
+    bad["run_id"] = json!(0);
+    cases.push(("zero run_id", bad));
+    let mut bad = base.clone();
+    bad["version"] = json!(0);
+    cases.push(("zero version", bad));
+    let mut bad = base.clone();
+    bad["total"] = json!(0);
+    cases.push(("zero total", bad));
+    let mut bad = base.clone();
+    bad["total"] = json!(999);
+    cases.push(("weight sum above total", bad));
+    let mut bad = base.clone();
+    bad["members"] = json!([]);
+    cases.push(("empty members", bad));
+    let mut bad = base.clone();
+    bad["members"][0]["weight"] = json!(0);
+    cases.push(("zero weight", bad));
+    let mut bad = base.clone();
+    bad["members"][0]["login"] = json!("");
+    cases.push(("empty login", bad));
+    let mut bad = base.clone();
+    bad["members"] = json!([
+        {"uid": 101, "login": "alice-gh", "weight": 600},
+        {"uid": 101, "login": "alice-gh-2", "weight": 400}
+    ]);
+    cases.push(("duplicate uid", bad));
+    let mut bad = base.clone();
+    bad.as_object_mut().unwrap().remove("gap");
+    cases.push(("missing field", bad));
+    let mut bad = base.clone();
+    bad["extra"] = json!(true);
+    cases.push(("extra field", bad));
+
+    for (label, bad) in &cases {
+        let err = site
+            .post_distribution(SIGNER_UID, REPORT_SECRET, 100, &bad.to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TransportError::HttpStatus { status: 400, .. }),
+            "{label}: {err:?}"
+        );
+    }
+    {
+        let gb = gb_state.lock().unwrap();
+        assert_eq!(gb.distribution_calls, cases.len());
+        assert_eq!(gb.distribution_validation_errors.len(), cases.len());
+        assert_eq!(gb.distribution_bodies.len(), cases.len());
+        assert!(gb.last_distribution_body.is_some());
+    }
+
+    // The same endpoint accepts a well-formed contract body.
+    let outcome = site
+        .post_distribution(SIGNER_UID, REPORT_SECRET, 100, &base.to_string())
+        .await
+        .unwrap();
+    assert_eq!(outcome, ReportOutcome::Pending);
+    let gb = gb_state.lock().unwrap();
+    assert_eq!(gb.distribution_calls, cases.len() + 1);
+    assert_eq!(gb.distribution_validation_errors.len(), cases.len());
+    assert_eq!(gb.last_distribution_body, Some(base));
+}
+
+#[tokio::test]
+async fn ambiguous_acquire_failure_rolls_back_when_release_succeeds() {
+    // 503 (no guard created), mismatched guard_id response, and active=false
+    // all make the acquire response unusable; a successful idempotent release
+    // must confirm cleanup and roll the submission back without submitting.
+    for mode in 0..3 {
+        let mut host = MockHostState {
+            deliveries: vec![accepted_delivery(
+                "goldbach",
+                "L-acquire-fail",
+                "del-acquire-fail",
+                1,
+                EVEN_CONTENT,
+            )],
+            ..Default::default()
+        };
+        match mode {
+            0 => host.fail_acquire_503 = true,
+            1 => host.acquire_wrong_guard_id = true,
+            2 => host.acquire_inactive = true,
+            _ => unreachable!(),
+        }
+        let state = Arc::new(Mutex::new(host));
+        let (url, _host_stop) = spawn_router(mock_host_router(state.clone())).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = test_config(
+            tmp.path().join(format!("acquire-fail-{mode}.db")),
+            &url,
+            "http://127.0.0.1:1",
+        );
+        let mut rt = AdapterRuntime::open(config.clone()).unwrap();
+        rt.ingest_deliveries_tick(1).await.unwrap();
+        let bridge = MockGatewayBridge::new(
+            SubmitOutcome::OutcomeUnknown,
+            QueryStatusOutcome::Unavailable,
+        );
+        let summary = rt.reconcile_and_dispatch_tick(&bridge, 2).await.unwrap();
+        assert_eq!(summary["sent"], 0, "mode {mode}");
+        assert_eq!(summary["deferred"], 1, "mode {mode}");
+        assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0, "mode {mode}");
+        assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0, "mode {mode}");
+        let sub = rt.adapter.submissions.values().next().unwrap();
+        assert_eq!(sub.status, SubmissionStatus::Pending, "mode {mode}");
+        assert_eq!(sub.attempts, 0, "mode {mode}");
+        assert!(sub.dispatch_guard_id.is_none(), "mode {mode}");
+        assert!(sub.dispatch_guard_phase.is_none(), "mode {mode}");
+        let persisted = Adapter::load(&config.db_path).unwrap();
+        let persisted_sub = persisted.submissions.values().next().unwrap();
+        assert_eq!(
+            persisted_sub.status,
+            SubmissionStatus::Pending,
+            "mode {mode}"
+        );
+        assert_eq!(persisted_sub.attempts, 0, "mode {mode}");
+        assert!(persisted_sub.dispatch_guard_id.is_none(), "mode {mode}");
+        let host = state.lock().unwrap();
+        assert!(host.active_guards.is_empty(), "mode {mode}");
+        assert_eq!(host.guard_releases, 1, "mode {mode}");
+        assert_eq!(
+            host.guard_acquires,
+            if mode == 0 { 0 } else { 1 },
+            "mode {mode}"
+        );
+        assert_eq!(host.invalid_guard_requests, 0, "mode {mode}");
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_acquire_failure_with_release_failure_keeps_guard_until_restart_release_only() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-acquire-kept",
+            "del-acquire-kept",
+            1,
+            EVEN_CONTENT,
+        )],
+        // The Host created the guard but returned a mismatched guard_id, and
+        // every release attempt fails: this is the ambiguous failure window.
+        acquire_wrong_guard_id: true,
+        fail_guard_release: true,
+        ..Default::default()
+    }));
+    let (url, _host_stop) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(
+        tmp.path().join("acquire-kept.db"),
+        &url,
+        "http://127.0.0.1:1",
+    );
+    let mut rt = AdapterRuntime::open(config.clone()).unwrap();
+    rt.ingest_deliveries_tick(1).await.unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Unavailable,
+    );
+
+    let summary = rt.reconcile_and_dispatch_tick(&bridge, 2).await.unwrap();
+    assert_eq!(summary["sent"], 0);
+    assert_eq!(summary["deferred"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0);
+    let persisted = Adapter::load(&config.db_path).unwrap();
+    let sub = persisted.submissions.values().next().unwrap();
+    assert_eq!(sub.status, SubmissionStatus::Dispatching);
+    assert_eq!(
+        sub.dispatch_guard_phase,
+        Some(DispatchGuardPhase::Acquiring)
+    );
+    assert!(sub.dispatch_guard_id.is_some());
+    assert_eq!(sub.attempts, 1);
+    {
+        let host = state.lock().unwrap();
+        assert_eq!(host.guard_acquires, 1);
+        assert_eq!(host.active_guards.len(), 1);
+        assert_eq!(host.guard_releases, 0);
+    }
+    drop(rt);
+
+    // Restart while release still fails: the tick errors out before submitting
+    // and leaves the durable guard/phase untouched.
+    let mut recovered = AdapterRuntime::open(config.clone()).unwrap();
+    assert!(recovered
+        .reconcile_and_dispatch_tick(&bridge, 3)
+        .await
+        .is_err());
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0);
+    let still_persisted = Adapter::load(&config.db_path).unwrap();
+    let sub = still_persisted.submissions.values().next().unwrap();
+    assert_eq!(sub.status, SubmissionStatus::Dispatching);
+    assert_eq!(
+        sub.dispatch_guard_phase,
+        Some(DispatchGuardPhase::Acquiring)
+    );
+    assert!(sub.dispatch_guard_id.is_some());
+    {
+        let host = state.lock().unwrap();
+        assert_eq!(host.active_guards.len(), 1);
+        assert_eq!(host.guard_releases, 0);
+    }
+
+    // Host recovers: the next tick only releases the durable guard and restores
+    // the prior Pending state; it still does not submit in that tick.
+    state.lock().unwrap().fail_guard_release = false;
+    let release_only = recovered
+        .reconcile_and_dispatch_tick(&bridge, 4)
+        .await
+        .unwrap();
+    assert_eq!(release_only["sent"], 0);
+    assert_eq!(release_only["deferred"], 0);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0);
+    let sub = &recovered.adapter.submissions.values().next().unwrap();
+    assert_eq!(sub.status, SubmissionStatus::Pending);
+    assert_eq!(sub.attempts, 0);
+    assert!(sub.dispatch_guard_id.is_none());
+    assert!(sub.dispatch_guard_phase.is_none());
+    let persisted = Adapter::load(&config.db_path).unwrap();
+    let sub = persisted.submissions.values().next().unwrap();
+    assert_eq!(sub.status, SubmissionStatus::Pending);
+    assert_eq!(sub.attempts, 0);
+    assert!(sub.dispatch_guard_id.is_none());
+    let host = state.lock().unwrap();
+    assert!(host.active_guards.is_empty());
+    assert_eq!(host.guard_releases, 1);
+    assert_eq!(host.guard_release_replays, 0);
+}
+
+#[tokio::test]
+async fn mock_guard_endpoint_validates_binding_format_and_tombstones() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-guard-contract",
+            "del-guard-contract",
+            1,
+            EVEN_CONTENT,
+        )],
+        ..Default::default()
+    }));
+    let (url, _host_stop) = spawn_router(mock_host_router(state.clone())).await;
+    let client =
+        ProofMeshHostClient::new(Url::parse(&url).unwrap(), Some(HOST_TOKEN.into())).unwrap();
+    let base = DispatchGuardRequest {
+        guard_id: "not-a-uuid".into(),
+        delivery_id: "del-guard-contract".into(),
+        work_version: 1,
+        lease_epoch: 1,
+        manifest_version: "0.1.0".into(),
+        bench_id: "lean4".into(),
+        kind: "theorem".into(),
+        content_sha256: content_digest(EVEN_CONTENT),
+    };
+
+    let err = client
+        .acquire_dispatch_guard("goldbach", "L-guard-contract", &base)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TransportError::HttpStatus { status: 400, .. }),
+        "{err:?}"
+    );
+    {
+        let host = state.lock().unwrap();
+        assert_eq!(host.guard_acquire_attempts, 1);
+        assert_eq!(host.invalid_guard_requests, 1);
+        assert_eq!(host.guard_acquires, 0);
+        assert!(host.active_guards.is_empty());
+    }
+
+    let guard_id = uuid::Uuid::new_v4().to_string();
+    let request = DispatchGuardRequest {
+        guard_id: guard_id.clone(),
+        ..base
+    };
+    client
+        .acquire_dispatch_guard("goldbach", "L-guard-contract", &request)
+        .await
+        .unwrap();
+    // Releasing the same guard under another work is refused.
+    let wrong = client
+        .release_dispatch_guard("goldbach", "L-other-work", &guard_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(wrong, TransportError::HttpStatus { status: 409, .. }),
+        "{wrong:?}"
+    );
+    {
+        let host = state.lock().unwrap();
+        assert_eq!(host.active_guards.len(), 1);
+        assert_eq!(host.invalid_guard_releases, 1);
+        assert_eq!(host.guard_releases, 0);
+    }
+    client
+        .release_dispatch_guard("goldbach", "L-guard-contract", &guard_id)
+        .await
+        .unwrap();
+    // Repeated release is idempotent through the tombstone.
+    client
+        .release_dispatch_guard("goldbach", "L-guard-contract", &guard_id)
+        .await
+        .unwrap();
+    let host = state.lock().unwrap();
+    assert!(host.active_guards.is_empty());
+    assert_eq!(host.guard_releases, 2);
+    assert_eq!(host.guard_release_replays, 1);
+    assert_eq!(host.guard_release_unknown, 0);
 }

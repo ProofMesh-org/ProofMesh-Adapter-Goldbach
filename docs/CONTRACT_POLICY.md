@@ -11,7 +11,7 @@
 | 环境变量（仅 `PROOFMESH_`/`GOLDBACH_` 前缀） | `src/config.rs` 的 `env::var` / `*_env("NAME")` | `contracts/interface.json` | `python3 tools/contract_dump.py --check` |
 | 出站 HTTP（`/api/*`、`/problems/*`） | `src/http_client.rs`、`src/goldbach_report.rs` 的调用点与 `*_PATH` 常量 | 同上 | 同上 |
 | CLI 子命令、退出码 0/1/2、`preview` stdin 16 KiB 上限（`replay` 为 1 MiB） | `src/main.rs` | 同上 | 同上 |
-| 状态机迁移矩阵（outbox / gateway） | `src/goldbach_outbox.rs` 的两个函数 | `contracts/states.json` | `cargo test --test contract_states` |
+| 状态机迁移矩阵（outbox / gateway / adapter 离线提交状态） | `src/goldbach_outbox.rs` 的两个函数；`src/adapter.rs` 的 `SubmissionStatus` 与 `src/adapter/facts.rs` | `contracts/states.json` | `cargo test --test contract_states` |
 | 本地持久化结构 | `src/cutover_store.rs` | 待补（阶段 2） | — |
 | `status` 输出字段 | `src/runtime.rs` | 待补（阶段 2） | — |
 
@@ -30,6 +30,12 @@ git diff contracts/states.json
 ```
 
 `contracts/*.json` 禁止手改；任何手改都会在下次 `--check` 时被判漂移。
+
+`UPDATE_CONTRACT=1` 只在本地重新生成 `contracts/states.json`；检测到 `CI`/`GITHUB_ACTIONS`
+时生成测试会拒绝写盘并失败，避免 CI 静默改契约。`interface.json` 只派生环境变量名、路由与
+CLI 面，不校验请求/响应 body 字段或状态码语义；`POST /api/internal/proofmesh/distributions`
+的冻结 body 契约由 `tests/cutover_e2e.rs` 的校验型 mock 与请求断言保护（`contract_version`、
+desk/gap/submission_id/run_id/version、`total` 缩放、成员 uid/login/weight 与 `Content-Type`）。
 
 ## 变更分级
 
