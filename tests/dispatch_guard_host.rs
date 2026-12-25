@@ -29,6 +29,7 @@ async fn acquire_and_release_real_host_dispatch_guard() {
         bench_id: env("PM_GUARD_TEST_BENCH_ID"),
         kind: env("PM_GUARD_TEST_KIND"),
         content_sha256: env("PM_GUARD_TEST_CONTENT_SHA256"),
+        evidence_level: Some("l2_merged".into()),
     };
     client
         .acquire_dispatch_guard(&project, &work, &request)

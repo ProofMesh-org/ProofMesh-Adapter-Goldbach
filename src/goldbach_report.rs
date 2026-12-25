@@ -14,7 +14,6 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const DISTRIBUTIONS_PATH: &str = "/api/internal/proofmesh/distributions";
-pub const HEARTBEAT_PATH: &str = "/api/internal/proofmesh/heartbeat";
 /// Contribution unit scale: amounts ship as integers of 1e-6 points.
 pub const UNIT_SCALE: f64 = 1_000_000.;
 /// Version tag of the distributions request/response contract (A1).

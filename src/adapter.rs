@@ -6,7 +6,7 @@
 use crate::goldbach_retry::{classify_http_error, Backoff, ErrorClass};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 mod facts;
 mod store;
@@ -195,6 +195,8 @@ pub struct Submission {
     pub dispatch_prior_attempts: Option<u32>,
     #[serde(default)]
     pub dispatch_prior_next_retry_at_ms: Option<u64>,
+    #[serde(default)]
+    pub dispatch_account: Option<String>,
     pub withdrawn: bool,
     pub superseded_by_version: Option<u64>,
     pub created_at_ms: u64,
@@ -343,6 +345,12 @@ pub enum GatewayFact {
         key: String,
         #[serde(default = "first_attempt")]
         attempt: u32,
+    },
+    StatusRejected {
+        key: String,
+        #[serde(default = "first_attempt")]
+        attempt: u32,
+        reason: String,
     },
     Receipt {
         key: String,
@@ -494,6 +502,64 @@ impl Adapter {
             }
         }
         effects
+    }
+
+    /// Collect all prior official receipt IDs already recorded for `project_id`
+    /// (excluding `exclude_key`) across both in-memory submissions and SQLite
+    /// `reconciled_receipts` / `submissions_archive`.
+    pub fn prior_receipt_ids_for_track(
+        &self,
+        project_id: &str,
+        exclude_key: &str,
+    ) -> Result<BTreeSet<String>, AdapterError> {
+        let mut ids: BTreeSet<String> = self
+            .submissions
+            .values()
+            .filter(|s| s.project_id == project_id && s.key != exclude_key)
+            .filter_map(|s| s.official_receipt.as_ref().map(|r| r.receipt_id.clone()))
+            .collect();
+        let ledger = store::Ledger::open(self.store.as_ref())?;
+        ids.extend(ledger.receipt_ids_for_project(project_id, exclude_key)?);
+        Ok(ids)
+    }
+
+    /// True if the work item (by track, delivery, or work ID) has already
+    /// reached `Reconciled` in memory or in SQLite `reconciled_receipts` /
+    /// `submissions_archive`.
+    pub(crate) fn is_work_reconciled(
+        &self,
+        track_id: &str,
+        delivery_id: Option<&str>,
+        work_id: &str,
+    ) -> Result<bool, AdapterError> {
+        if self.submissions.values().any(|s| {
+            s.status == SubmissionStatus::Reconciled
+                && (s.project_id == track_id
+                    || delivery_id.is_some_and(|did| s.delivery_id == did)
+                    || s.delivery_id == work_id)
+        }) {
+            return Ok(true);
+        }
+        let ledger = store::Ledger::open(self.store.as_ref())?;
+        ledger.is_work_reconciled(track_id, delivery_id, work_id)
+    }
+
+    /// Resolve the original `authorization_version` for `key` across both
+    /// active in-memory submissions and archived SQLite `submissions_archive`.
+    pub(crate) fn submission_authorization_version(
+        &self,
+        key: &str,
+    ) -> Result<Option<u64>, AdapterError> {
+        if let Some(sub) = self.submissions.get(key) {
+            return Ok(Some(sub.authorization_version));
+        }
+        let ledger = store::Ledger::open(self.store.as_ref())?;
+        ledger.submission_authorization_version(key)
+    }
+
+    /// Count of terminal submissions archived out of `checkpoint.data` into SQLite.
+    pub(crate) fn archived_submission_count(&self) -> Result<usize, AdapterError> {
+        store::Ledger::open(self.store.as_ref())?.archived_submission_count()
     }
 
     fn ensure_writer(&self, actor: &Writer) -> Result<(), AdapterError> {
@@ -790,6 +856,7 @@ impl Adapter {
             dispatch_prior_status: None,
             dispatch_prior_attempts: None,
             dispatch_prior_next_retry_at_ms: None,
+            dispatch_account: None,
             withdrawn: false,
             superseded_by_version: None,
             created_at_ms: now_ms,

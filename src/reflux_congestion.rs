@@ -130,9 +130,9 @@ pub fn congestion_record(
         (
             CongestionStage::AwaitingPushback,
             if input.pushback_started {
-                "reconcile-upload"
+                "adapter-reconcile"
             } else {
-                "dispatch-goldbach"
+                "adapter-dispatch"
             },
         )
     } else {
@@ -213,7 +213,7 @@ mod tests {
 
         let s2 = scan_snapshot(&s1, 161., &tasks, 60.);
         assert_eq!(s2.records.len(), 2);
-        assert_eq!(s2.records[0].recommended_action, "dispatch-goldbach");
-        assert_eq!(s2.records[1].recommended_action, "reconcile-upload");
+        assert_eq!(s2.records[0].recommended_action, "adapter-dispatch");
+        assert_eq!(s2.records[1].recommended_action, "adapter-reconcile");
     }
 }

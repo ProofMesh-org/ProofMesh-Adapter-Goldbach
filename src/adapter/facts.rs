@@ -99,7 +99,8 @@ impl Adapter {
         match &fact {
             GatewayFact::OutcomeUnknown { key, attempt }
             | GatewayFact::ConfirmedAbsent { key, attempt, .. }
-            | GatewayFact::StatusNotFound { key, attempt } => {
+            | GatewayFact::StatusNotFound { key, attempt }
+            | GatewayFact::StatusRejected { key, attempt, .. } => {
                 let current = self
                     .submissions
                     .get(key)
@@ -295,6 +296,42 @@ impl Adapter {
                     jitter_sample,
                 )?
             }
+            GatewayFact::StatusRejected { key, reason, .. } => {
+                let status = self
+                    .submissions
+                    .get(&key)
+                    .ok_or_else(|| AdapterError::UnknownSubmission(key.clone()))?
+                    .status;
+                if !matches!(
+                    status,
+                    SubmissionStatus::UncertainAwaitingQuery | SubmissionStatus::Dispatching
+                ) {
+                    return Err(self.invalid_transition(&key));
+                }
+                let mut effect = self.confirm_absent(
+                    key.clone(),
+                    now_ms,
+                    Some(422),
+                    ErrorClass::Terminal,
+                    None,
+                    jitter_sample,
+                )?;
+                let trimmed = reason.trim();
+                if !trimmed.is_empty() {
+                    if let Effect::DeadLettered {
+                        reason: ref mut eff_reason,
+                        ..
+                    } = effect
+                    {
+                        let detail = format!("status_rejected:{trimmed}");
+                        *eff_reason = detail.clone();
+                        if let Some(sub) = self.submissions.get_mut(&key) {
+                            sub.last_error = Some(detail);
+                        }
+                    }
+                }
+                effect
+            }
             GatewayFact::Receipt {
                 key,
                 receipt_id,
@@ -307,6 +344,22 @@ impl Adapter {
                         .any(|c| c.is_control() || c.is_whitespace())
                 {
                     return Err(AdapterError::InvalidInput("invalid official receipt id"));
+                }
+                // Cross-version receipt_id uniqueness across in-memory submissions and
+                // archived SQLite `reconciled_receipts` (immune to git clean / re-clone).
+                if self.submissions.values().any(|s| {
+                    s.key != key
+                        && s.official_receipt
+                            .as_ref()
+                            .is_some_and(|r| r.receipt_id == receipt_id)
+                }) {
+                    return Err(AdapterError::ReceiptConflict(key));
+                }
+                if store::Ledger::open(self.store.as_ref())?
+                    .receipt_id_owner(&receipt_id)?
+                    .is_some_and(|owner_key| owner_key != key)
+                {
+                    return Err(AdapterError::ReceiptConflict(key));
                 }
                 let current = self
                     .submissions

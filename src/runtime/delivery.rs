@@ -84,6 +84,9 @@ impl AdapterRuntime {
         {
             return Ok(None);
         }
+        let previous_receipt_ids = self
+            .adapter
+            .prior_receipt_ids_for_track(&sub.project_id, &sub.key)?;
         let detail = match self
             .host
             .get_delivery(&self.config.project_id, &sub.delivery_id)
@@ -169,12 +172,29 @@ impl AdapterRuntime {
             {
                 return Ok(None);
             }
-            binding = Some((entry.problem.clone(), String::new()));
+            let account = match usage {
+                TargetUse::Submit => self.config.goldbach_account.clone(),
+                TargetUse::Reconcile => sub
+                    .dispatch_account
+                    .clone()
+                    .or_else(|| self.config.goldbach_account.clone()),
+            };
+            let Some(account) = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                return Ok(None);
+            };
+            binding = Some((entry.problem.clone(), account));
         }
         Ok(Some(CheckedTarget {
             generation,
             target: DispatchTarget {
                 binding,
+                allow_claim: false,
+                previous_receipt_ids,
                 submission_key: sub.key.clone(),
                 task_id,
                 delivery_id: sub.delivery_id.clone(),

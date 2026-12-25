@@ -27,6 +27,14 @@ fn require_cli_bridge(config: &RuntimeConfig) -> Result<GoldbachCliBridge, Strin
 
 fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
     let config = RuntimeConfig::from_env().map_err(|e| e.to_string())?;
+    if command == "status" {
+        let summary = AdapterRuntime::status_readonly(&config).map_err(|e| e.to_string())?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -34,13 +42,6 @@ fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
     rt.block_on(async move {
         let mut runtime = AdapterRuntime::open(config).map_err(|e| e.to_string())?;
         match command {
-            "status" => {
-                let summary = runtime.status_summary().map_err(|e| e.to_string())?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-                );
-            }
             "sync" => {
                 let bridge = require_cli_bridge(&runtime.config)?;
                 let out = runtime
@@ -160,7 +161,7 @@ fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
                     "ingest": ingest,
                     "dispatch": dispatch,
                     "settle": settle,
-                    "congestion": congestion,
+                    "congestion": serde_json::to_value(&congestion).map_err(|e| e.to_string())?,
                     "breaker": {
                         "alerts": breaker.alerts,
                         "paused_now": breaker.paused_now,

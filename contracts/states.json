@@ -10,7 +10,8 @@
       "receipt:other": "ok:reconciled:RECONCILED",
       "receipt:same": "ok:reconciled:RECONCILED",
       "recheck_confirmed": "ok:gateway_send_ready:PENDING",
-      "status_not_found": "err:invalid_transition"
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
     },
     "DISPATCHING": {
       "confirmed_absent:retryable": "ok:retry_scheduled:RETRY_SCHEDULED",
@@ -22,7 +23,8 @@
       "receipt:other": "ok:reconciled:RECONCILED",
       "receipt:same": "ok:reconciled:RECONCILED",
       "recheck_confirmed": "err:invalid_transition",
-      "status_not_found": "ok:retry_scheduled:RETRY_SCHEDULED"
+      "status_not_found": "ok:retry_scheduled:RETRY_SCHEDULED",
+      "status_rejected": "ok:dead_lettered:FAILED_TERMINAL"
     },
     "FAILED_TERMINAL": {
       "confirmed_absent:retryable": "err:invalid_transition",
@@ -34,7 +36,8 @@
       "receipt:other": "ok:reconciled:RECONCILED",
       "receipt:same": "ok:reconciled:RECONCILED",
       "recheck_confirmed": "err:invalid_transition",
-      "status_not_found": "err:invalid_transition"
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
     },
     "PAUSED": {
       "confirmed_absent:retryable": "err:invalid_transition",
@@ -46,7 +49,8 @@
       "receipt:other": "ok:reconciled:RECONCILED",
       "receipt:same": "ok:reconciled:RECONCILED",
       "recheck_confirmed": "err:invalid_transition",
-      "status_not_found": "err:invalid_transition"
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
     },
     "PENDING": {
       "confirmed_absent:retryable": "err:invalid_transition",
@@ -58,7 +62,8 @@
       "receipt:other": "ok:reconciled:RECONCILED",
       "receipt:same": "ok:reconciled:RECONCILED",
       "recheck_confirmed": "ok:gateway_send_ready:PENDING",
-      "status_not_found": "err:invalid_transition"
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
     },
     "RECONCILED": {
       "confirmed_absent:retryable": "err:invalid_transition",
@@ -70,7 +75,8 @@
       "receipt:other": "err:receipt_conflict",
       "receipt:same": "ok:reconciled:RECONCILED",
       "recheck_confirmed": "err:invalid_transition",
-      "status_not_found": "err:invalid_transition"
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
     },
     "RETRY_SCHEDULED": {
       "confirmed_absent:retryable": "err:invalid_transition",
@@ -82,7 +88,8 @@
       "receipt:other": "ok:reconciled:RECONCILED",
       "receipt:same": "ok:reconciled:RECONCILED",
       "recheck_confirmed": "err:invalid_transition",
-      "status_not_found": "err:invalid_transition"
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
     },
     "SUPERSEDED": {
       "confirmed_absent:retryable": "err:invalid_transition",
@@ -94,7 +101,8 @@
       "receipt:other": "ok:reconciled:RECONCILED",
       "receipt:same": "ok:reconciled:RECONCILED",
       "recheck_confirmed": "err:invalid_transition",
-      "status_not_found": "err:invalid_transition"
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
     },
     "UNCERTAIN_AWAITING_QUERY": {
       "confirmed_absent:retryable": "err:invalid_transition",
@@ -106,7 +114,8 @@
       "receipt:other": "ok:reconciled:RECONCILED",
       "receipt:same": "ok:reconciled:RECONCILED",
       "recheck_confirmed": "err:invalid_transition",
-      "status_not_found": "ok:retry_scheduled:RETRY_SCHEDULED"
+      "status_not_found": "ok:retry_scheduled:RETRY_SCHEDULED",
+      "status_rejected": "ok:dead_lettered:FAILED_TERMINAL"
     },
     "WITHDRAWN": {
       "confirmed_absent:retryable": "err:invalid_transition",
@@ -118,124 +127,84 @@
       "receipt:other": "ok:reconciled:RECONCILED",
       "receipt:same": "ok:reconciled:RECONCILED",
       "recheck_confirmed": "err:invalid_transition",
-      "status_not_found": "err:invalid_transition"
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
     }
   },
-  "gateway": {
+  "dispatch_guard_phase": {
     "(none)": [
-      "claiming"
+      "acquiring"
     ],
-    "accepted": [
-      "accepted"
+    "acquiring": [
+      "(none)",
+      "sending"
     ],
-    "blocked": [
-      "claiming",
-      "claimed",
-      "rejected",
-      "submitting",
-      "submitted",
-      "checking",
-      "kernel_verified",
-      "blocked"
+    "sending": [
+      "(none)",
+      "unknown"
     ],
-    "checking": [
-      "rejected",
-      "checking",
-      "kernel_verified",
-      "accepted",
-      "expired",
-      "released",
-      "blocked",
-      "error"
-    ],
-    "claimed": [
-      "claimed",
-      "submitting",
-      "expired",
-      "released",
-      "blocked",
-      "error"
-    ],
-    "claiming": [
-      "claiming",
-      "claimed",
-      "blocked",
-      "error"
-    ],
-    "error": [
-      "error"
-    ],
-    "expired": [
-      "claiming",
-      "expired"
-    ],
-    "kernel_verified": [
-      "rejected",
-      "kernel_verified",
-      "accepted",
-      "expired",
-      "released",
-      "blocked",
-      "error"
-    ],
-    "rejected": [
-      "rejected",
-      "submitting",
-      "expired",
-      "released",
-      "blocked",
-      "error"
-    ],
-    "released": [
-      "released"
-    ],
-    "submitted": [
-      "rejected",
-      "submitted",
-      "checking",
-      "kernel_verified",
-      "accepted",
-      "expired",
-      "released",
-      "blocked",
-      "error"
-    ],
-    "submitting": [
-      "rejected",
-      "submitting",
-      "submitted",
-      "checking",
-      "kernel_verified",
-      "accepted",
-      "expired",
-      "released",
-      "blocked",
-      "error"
+    "unknown": [
+      "(none)"
     ]
   },
   "note": "Generated by tests/contract_states.rs; do not hand-edit.",
-  "outbox": {
+  "schema": 2,
+  "submission_status": {
+    "(none)": [
+      "AWAITING_RECHECK"
+    ],
+    "AWAITING_RECHECK": [
+      "PENDING",
+      "RECONCILED",
+      "SUPERSEDED",
+      "WITHDRAWN"
+    ],
     "DISPATCHING": [
-      "REMOTE_ACCEPTED",
-      "FAILED_RETRYABLE",
-      "FAILED_TERMINAL"
+      "FAILED_TERMINAL",
+      "PAUSED",
+      "RECONCILED",
+      "RETRY_SCHEDULED",
+      "SUPERSEDED",
+      "UNCERTAIN_AWAITING_QUERY",
+      "WITHDRAWN"
     ],
-    "FAILED_RETRYABLE": [
-      "DISPATCHING",
-      "REMOTE_ACCEPTED",
-      "FAILED_TERMINAL"
+    "FAILED_TERMINAL": [
+      "RECONCILED"
     ],
-    "FAILED_TERMINAL": [],
+    "PAUSED": [
+      "AWAITING_RECHECK",
+      "RECONCILED",
+      "SUPERSEDED",
+      "WITHDRAWN"
+    ],
     "PENDING": [
       "DISPATCHING",
-      "FAILED_RETRYABLE",
-      "FAILED_TERMINAL"
+      "FAILED_TERMINAL",
+      "RECONCILED",
+      "SUPERSEDED",
+      "WITHDRAWN"
     ],
     "RECONCILED": [],
-    "REMOTE_ACCEPTED": [
+    "RETRY_SCHEDULED": [
+      "DISPATCHING",
       "FAILED_TERMINAL",
+      "RECONCILED",
+      "SUPERSEDED",
+      "WITHDRAWN"
+    ],
+    "SUPERSEDED": [
+      "RECONCILED"
+    ],
+    "UNCERTAIN_AWAITING_QUERY": [
+      "FAILED_TERMINAL",
+      "PAUSED",
+      "RECONCILED",
+      "RETRY_SCHEDULED",
+      "SUPERSEDED",
+      "WITHDRAWN"
+    ],
+    "WITHDRAWN": [
       "RECONCILED"
     ]
-  },
-  "schema": 1
+  }
 }

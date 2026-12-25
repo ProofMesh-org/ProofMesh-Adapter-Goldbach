@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const STAGING_SCHEMA_VERSION: u64 = 2;
 
 /// One captured pass: split weights and attribution frozen at capture / first send.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StagedProblemPass {
     /// Official submission_id (never the local outbox idempotency key).
     pub receipt_key: String,
@@ -54,6 +54,35 @@ pub struct StagedProblemPass {
     /// Stable `uid -> member_id` mapping captured when `frozen_request_body` is first frozen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_uid_members: Option<Vec<(u64, String)>>,
+    /// SQLite optimistic concurrency version (`staged_passes.version`).
+    #[serde(skip)]
+    pub row_version: i64,
+}
+
+impl Default for StagedProblemPass {
+    fn default() -> Self {
+        Self {
+            receipt_key: String::new(),
+            task_id: String::new(),
+            desk: None,
+            ratio_vector: BTreeMap::new(),
+            captured_at: 0.0,
+            confirmed: false,
+            confirmed_points: 0.0,
+            confirmed_verdict: None,
+            confirmed_awards: None,
+            gap: None,
+            run_id: None,
+            version: None,
+            total_points: None,
+            reported: false,
+            report_attempts: 0,
+            report_stuck: false,
+            frozen_request_body: None,
+            frozen_uid_members: None,
+            row_version: 1,
+        }
+    }
 }
 
 impl StagedProblemPass {
@@ -178,6 +207,7 @@ pub fn stage_new_passes(
             report_stuck: false,
             frozen_request_body: None,
             frozen_uid_members: None,
+            row_version: 1,
         });
     }
     out

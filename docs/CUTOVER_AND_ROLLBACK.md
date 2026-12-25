@@ -8,7 +8,7 @@
 
 ## 1. 环境变量映射（历史主仓 `docs/HOST_CONFIG_REFERENCE.md` 15 项变量对齐）
 
-> 下表记录从主仓迁移时的历史变量对照；当前适配器完整环境变量集合（28 项 `PROOFMESH_*` / `GOLDBACH_*`）以 [contracts/interface.json](../contracts/interface.json) 为准。
+> 下表记录从主仓迁移时的历史变量对照；当前适配器完整环境变量集合（全部 `PROOFMESH_*` / `GOLDBACH_*`）以 [contracts/interface.json](../contracts/interface.json) 为准。
 
 | 主仓变量 | 独立适配器映射 | 说明 |
 | --- | --- | --- |
@@ -36,6 +36,8 @@
 - `PROOFMESH_PROJECT_ID` / `PROOFMESH_BENCH_ID` / `PROOFMESH_MANIFEST_VERSION` / `PROOFMESH_WORK_KIND`：映射 `/api/v4/projects/{project}/work` 的 `NewWork` 契约字段。
 - `PROOFMESH_SETTLEMENT_SINK_URL`（可选）：ProofMesh Host 公开积分回流接口完整 URL（允许非根路径，仍强制 HTTPS 或字面回环并禁止凭据/query/fragment，且**必须与 `PROOFMESH_BASE_URL` 同源**，否则配置校验与发送前校验均拒绝；见第 2 节最小缺口说明）。
 - `PROOFMESH_RUST_GOLDBACH_CLI` + `PROOFMESH_RUST_GOLDBACH_STATE_DIR`：必须均为绝对路径，且 CLI 规范化路径不得位于 `state_dir` 内。`sync` / `reconcile` / `dispatch` / `once` / `daemon` 强制要求。
+- `PROOFMESH_GOLDBACH_ACCOUNT`：多研究台模式（`PROOFMESH_GOLDBACH_DESKS` 非默认单台 `goldbach`）必填，用于绑定每题租约账号句柄；设置时禁止为空白。
+- `PROOFMESH_ADAPTER_MAX_LIST_PAGES`：Host 分页列表扫描最大页数上限（默认 `2000`，必须 `>= 1`），超限时 fail-loud 返回截断错误而非静默丢页。
 - `PROOFMESH_GOLDBACH_TASK_GATEWAY`：已退役。只要传入非空值，启动配置解析就显式拒绝，并提示迁移到 v4 delivery。该变量不能触发兼容分支，也不能被静默忽略。
 
 ---
@@ -57,7 +59,7 @@
 | 命令 | 网络 / 外部 CLI | 本地写入 | 远端写入 |
 | --- | --- | --- | --- |
 | `preview` / `replay` | 无（纯离线） | 无 | 无 |
-| `status` | 无（仅校验运行时环境变量） | 打开/初始化 SQLite（高 `epoch` 时接管写入方）及旁路 `.dispatch-lock` | 无 |
+| `status` | 无（仅校验运行时环境变量） | 无（无锁只读查询；DB 未初始化时不创建文件，也不抢 `.dispatch-lock`） | 无 |
 | `ingest` / `congestion` / `breaker` | 只读 `GET`（Host；题目校验时含主站 `GET`） | 写入本地 SQLite（`ingest` 持 `.dispatch-lock`） | 无 |
 | `sync` | 受控 CLI `catalogue-status` + 主站 `GET` + Host `GET`/`POST` | 更新本地 SQLite 目录缓存与同步检查点 | `POST /api/v4/projects/{project}/work` |
 | `reconcile` / `dispatch`（同一实现） | Host `GET`/`POST` + 受控 CLI `status`/`submit` + 主站 `GET` | 写入本地 SQLite（持 `.dispatch-lock`）及按模式暂存每题 checkout 文件 | Host `POST .../dispatch-guard` & `.../release` + CLI `submit` |
@@ -66,6 +68,7 @@
 
 ### 已存在的 ProofMesh Host 契约（零主库直连）
 - `GET /api/v4/projects/{project}`：检查项目存在性与可见性。
+- `GET /api/v4/projects/{project}/roster`：拉取项目成员 GitHub 绑定名册并缓存至本地 SQLite `cluster_roster`（空响应或网络错误不覆盖已有缓存）。
 - `GET /api/v4/projects/{project}/work?limit=50&after=...`：分页列出已有工单，保障导入幂等与拥塞/熔断扫描。
 - `POST /api/v4/projects/{project}/work`：按 `pm_domain::projects::NewWork` 契约创建经 `public_gap()` 规范化校验的 Goldbach 证明工单。
 - `GET /api/v4/projects/{project}/deliveries?limit=50&after=...` 返回包含旧版本的列表。只有项目一致、`is_current=true`、已复核接受的交付才可作为新候选。
@@ -77,7 +80,7 @@
 
 ### 外部 Goldbach 主站与受控 CLI 契约（严格对齐上游）
 - `GET /api/task?lemma=<gap_id>`（默认 `goldbach` 题桌）与 `GET /problems/{slug}/api/task?lemma=<gap_id>`（非默认题桌）：公开题目详情读取（尊重 `429 Retry-After`，1 MiB 流式响应上限，禁止重定向；仅在显式设置 `GOLDBACH_TOKEN` 时附带 Bearer）。
-- `POST /api/internal/proofmesh/distributions`：携带 `X-PM-Uid`、`X-PM-Time`、`X-PM-Signature`（`POST\n/api/internal/proofmesh/distributions\n{time}\n{body}` 的 HMAC-SHA256），正文按 `contract_version=1` 与 `UNIT_SCALE=1_000_000` 冻结后先落 SQLite 再发送（请求与响应各 64 KiB 上限，禁止重定向，不自动重试 POST）。注：`src/goldbach_report.rs` 中的 `HEARTBEAT_PATH` 目前仅声明未调用（`contracts/interface.json` 标记 `declared_only: true`）。
+- `POST /api/internal/proofmesh/distributions`：携带 `X-PM-Uid`、`X-PM-Time`、`X-PM-Signature`（`POST\n/api/internal/proofmesh/distributions\n{time}\n{body}` 的 HMAC-SHA256），正文按 `contract_version=1` 与 `UNIT_SCALE=1_000_000` 冻结后先落 SQLite 再发送（请求与响应各 64 KiB 上限，禁止重定向，不自动重试 POST）。（原未调用常量 `HEARTBEAT_PATH` 已删除，`tools/contract_dump.py --check` 对 `declared_only: true` 死常量 fail-closed。）
 - 受控 `goldbach` CLI：子进程清空环境后仅保留 `GOLDBACH_SITE` 与代理/TLS 白名单变量（大小写 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`、`SSL_CERT_FILE` / `SSL_CERT_DIR`），stdin 关闭并在独立进程组内限时执行，stderr 上限 64 KiB：
   - `catalogue-status --problem <slug>`：在 CLI 可执行文件父目录运行，超时 120s，stdout 上限 16 MiB；
   - `status --json`（超时 30s）、`submit --model <m> --harness <h>`（超时 300s）：均在 `$PROOFMESH_RUST_GOLDBACH_STATE_DIR/<题号>` 运行，stdout 上限 1 MiB。

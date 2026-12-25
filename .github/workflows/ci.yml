@@ -20,3 +20,5 @@ jobs:
       - run: cargo test --locked
       - name: interface contract drift
         run: python3 tools/contract_dump.py --check
+      - name: rust LOC ratchet
+        run: python3 scripts/check_loc_ratchet.py
