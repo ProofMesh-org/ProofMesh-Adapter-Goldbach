@@ -144,11 +144,14 @@ pm-goldbach-adapter sync
 pm-goldbach-adapter ingest
 pm-goldbach-adapter reconcile   # 先对账所有 Dispatching / UncertainAwaitingQuery，再派发
 pm-goldbach-adapter dispatch    # 与 reconcile 同一实现
+pm-goldbach-adapter approve-roster <desk>:<receipt_key> <member_id>:<uid> ...  # 仅冻结经核准的历史均分名册
 pm-goldbach-adapter settle [--recheck <desk>:<receipt_key>]
 pm-goldbach-adapter congestion
 pm-goldbach-adapter breaker
 pm-goldbach-adapter once
 pm-goldbach-adapter daemon      # 支持 SIGINT / SIGTERM 优雅停机
 ```
+
+当 `status` 的 `pending_roster_approvals` 大于零时，先按[空份额回执补录](docs/CUTOVER_AND_ROLLBACK.md#空份额回执补录)核实捕获时的成员。普通结算和 `--recheck` 均不会自行把后来加入的成员计入历史收益。
 
 完整子命令、退出码和环境变量以 `contracts/interface.json` 为准（从源码生成）；环境变量映射、公开 HTTP API 契约、停服切流与回滚步骤见 [docs/CUTOVER_AND_ROLLBACK.md](docs/CUTOVER_AND_ROLLBACK.md)。

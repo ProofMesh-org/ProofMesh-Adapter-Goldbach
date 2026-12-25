@@ -4,12 +4,9 @@
 use super::{work_track_id, AdapterRuntime, DispatchLock, RuntimeError, MAX_REPORT_ATTEMPTS};
 use crate::adapter::SubmissionStatus;
 use crate::cutover_store::StoreError;
-use crate::goldbach_report::{
-    apply_report_result, build_distribution_payload, ApplyOutcome, BatchIdentity, ReportOutcome,
-    Roster,
-};
-use crate::http_client::TransportError;
-use crate::problem_pass::uid_members_for_body;
+use crate::goldbach_report::{apply_report_result, ApplyOutcome, ReportOutcome, Roster};
+use crate::http_client::{TransportError, MAX_REPORT_REQUEST_BYTES};
+use crate::problem_pass::{equal_shares, uid_members_for_body};
 use crate::reflux_congestion::{self, CongestionSnapshot, TaskCongestionInput};
 use crate::task_breaker::{self, BreakerPassOutcome, TaskFailureFacts};
 use serde_json::{json, Value};
@@ -35,6 +32,84 @@ impl AdapterRuntime {
             }
         }
         Ok(self.store.load_roster()?)
+    }
+
+    /// Approve one historical equal split. Only explicitly named bindings count.
+    /// Never use later balances or cached bindings, and never POST from this command.
+    pub async fn approve_roster(
+        &self,
+        desk: &str,
+        receipt: &str,
+        members: &[(String, u64)],
+        now: f64,
+    ) -> Result<(), RuntimeError> {
+        let _lock =
+            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
+        if Adapter::load(&self.config.db_path)?.writer != self.writer {
+            return Err(RuntimeError::Adapter(AdapterError::Fenced));
+        }
+        if members.is_empty() {
+            return Err(StoreError::Query("historical roster is empty".into()).into());
+        }
+        let pass = self
+            .store
+            .load_staged_pass(desk, receipt)?
+            .ok_or_else(|| StoreError::NotFound("staged pass".into()))?;
+        if !pass.needs_roster_approval() {
+            return Err(StoreError::Conflict("pass is not awaiting roster approval".into()).into());
+        }
+
+        let mut live = self
+            .host
+            .get_project_roster(&self.config.project_id)
+            .await?;
+        let mut approved = Roster::new();
+        let mut uids = BTreeSet::new();
+        for (member, uid) in members {
+            let binding = live
+                .remove(member)
+                .filter(|(actual, _)| actual == uid && uids.insert(*uid))
+                .ok_or_else(|| {
+                    StoreError::Conflict("duplicate or unmatched roster binding".into())
+                })?;
+            approved.insert(member.clone(), binding);
+        }
+        if live.values().any(|(uid, _)| uids.contains(uid)) {
+            return Err(StoreError::Conflict("ambiguous roster UID".into()).into());
+        }
+
+        self.store
+            .update_staged_pass(desk, receipt, pass.row_version, now, |item| {
+                if item.desk.as_deref() != Some(desk)
+                    || item.receipt_key != receipt
+                    || !item.needs_roster_approval()
+                {
+                    return Err(StoreError::Conflict("pass changed before approval".into()));
+                }
+                item.ratio_vector = equal_shares(&approved);
+                let payload = item
+                    .distribution_payload(&approved)
+                    .filter(|p| {
+                        item.reportable()
+                            && p.run_id > 0
+                            && p.version > 0
+                            && p.members.len() == approved.len()
+                    })
+                    .ok_or_else(|| {
+                        StoreError::Query("incomplete or invalid distribution".into())
+                    })?;
+                let body = serde_json::to_string(&payload)?;
+                if body.len() > MAX_REPORT_REQUEST_BYTES {
+                    return Err(StoreError::Query("distribution too large".into()));
+                }
+                let mapping = uid_members_for_body(&body, &approved)
+                    .ok_or_else(|| StoreError::Conflict("missing approved UID".into()))?;
+                item.frozen_request_body = Some(body);
+                item.frozen_uid_members = Some(mapping);
+                Ok(())
+            })?
+            .ok_or_else(|| StoreError::NotFound("staged pass".into()))?;
+        Ok(())
     }
 
     /// Report staged passes to `/api/internal/proofmesh/distributions` with
@@ -72,6 +147,7 @@ impl AdapterRuntime {
         let mut errors = 0usize;
         let mut unreportable_passes = 0usize;
         let mut missing_roster_skips = 0usize;
+        let mut pending_roster_approvals = 0usize;
         let mut rate_limited = false;
 
         for pass in passes {
@@ -79,6 +155,12 @@ impl AdapterRuntime {
                 continue;
             };
             let explicit_recheck = recheck_set.contains(&(desk, pass.receipt_key.as_str()));
+            if pass.needs_roster_approval() {
+                pending_roster_approvals += 1;
+                missing_roster_skips += 1;
+                unreportable_passes += 1;
+                continue;
+            }
             if !explicit_recheck && !pass.reportable() {
                 if !pass.confirmed && !pass.reported && !pass.report_stuck {
                     unreportable_passes += 1;
@@ -105,27 +187,9 @@ impl AdapterRuntime {
             let body = if let Some(frozen) = pass.frozen_request_body.clone() {
                 frozen
             } else {
-                let (Some(gap), Some(run_id), Some(version), Some(total_points)) = (
-                    pass.gap.clone(),
-                    pass.run_id,
-                    pass.version,
-                    pass.total_points,
-                ) else {
+                let Some(payload) = pass.distribution_payload(&roster) else {
                     continue;
                 };
-                let identity = BatchIdentity {
-                    desk: desk.to_string(),
-                    gap,
-                    submission_id: pass.receipt_key.clone(),
-                    run_id,
-                    version,
-                };
-                let payload = build_distribution_payload(
-                    &identity,
-                    total_points,
-                    &pass.ratio_vector,
-                    &roster,
-                );
                 if payload.members.is_empty() {
                     missing_roster_skips += 1;
                     continue;
@@ -253,6 +317,7 @@ impl AdapterRuntime {
             "rate_limited": rate_limited,
             "unreportable_passes": unreportable_passes,
             "missing_roster_skips": missing_roster_skips,
+            "pending_roster_approvals": pending_roster_approvals,
             "host_events_pushed": pushed,
             "host_push_errors": push_errors
         }))

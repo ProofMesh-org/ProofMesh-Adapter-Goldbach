@@ -19,7 +19,7 @@ use crate::http_client::{
     DispatchGuardRequest, DispatchTarget, GatewayBridge, GoldbachSiteClient, ProofMeshHostClient,
     QueryStatusOutcome, SubmitOutcome, TransportError,
 };
-use crate::problem_pass::{ratio_vector, StagedProblemPass};
+use crate::problem_pass::{equal_shares, ratio_vector, StagedProblemPass};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1150,13 +1150,9 @@ impl AdapterRuntime {
         now: f64,
     ) -> Result<(), RuntimeError> {
         let balances = self.store.member_balances()?;
-        let roster = self.store.load_roster()?;
         let mut ratios = ratio_vector(&balances);
-        if ratios.is_empty() && !roster.is_empty() {
-            let equal = 1.0 / roster.len() as f64;
-            for member_id in roster.keys() {
-                ratios.insert(member_id.clone(), equal);
-            }
+        if ratios.is_empty() {
+            ratios = equal_shares(&self.store.load_roster()?);
         }
         let pass = StagedProblemPass {
             receipt_key: receipt_key.to_string(),
@@ -1170,20 +1166,11 @@ impl AdapterRuntime {
             ),
             ratio_vector: ratios,
             captured_at: now,
-            confirmed: false,
-            confirmed_points: 0.,
-            confirmed_verdict: None,
-            confirmed_awards: None,
             gap: Some(target.task_id.clone()),
             run_id,
             version,
             total_points,
-            reported: false,
-            report_attempts: 0,
-            report_stuck: false,
-            frozen_request_body: None,
-            frozen_uid_members: None,
-            row_version: 1,
+            ..Default::default()
         };
         let (desk, data_json) = CutoverStore::prepare_staged_pass_row(&pass)?;
         let desk = desk.to_string();
@@ -1227,6 +1214,8 @@ impl AdapterRuntime {
                 "sync_checkpoint": sync,
                 "roster_members": 0,
                 "staged_passes": 0,
+                "pending_roster_approvals": 0,
+                "pending_roster_batches": [],
                 "unreportable_passes": 0,
                 "ledger_events": 0,
                 "unpushed_ledger_events": 0,
@@ -1248,6 +1237,11 @@ impl AdapterRuntime {
         let sync = store.load_sync_checkpoint(Source::Host)?;
         let roster = store.load_roster()?;
         let passes = store.list_staged_passes()?;
+        let pending_roster_batches: Vec<_> = passes
+            .iter()
+            .filter(|p| p.needs_roster_approval())
+            .map(|p| json!({"desk": p.desk, "receipt_key": p.receipt_key, "captured_at": p.captured_at}))
+            .collect();
         let unreportable_passes = passes
             .iter()
             .filter(|p| !p.confirmed && !p.reported && !p.report_stuck && !p.reportable())
@@ -1270,6 +1264,8 @@ impl AdapterRuntime {
             "sync_checkpoint": sync,
             "roster_members": roster.len(),
             "staged_passes": passes.len(),
+            "pending_roster_approvals": pending_roster_batches.len(),
+            "pending_roster_batches": pending_roster_batches,
             "unreportable_passes": unreportable_passes,
             "ledger_events": events.len(),
             "unpushed_ledger_events": unpushed,

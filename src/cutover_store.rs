@@ -546,26 +546,26 @@ impl CutoverStore {
         desk: &str,
         receipt_key: &str,
     ) -> Result<Option<StagedProblemPass>, StoreError> {
-        let db = self.connect()?;
-        if self.read_only && !table_exists(&db, "staged_passes")? {
+        self.read_staged_pass(&self.connect()?, desk, receipt_key)
+    }
+
+    fn read_staged_pass(
+        &self,
+        db: &Connection,
+        desk: &str,
+        receipt_key: &str,
+    ) -> Result<Option<StagedProblemPass>, StoreError> {
+        if self.read_only && !table_exists(db, "staged_passes")? {
             return Ok(None);
         }
-        let has_version = !self.read_only || column_exists(&db, "staged_passes", "version")?;
-        let row: Option<(String, i64)> = if has_version {
-            db.query_row(
-                "SELECT data_json, version FROM staged_passes WHERE desk=?1 AND receipt_key=?2",
-                params![desk, receipt_key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
+        let sql = if self.read_only && !column_exists(db, "staged_passes", "version")? {
+            "SELECT data_json, 1 FROM staged_passes WHERE desk=?1 AND receipt_key=?2"
         } else {
-            db.query_row(
-                "SELECT data_json FROM staged_passes WHERE desk=?1 AND receipt_key=?2",
-                params![desk, receipt_key],
-                |r| Ok((r.get(0)?, 1)),
-            )
-            .optional()?
+            "SELECT data_json, version FROM staged_passes WHERE desk=?1 AND receipt_key=?2"
         };
+        let row: Option<(String, i64)> = db
+            .query_row(sql, [desk, receipt_key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
         row.map(|(raw, version)| {
             let mut item: StagedProblemPass = serde_json::from_str(&raw)?;
             item.row_version = version;
@@ -686,10 +686,7 @@ impl CutoverStore {
         Ok(true)
     }
 
-    /// Persist transport state (`reported`, `report_attempts`, `report_stuck`,
-    /// `frozen_request_body`, `frozen_uid_members`) scoped strictly by `(desk, receipt_key)`
-    /// with optimistic concurrency CAS on `staged_passes.version`, preserving any
-    /// already-confirmed settlement fields.
+    /// Update transport counters without replacing a frozen request or settlement.
     #[allow(clippy::too_many_arguments)]
     pub fn update_pass_transport(
         &self,
@@ -703,37 +700,40 @@ impl CutoverStore {
         frozen_uid_members: Option<&[(u64, String)]>,
         now: f64,
     ) -> Result<Option<i64>, StoreError> {
+        self.update_staged_pass(desk, receipt_key, expected_version, now, |item| {
+            item.reported = reported;
+            item.report_attempts = attempts;
+            item.report_stuck = stuck;
+            if item.frozen_request_body.is_none() {
+                item.frozen_request_body = frozen_body.map(str::to_owned);
+            }
+            if item.frozen_uid_members.is_none() {
+                item.frozen_uid_members = frozen_uid_members.map(<[_]>::to_vec);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn update_staged_pass(
+        &self,
+        desk: &str,
+        receipt_key: &str,
+        expected_version: i64,
+        now: f64,
+        edit: impl FnOnce(&mut StagedProblemPass) -> Result<(), StoreError>,
+    ) -> Result<Option<i64>, StoreError> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT data_json, version FROM staged_passes WHERE desk=?1 AND receipt_key=?2",
-                params![desk, receipt_key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((raw, current_version)) = row else {
+        let Some(mut item) = self.read_staged_pass(&tx, desk, receipt_key)? else {
             return Ok(None);
         };
+        let current_version = item.row_version;
         if current_version != expected_version {
             return Err(StoreError::Conflict(format!(
                 "staged pass ({desk}, {receipt_key}) version mismatch: expected {expected_version}, found {current_version}"
             )));
         }
-        let mut item: StagedProblemPass = serde_json::from_str(&raw)?;
-        item.reported = reported;
-        item.report_attempts = attempts;
-        item.report_stuck = stuck;
-        if let Some(body) = frozen_body {
-            if item.frozen_request_body.is_none() {
-                item.frozen_request_body = Some(body.to_string());
-            }
-        }
-        if let Some(mapping) = frozen_uid_members {
-            if item.frozen_uid_members.is_none() {
-                item.frozen_uid_members = Some(mapping.to_vec());
-            }
-        }
+        edit(&mut item)?;
         let updated = serde_json::to_string(&item)?;
         let next_version = current_version
             .checked_add(1)
