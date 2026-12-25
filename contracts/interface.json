@@ -60,6 +60,9 @@
     "PROOFMESH_ADAPTER_DB_PATH": [
       "src/config.rs"
     ],
+    "PROOFMESH_ADAPTER_MAX_LIST_PAGES": [
+      "src/config.rs"
+    ],
     "PROOFMESH_BASE_URL": [
       "src/config.rs"
     ],
@@ -73,6 +76,12 @@
       "src/config.rs"
     ],
     "PROOFMESH_BREAKER_LEASE_THRESHOLD": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_GOLDBACH_ACCOUNT": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_GOLDBACH_ALLOW_UNGUARDED_TASK_GATEWAY": [
       "src/config.rs"
     ],
     "PROOFMESH_GOLDBACH_DESK": [

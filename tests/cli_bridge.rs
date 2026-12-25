@@ -15,7 +15,7 @@ use pm_goldbach_adapter::http_client::{
 use pm_goldbach_adapter::problem_pass::StagedProblemPass;
 use reqwest::Url;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,8 @@ fn write_fake_cli(dir: &Path, name: &str, body: &str) -> PathBuf {
 fn make_target(task_id: &str, content: &str, source_sha256: &str) -> DispatchTarget {
     DispatchTarget {
         binding: None,
+        allow_claim: false,
+        previous_receipt_ids: BTreeSet::new(),
         submission_key: format!("submit:del-1:{task_id}"),
         task_id: task_id.to_string(),
         delivery_id: "del-1".to_string(),
@@ -108,8 +110,16 @@ async fn cli_bridge_blocks_path_traversal_symlink_escape_and_cli_inside_state_di
         QueryStatusOutcome::Unavailable
     );
 
-    // Missing (unmounted) checkout dir MUST return Unavailable on query_status (never NotFound).
+    // Missing (unmounted) checkout dir MUST return Unavailable on query_status (never NotFound),
+    // and retryable 503 on submit for a valid gap ID (unlike 400 for traversal/symlink).
     let missing_target = make_target("L-unmounted-gap", content, &sha);
+    assert!(matches!(
+        bridge.submit(&missing_target).await,
+        SubmitOutcome::ConfirmedAbsent {
+            http_status: 503,
+            retry_after_ms: Some(30_000),
+        }
+    ));
     assert_eq!(
         bridge.query_status(&missing_target).await,
         QueryStatusOutcome::Unavailable
@@ -173,6 +183,8 @@ case "$1" in
       working) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"working","submission_id":null}}' ;;
       checking) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"checking","submission_id":"sub-1","verdict":null}}' ;;
       rejected) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"done","submission_id":"sub-1","verdict":"REJECTED"}}' ;;
+      not_found_claimed) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"claimed","submission_id":null}}' ;;
+      not_found_expired) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"expired","submission_id":"sub-1"}}' ;;
       accepted) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"done","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","version":2,"run_id":11,"points":5.0}}' ;;
     esac
     ;;
@@ -284,10 +296,19 @@ esac
     }
 
     fs::write(&mode_file, "rejected").unwrap();
-    assert_eq!(
+    assert!(matches!(
         bridge.query_status(&target).await,
-        QueryStatusOutcome::Unavailable
-    );
+        QueryStatusOutcome::Rejected { ref reason } if reason == "REJECTED"
+    ));
+
+    for not_found_mode in ["not_found_claimed", "not_found_expired"] {
+        fs::write(&mode_file, not_found_mode).unwrap();
+        assert_eq!(
+            bridge.query_status(&target).await,
+            QueryStatusOutcome::NotFound,
+            "{not_found_mode}"
+        );
+    }
 
     fs::write(&mode_file, "accepted").unwrap();
     let found = bridge.query_status(&target).await;
@@ -443,6 +464,7 @@ esac"#,
     let body = "theorem Conjectures.Erdos.Test : True := by trivial";
     let mut target = make_target("L-erdos-test", body, &sha256_hex(body.as_bytes()));
     target.binding = Some(("erdos".into(), "team".into()));
+    target.allow_claim = true;
     assert_eq!(bridge.submit(&target).await, SubmitOutcome::OutcomeUnknown);
     assert!(matches!(
         bridge.query_status(&target).await,
@@ -667,4 +689,182 @@ async fn read_catalogue_enforces_strict_desk_matching() {
             "{good}"
         );
     }
+}
+
+#[tokio::test]
+async fn query_status_blocks_stale_prior_receipts_mutated_head_empty_handle_and_git_symlink() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let repo = state.join("L-erdos-stale");
+    fs::create_dir_all(repo.join("lean/Conjectures/Erdos")).unwrap();
+    run_git_checked(&repo, &["init", "-q"]);
+    let rel = "lean/Conjectures/Erdos/Stale.lean";
+    let v1 = "theorem Conjectures.Erdos.Stale : True := by sorry\n";
+    fs::write(repo.join(rel), v1).unwrap();
+    run_git_checked(&repo, &["add", rel]);
+    run_git_checked(&repo, &["commit", "-m", "seed v1"]);
+    fs::write(
+        repo.join(".git/goldbach-lease.json"),
+        r#"{"problem":"erdos","handle":"team","gap":{"id":"L-erdos-stale","file":"lean/Conjectures/Erdos/Stale.lean"}}"#,
+    )
+    .unwrap();
+
+    let status_file = temp.path().join("status.json");
+    let cli = write_fake_cli(
+        temp.path(),
+        "goldbach-stale",
+        &format!(
+            r#"
+case "$1" in
+submit)
+    echo '{{"submitted":true,"gap":"L-erdos-stale","submission_id":"sub-v2"}}'
+    ;;
+status)
+    cat "{}"
+    ;;
+esac"#,
+            status_file.display()
+        ),
+    );
+    let bridge =
+        GoldbachCliBridge::new(cli, state.clone(), Url::parse("https://www.goldbach.tech").unwrap())
+            .unwrap();
+
+    let v2 = "theorem Conjectures.Erdos.Stale : True := by trivial\n";
+    let mut target = make_target("L-erdos-stale", v2, &sha256_hex(v2.as_bytes()));
+    target.merge_version = 2;
+    target.binding = Some(("erdos".into(), "team".into()));
+    target.previous_receipt_ids.insert("sub-v1".into());
+
+    // Empty account must never bypass matches_lease.
+    let mut empty_acct = target.clone();
+    empty_acct.binding = Some(("erdos".into(), String::new()));
+    assert!(matches!(
+        bridge.submit(&empty_acct).await,
+        SubmitOutcome::ConfirmedAbsent {
+            http_status: 409,
+            ..
+        }
+    ));
+    assert_eq!(
+        bridge.query_status(&empty_acct).await,
+        QueryStatusOutcome::Unavailable
+    );
+
+    // Submit v2 records `.git/pm-dispatch-attempt.json` with registration_id="sub-v2".
+    assert_eq!(bridge.submit(&target).await, SubmitOutcome::OutcomeUnknown);
+    assert!(repo.join(".git/pm-dispatch-attempt.json").is_file());
+
+    // Stale v1 receipt (accepted, rejected, OR released) MUST remain Unavailable!
+    for stale_payload in [
+        r#"{"submission_id":"sub-v1","gap":"L-erdos-stale","state":"accepted"}"#,
+        r#"{"submission_id":"sub-v1","gap":"L-erdos-stale","state":"done","verdict":"REJECTED"}"#,
+        r#"{"submission_id":"sub-v1","gap":"L-erdos-stale","state":"released"}"#,
+        r#"{"submission_id":"sub-other","gap":"L-erdos-stale","state":"accepted"}"#,
+    ] {
+        fs::write(&status_file, stale_payload).unwrap();
+        assert_eq!(
+            bridge.query_status(&target).await,
+            QueryStatusOutcome::Unavailable,
+            "stale payload must not match: {stale_payload}"
+        );
+    }
+
+    // Matching registration_id with intact Git HEAD succeeds.
+    fs::write(
+        &status_file,
+        r#"{"submission_id":"sub-v2","gap":"L-erdos-stale","handle":"team","state":"accepted"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        bridge.query_status(&target).await,
+        QueryStatusOutcome::Found { ref receipt_id, .. } if receipt_id == "sub-v2"
+    ));
+
+    // Mutating Git HEAD invalidates the local attempt fallback.
+    fs::write(repo.join("unrelated.txt"), "bump\n").unwrap();
+    run_git_checked(&repo, &["add", "unrelated.txt"]);
+    run_git_checked(&repo, &["commit", "-m", "mutate head"]);
+    assert_eq!(
+        bridge.query_status(&target).await,
+        QueryStatusOutcome::Unavailable
+    );
+
+    // `.git` symlink is rejected fail-closed.
+    let outside_git = temp.path().join("outside-git");
+    fs::create_dir_all(&outside_git).unwrap();
+    let sym_repo = state.join("L-erdos-symgit");
+    fs::create_dir_all(&sym_repo).unwrap();
+    symlink(&outside_git, sym_repo.join(".git")).unwrap();
+    let mut sym_target = make_target("L-erdos-symgit", v2, &sha256_hex(v2.as_bytes()));
+    sym_target.binding = Some(("erdos".into(), "team".into()));
+    assert!(matches!(
+        bridge.submit(&sym_target).await,
+        SubmitOutcome::ConfirmedAbsent {
+            http_status: 409,
+            ..
+        }
+    ));
+    assert_eq!(
+        bridge.query_status(&sym_target).await,
+        QueryStatusOutcome::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn default_v4_leased_checkout_stages_clean_stub_without_invoking_claim() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let repo = state.join("L-v4-stub");
+    fs::create_dir_all(repo.join("lean/Goldbach")).unwrap();
+    run_git_checked(&repo, &["init", "-q"]);
+    let rel = "lean/Goldbach/V4Stub.lean";
+    fs::write(repo.join(rel), "theorem V4Stub : True := by sorry\n").unwrap();
+    run_git_checked(&repo, &["add", rel]);
+    run_git_checked(&repo, &["commit", "-m", "seed stub"]);
+    fs::write(
+        repo.join(".git/goldbach-lease.json"),
+        r#"{"problem":"goldbach","handle":"team","gap":{"id":"L-v4-stub","file":"lean/Goldbach/V4Stub.lean"}}"#,
+    )
+    .unwrap();
+
+    let cli = write_fake_cli(
+        temp.path(),
+        "goldbach-v4-noclaim",
+        r#"
+case "$1" in
+claim)
+    echo "claim must not be called in v4 mode" >&2
+    exit 99
+    ;;
+submit)
+    test -z "$(git status --porcelain -- lean/Goldbach/V4Stub.lean)"
+    echo '{"submitted":true,"gap":"L-v4-stub","submission_id":"sub-v4-1","verdict":"ACCEPTED"}'
+    ;;
+esac"#,
+    );
+    let bridge =
+        GoldbachCliBridge::new(cli, state, Url::parse("https://www.goldbach.tech").unwrap())
+            .unwrap();
+    let proof = "theorem V4Stub : True := by trivial\n";
+    let target = make_target("L-v4-stub", proof, &sha256_hex(proof.as_bytes()));
+    assert!(!target.allow_claim);
+    assert!(matches!(
+        bridge.submit(&target).await,
+        SubmitOutcome::Accepted { ref receipt_id, .. } if receipt_id == "sub-v4-1"
+    ));
+    assert_eq!(fs::read_to_string(repo.join(rel)).unwrap(), proof);
+
+    // Dirty uncommitted edit still fails closed with 409.
+    fs::write(repo.join(rel), "theorem V4Stub : True := by -- dirty\n  sorry\n").unwrap();
+    let v3 = "theorem V4Stub : True := True.intro\n";
+    let mut dirty_target = make_target("L-v4-stub", v3, &sha256_hex(v3.as_bytes()));
+    dirty_target.merge_version = 3;
+    assert!(matches!(
+        bridge.submit(&dirty_target).await,
+        SubmitOutcome::ConfirmedAbsent {
+            http_status: 409,
+            ..
+        }
+    ));
 }

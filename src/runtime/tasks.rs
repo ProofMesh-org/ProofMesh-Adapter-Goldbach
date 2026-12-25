@@ -31,12 +31,7 @@ impl AdapterRuntime {
                 continue;
             }
             let delivery = format!("merged:{}:{id}", gap.problem);
-            if self
-                .adapter
-                .submissions
-                .values()
-                .any(|s| s.delivery_id == delivery && s.status == SubmissionStatus::Reconciled)
-            {
+            if self.adapter.is_delivery_reconciled(&delivery)? {
                 continue;
             }
             let detail = self.task_detail(&delivery).await?;
@@ -98,8 +93,11 @@ impl AdapterRuntime {
         let Some(detail) = Detail::parse(id, &raw) else {
             return Ok(false);
         };
-        let imports = |v: &Value| {
-            serde_json::from_value::<std::collections::BTreeSet<String>>(v.clone()).ok()
+        let imports = |v: &Value| match v {
+            Value::Null => Some(std::collections::BTreeSet::new()),
+            other => {
+                serde_json::from_value::<std::collections::BTreeSet<String>>(other.clone()).ok()
+            }
         };
         let (Some(mut host), Some(mut upstream)) =
             (imports(&task["imports"]), imports(&raw["imports"]))

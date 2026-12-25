@@ -18,6 +18,8 @@ impl AdapterRuntime {
         bridge: &dyn GatewayBridge,
         now: f64,
     ) -> Result<Value, RuntimeError> {
+        let _lock = super::DispatchLock::acquire(&self.config.db_path)
+            .map_err(|_| RuntimeError::DispatchLock)?;
         let checkpoint = self.store.load_sync_checkpoint(Source::Host)?;
         let decision = checkpoint.progress.due(
             now,
@@ -474,7 +476,9 @@ impl AdapterRuntime {
     async fn fetch_all_host_work_ids(&self) -> Result<BTreeSet<String>, RuntimeError> {
         let mut ids = BTreeSet::new();
         let mut after: Option<String> = None;
-        for _ in 0..200 {
+        let max_pages = self.config.max_list_pages.max(1);
+        let mut truncated = true;
+        for _ in 0..max_pages {
             let page = self
                 .host
                 .list_work(&self.config.project_id, after.as_deref(), 50)
@@ -486,6 +490,7 @@ impl AdapterRuntime {
                 .cloned()
                 .unwrap_or_default();
             if items.is_empty() {
+                truncated = false;
                 break;
             }
             let mut last_id = None;
@@ -495,11 +500,27 @@ impl AdapterRuntime {
                     last_id = Some(id.to_string());
                 }
             }
-            let next_after = page["next_after"].as_str().map(str::to_string).or(last_id);
-            if items.len() < 50 || next_after == after {
+            let has_next_cursor = page["next_after"].as_str().is_some_and(|c| !c.is_empty());
+            let next_after = page["next_after"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .or(last_id);
+            if !has_next_cursor || next_after == after {
+                truncated = false;
                 break;
             }
             after = next_after;
+        }
+        if truncated {
+            eprintln!(
+                "goldbach-adapter sync list_work pagination truncated after {max_pages} pages (project={})",
+                self.config.project_id
+            );
+            return Err(RuntimeError::PaginationTruncated {
+                endpoint: "list_work",
+                max_pages,
+            });
         }
         Ok(ids)
     }

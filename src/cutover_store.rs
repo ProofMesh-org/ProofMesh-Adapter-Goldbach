@@ -11,7 +11,7 @@ use crate::goldbach_sync::{Progress, Source};
 use crate::problem_pass::StagedProblemPass;
 use crate::reflux_congestion::CongestionSnapshot;
 use crate::task_breaker::BreakerSnapshot;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +73,30 @@ pub struct CachedGap {
 #[derive(Clone, Debug)]
 pub struct CutoverStore {
     path: PathBuf,
+    read_only: bool,
+}
+
+fn table_exists(db: &Connection, name: &str) -> Result<bool, rusqlite::Error> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
+fn column_exists(db: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    if !table_exists(db, table)? {
+        return Ok(false);
+    }
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for row in rows {
+        if row? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl CutoverStore {
@@ -84,8 +108,22 @@ impl CutoverStore {
                     .map_err(|e| StoreError::Query(format!("create db dir failed: {e}")))?;
             }
         }
-        let store = Self { path };
+        let store = Self {
+            path,
+            read_only: false,
+        };
         store.init_schema()?;
+        Ok(store)
+    }
+
+    /// Open an existing SQLite database strictly read-only without creating
+    /// directories, acquiring write locks, or executing DDL.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let store = Self {
+            path: path.as_ref().to_path_buf(),
+            read_only: true,
+        };
+        let _ = store.connect()?;
         Ok(store)
     }
 
@@ -94,9 +132,17 @@ impl CutoverStore {
     }
 
     pub(crate) fn connect(&self) -> Result<Connection, StoreError> {
-        let db = Connection::open(&self.path)?;
+        let db = if self.read_only {
+            Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        } else {
+            Connection::open(&self.path)?
+        };
         db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        if self.read_only {
+            db.execute_batch("PRAGMA query_only=ON;")?;
+        } else {
+            db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        }
         Ok(db)
     }
 
@@ -132,6 +178,7 @@ impl CutoverStore {
                 task_id TEXT NOT NULL,
                 data_json TEXT NOT NULL,
                 updated_at REAL NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (desk, receipt_key)
             );
             CREATE TABLE IF NOT EXISTS score_ledger_events (
@@ -200,12 +247,26 @@ impl CutoverStore {
                 position INTEGER NOT NULL UNIQUE
             );",
         )?;
+        if !column_exists(&tx, "staged_passes", "version")? {
+            tx.execute_batch(
+                "ALTER TABLE staged_passes ADD COLUMN version INTEGER NOT NULL DEFAULT 1;",
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
 
     pub fn load_sync_checkpoint(&self, source: Source) -> Result<SyncCheckpoint, StoreError> {
         let db = self.connect()?;
+        if self.read_only && !table_exists(&db, "sync_checkpoints")? {
+            let progress = Progress::read(&Value::Null)
+                .ok_or_else(|| StoreError::Decode("default progress failed".into()))?;
+            return Ok(SyncCheckpoint {
+                source: source.key().to_string(),
+                version: 0,
+                progress,
+            });
+        }
         let row: Option<(i64, String)> = db
             .query_row(
                 "SELECT version, progress_json FROM sync_checkpoints WHERE source=?1",
@@ -483,28 +544,63 @@ impl CutoverStore {
         receipt_key: &str,
     ) -> Result<Option<StagedProblemPass>, StoreError> {
         let db = self.connect()?;
-        let raw: Option<String> = db
-            .query_row(
+        if self.read_only && !table_exists(&db, "staged_passes")? {
+            return Ok(None);
+        }
+        let has_version = !self.read_only || column_exists(&db, "staged_passes", "version")?;
+        let row: Option<(String, i64)> = if has_version {
+            db.query_row(
+                "SELECT data_json, version FROM staged_passes WHERE desk=?1 AND receipt_key=?2",
+                params![desk, receipt_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        } else {
+            db.query_row(
                 "SELECT data_json FROM staged_passes WHERE desk=?1 AND receipt_key=?2",
                 params![desk, receipt_key],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, 1)),
             )
-            .optional()?;
-        raw.as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(StoreError::from)
+            .optional()?
+        };
+        row.map(|(raw, version)| {
+            let mut item: StagedProblemPass = serde_json::from_str(&raw)?;
+            item.row_version = version;
+            Ok(item)
+        })
+        .transpose()
     }
 
     pub fn list_staged_passes(&self) -> Result<Vec<StagedProblemPass>, StoreError> {
         let db = self.connect()?;
-        let mut stmt = db.prepare(
-            "SELECT data_json FROM staged_passes ORDER BY updated_at ASC, desk ASC, receipt_key ASC",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        if self.read_only && !table_exists(&db, "staged_passes")? {
+            return Ok(Vec::new());
+        }
+        let has_version = !self.read_only || column_exists(&db, "staged_passes", "version")?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(serde_json::from_str(&row?)?);
+        if has_version {
+            let mut stmt = db.prepare(
+                "SELECT data_json, version FROM staged_passes
+                 ORDER BY updated_at ASC, desk ASC, receipt_key ASC",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (raw, version) = row?;
+                let mut item: StagedProblemPass = serde_json::from_str(&raw)?;
+                item.row_version = version;
+                out.push(item);
+            }
+        } else {
+            let mut stmt = db.prepare(
+                "SELECT data_json FROM staged_passes
+                 ORDER BY updated_at ASC, desk ASC, receipt_key ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let mut item: StagedProblemPass = serde_json::from_str(&row?)?;
+                item.row_version = 1;
+                out.push(item);
+            }
         }
         Ok(out)
     }
@@ -579,7 +675,8 @@ impl CutoverStore {
         }
         let data = serde_json::to_string(&pass)?;
         tx.execute(
-            "UPDATE staged_passes SET data_json=?3, updated_at=?4 WHERE desk=?1 AND receipt_key=?2",
+            "UPDATE staged_passes SET data_json=?3, updated_at=?4, version=version+1
+             WHERE desk=?1 AND receipt_key=?2",
             params![desk, receipt, data, now],
         )?;
         tx.commit()?;
@@ -587,32 +684,39 @@ impl CutoverStore {
     }
 
     /// Persist transport state (`reported`, `report_attempts`, `report_stuck`,
-    /// `frozen_request_body`, `frozen_uid_members`) scoped strictly by `(desk, receipt_key)`,
-    /// preserving any already-confirmed settlement fields.
+    /// `frozen_request_body`, `frozen_uid_members`) scoped strictly by `(desk, receipt_key)`
+    /// with optimistic concurrency CAS on `staged_passes.version`, preserving any
+    /// already-confirmed settlement fields.
     #[allow(clippy::too_many_arguments)]
     pub fn update_pass_transport(
         &self,
         desk: &str,
         receipt_key: &str,
+        expected_version: i64,
         reported: bool,
         attempts: u32,
         stuck: bool,
         frozen_body: Option<&str>,
         frozen_uid_members: Option<&[(u64, String)]>,
         now: f64,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<i64>, StoreError> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let raw: Option<String> = tx
+        let row: Option<(String, i64)> = tx
             .query_row(
-                "SELECT data_json FROM staged_passes WHERE desk=?1 AND receipt_key=?2",
+                "SELECT data_json, version FROM staged_passes WHERE desk=?1 AND receipt_key=?2",
                 params![desk, receipt_key],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(raw) = raw else {
-            return Ok(false);
+        let Some((raw, current_version)) = row else {
+            return Ok(None);
         };
+        if current_version != expected_version {
+            return Err(StoreError::Conflict(format!(
+                "staged pass ({desk}, {receipt_key}) version mismatch: expected {expected_version}, found {current_version}"
+            )));
+        }
         let mut item: StagedProblemPass = serde_json::from_str(&raw)?;
         item.reported = reported;
         item.report_attempts = attempts;
@@ -628,16 +732,26 @@ impl CutoverStore {
             }
         }
         let updated = serde_json::to_string(&item)?;
-        tx.execute(
-            "UPDATE staged_passes SET data_json=?3, updated_at=?4 WHERE desk=?1 AND receipt_key=?2",
-            params![desk, receipt_key, updated, now],
+        let next_version = current_version
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Conflict("staged pass version overflow".into()))?;
+        let changed = tx.execute(
+            "UPDATE staged_passes SET data_json=?3, updated_at=?4, version=version+1
+             WHERE desk=?1 AND receipt_key=?2 AND version=?5",
+            params![desk, receipt_key, updated, now, expected_version],
         )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict("staged pass changed".into()));
+        }
         tx.commit()?;
-        Ok(true)
+        Ok(Some(next_version))
     }
 
     pub fn list_ledger_events(&self) -> Result<Vec<ScoreLedgerEvent>, StoreError> {
         let db = self.connect()?;
+        if self.read_only && !table_exists(&db, "score_ledger_events")? {
+            return Ok(Vec::new());
+        }
         let mut stmt = db.prepare(
             "SELECT event_id, source, member_id, subject, points, reversal_of,
                     idempotency_key, created_at, host_pushed_at
@@ -665,6 +779,9 @@ impl CutoverStore {
 
     pub fn unpushed_ledger_events(&self) -> Result<Vec<ScoreLedgerEvent>, StoreError> {
         let db = self.connect()?;
+        if self.read_only && !table_exists(&db, "score_ledger_events")? {
+            return Ok(Vec::new());
+        }
         let mut stmt = db.prepare(
             "SELECT event_id, source, member_id, subject, points, reversal_of,
                     idempotency_key, created_at, host_pushed_at
@@ -852,6 +969,9 @@ impl CutoverStore {
         name: &str,
     ) -> Result<Option<T>, StoreError> {
         let db = self.connect()?;
+        if self.read_only && !table_exists(&db, "runtime_snapshots")? {
+            return Ok(None);
+        }
         let raw: Option<String> = db
             .query_row(
                 "SELECT data_json FROM runtime_snapshots WHERE name=?1",

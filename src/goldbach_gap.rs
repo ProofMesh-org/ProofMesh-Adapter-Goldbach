@@ -79,7 +79,7 @@ fn identifier(s: &str) -> bool {
 
 // The Python importer checks syntax only, with no planner length or allowlist limits.
 fn module_names(raw: Option<&Value>) -> Result<Vec<String>, GapError> {
-    let Some(raw) = raw else {
+    let Some(raw) = raw.filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
     };
     let invalid = || GapError("invalid imports".into());
@@ -274,22 +274,101 @@ fn mask_options(value: &str, errors: &mut Vec<String>, first_line: usize) -> Str
     masked
 }
 
+/// Mask Lean 4 line (`--`) and nested block (`/- ... -/`) comments following
+/// Lean 4's `Basic.lean:578-585` rule: opening `/-` at depth 0 unconditionally
+/// consumes the 3rd character (so `/-/`, `/--/`, and `/-!/` do NOT close the
+/// comment, while `/-/-/` IS balanced), whereas nested `/-` and `-/` at depth > 0
+/// consume 2 characters. Preserves newlines and exact UTF-8 byte lengths.
+/// Returns `None` on unbalanced block comments.
+pub fn mask_lean_comments(source: &str) -> Option<String> {
+    let mut vis = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut depth = 0usize;
+    let mut line_comment = false;
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            vis.push('\n');
+            line_comment = false;
+        } else if line_comment {
+            for _ in 0..c.len_utf8() {
+                vis.push(' ');
+            }
+        } else if depth == 0 {
+            if c == '-' && chars.peek() == Some(&'-') {
+                chars.next();
+                line_comment = true;
+                vis.push_str("  ");
+            } else if c == '-' && chars.peek() == Some(&'/') {
+                return None;
+            } else if c == '/' && chars.peek() == Some(&'-') {
+                chars.next();
+                vis.push_str("  ");
+                depth = 1;
+                match chars.next() {
+                    Some('\n') => vis.push('\n'),
+                    Some(third) => {
+                        for _ in 0..third.len_utf8() {
+                            vis.push(' ');
+                        }
+                    }
+                    None => return None,
+                }
+            } else {
+                vis.push(c);
+            }
+        } else if c == '/' && chars.peek() == Some(&'-') {
+            chars.next();
+            depth += 1;
+            vis.push_str("  ");
+        } else if c == '-' && chars.peek() == Some(&'/') {
+            chars.next();
+            depth -= 1;
+            vis.push_str("  ");
+        } else {
+            for _ in 0..c.len_utf8() {
+                vis.push(' ');
+            }
+        }
+    }
+    (depth == 0).then_some(vis)
+}
+
 /// Strict single-file token rules, including comments. Unlike gap statements,
 /// compiler inputs have not had compact modulo notation normalized.
 pub fn strict_lean_tokens(source: &str) -> Vec<String> {
     let mut errors = Vec::new();
-    let masked = mask_options(source, &mut errors, 1).replace("@[local simp]", " ");
-    for (idx, line) in masked.lines().enumerate() {
-        let compact = line
-            .as_bytes()
-            .windows(2)
-            .position(|w| ascii_word(w[0] as char) && w[1] == b'%');
-        let token = forbidden_token(line);
-        let token = match (compact, token) {
-            (Some(i), Some(t)) if line.find(t).is_some_and(|pos| pos <= i) => t,
-            (Some(i), _) => &line[i..i + 2],
-            (_, Some(t)) => t,
-            _ => continue,
+    let comment_masked = match mask_lean_comments(source) {
+        Some(masked) => masked,
+        None => {
+            errors.push("unbalanced Lean block comment".into());
+            source.to_string()
+        }
+    };
+    let raw_masked = mask_options(source, &mut errors, 1).replace("@[local simp]", " ");
+    let mut code_option_errors = Vec::new();
+    let code_masked =
+        mask_options(&comment_masked, &mut code_option_errors, 1).replace("@[local simp]", " ");
+    for err in code_option_errors {
+        if !errors.contains(&err) {
+            errors.push(err);
+        }
+    }
+    for (idx, (raw_line, code_line)) in raw_masked.lines().zip(code_masked.lines()).enumerate() {
+        let find_violation = |line: &str| {
+            let compact = line
+                .as_bytes()
+                .windows(2)
+                .position(|w| ascii_word(w[0] as char) && w[1] == b'%');
+            let token = forbidden_token(line);
+            match (compact, token) {
+                (Some(i), Some(t)) if line.find(t).is_some_and(|pos| pos <= i) => Some(t),
+                (Some(i), _) => Some(&line[i..i + 2]),
+                (_, Some(t)) => Some(t),
+                _ => None,
+            }
+        };
+        let Some(token) = find_violation(code_line).or_else(|| find_violation(raw_line)) else {
+            continue;
         };
         let hint = if token.ends_with('%') {
             " (use Nat.mod a b instead of a%b)"
@@ -351,14 +430,6 @@ fn forbidden_token(line: &str) -> Option<&str> {
         "irreducible_def",
     ];
 
-    let trimmed = line.trim_start_matches(space);
-    if trimmed
-        .strip_prefix("add_")
-        .is_some_and(|s| s.starts_with(word))
-    {
-        return Some(take_prefix(trimmed, word));
-    }
-
     for (i, c) in line.char_indices() {
         let rest = &line[i..];
         if let Some(token) = SUBSTRINGS.iter().find(|s| rest.starts_with(**s)) {
@@ -393,6 +464,8 @@ fn forbidden_token(line: &str) -> Option<&str> {
                     | "prefix"
                     | "postfix"
                     | "variable"
+                    | "add_aesop_rules"
+                    | "add_decl_doc"
             ) {
                 return Some(name);
             }
@@ -512,10 +585,11 @@ mod tests {
             );
         }
         input["module"] = json!("Conjectures.A1.B2");
+        input["imports"] = Value::Null;
+        assert!(public_gap(&input).unwrap().imports.is_empty());
         input["imports"] = json!(["a_b.X1", "Conjectures.A1.B2", "Z".repeat(257)]);
         assert_eq!(public_gap(&input).unwrap().imports.len(), 3);
         for imports in [
-            Value::Null,
             json!("Mathlib"),
             json!([1]),
             json!(["A", ""]),
@@ -594,7 +668,11 @@ mod tests {
             "infixl",
             "elaborator",
             "#eval 1",
-            "True\n  add_α",
+            "add_aesop_rules",
+            "local add_aesop_rules",
+            "scoped add_decl_doc",
+            "open X in add_aesop_rules",
+            "True\n  add_decl_doc",
             "@[other]",
             "@[local@[simp]simp]",
             "«x»",
@@ -607,11 +685,74 @@ mod tests {
         }
         for text in [
             "IOx xIO xmacro _root_x #ab add_foo",
+            "add_le_add",
+            "add_comm",
+            "True\n  add_le_add",
+            "my_add_aesop_rules",
             "important",
             "@[simp] True",
             "@[local simp] True",
         ] {
             assert_eq!(public_gap(&gap(text)).unwrap().frozen_statement, text);
+        }
+    }
+
+    #[test]
+    fn strict_lean_tokens_and_comment_masking_follow_lean4_basic_rules() {
+        // Prefixed and commented add_aesop_rules / add_decl_doc are rejected everywhere.
+        for bad in [
+            "add_aesop_rules",
+            "local add_aesop_rules",
+            "scoped add_decl_doc",
+            "open X in add_aesop_rules",
+            "/- -/ add_aesop_rules",
+            "/- -/add_decl_doc",
+            "-- add_aesop_rules",
+            "-- add_decl_doc",
+            "/-/- -/\nlocal add_aesop_rules\n-- -/",
+        ] {
+            assert!(
+                !strict_lean_tokens(bad).is_empty(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        // Benign Mathlib lemmas starting with add_ remain allowed.
+        for good in [
+            "theorem t : True := by\n  /- comment -/\n  exact add_le_add",
+            "theorem t : True := by\n  add_comm",
+            "theorem t : True := by\n  exact my_add_aesop_rules",
+        ] {
+            assert!(
+                strict_lean_tokens(good).is_empty(),
+                "unexpected rejection for {good:?}: {:?}",
+                strict_lean_tokens(good)
+            );
+        }
+
+        // Lean 4 Basic.lean:578-585 comment balance + exact UTF-8 byte-length preservation.
+        for balanced in [
+            "/-/-/",
+            "/- /--/ -/",
+            "/--/- -/ -/",
+            "/-/- -/\nadd_le_add\n-- -/",
+            "/-α/- -/ -/",
+        ] {
+            let masked = mask_lean_comments(balanced).expect("expected balanced comment");
+            assert_eq!(masked.len(), balanced.len(), "byte length drift for {balanced:?}");
+        }
+        let sneaky = mask_lean_comments("/-/- -/\nlocal add_aesop_rules\n-- -/").unwrap();
+        assert!(sneaky.contains("local add_aesop_rules"));
+
+        for unbalanced in ["/-/", "/--/", "/-!/", "True -/", "/- /-/- -/ -/", "/-α/- -/"] {
+            assert!(
+                mask_lean_comments(unbalanced).is_none(),
+                "expected unbalanced comment for {unbalanced:?}"
+            );
+            assert!(
+                !strict_lean_tokens(unbalanced).is_empty(),
+                "strict_lean_tokens must reject unbalanced comment {unbalanced:?}"
+            );
         }
     }
 

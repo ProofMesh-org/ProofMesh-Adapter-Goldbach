@@ -19,11 +19,13 @@ use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -153,6 +155,8 @@ pub struct DispatchGuardRequest {
     pub bench_id: String,
     pub kind: String,
     pub content_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_level: Option<String>,
 }
 
 /// Public HTTP client for ProofMesh Host `/api/v4/projects`.
@@ -534,14 +538,21 @@ pub enum QueryStatusOutcome {
         total_points: Option<f64>,
     },
     NotFound,
+    Rejected {
+        reason: String,
+    },
     Unavailable,
 }
 
 /// Request metadata passed to `GatewayBridge::submit` and `query_status`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatchTarget {
-    /// Expected official lease desk and optional gateway account.
+    /// Expected official lease desk and required gateway account handle.
     pub binding: Option<(String, String)>,
+    /// Whether `submit` may invoke `goldbach claim` before staging (`task_gateway` only).
+    pub allow_claim: bool,
+    /// Prior reconciled receipt IDs for this track that must never satisfy recovery.
+    pub previous_receipt_ids: BTreeSet<String>,
     pub submission_key: String,
     pub task_id: String,
     pub delivery_id: String,
@@ -689,15 +700,180 @@ fn read_regular_bounded(checkout: &Path, path: &Path, limit: u64) -> Option<Vec<
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
-/// Inspect `.git/goldbach-lease.json` inside `checkout` for a declared `gap.file`.
-fn checkout_lease(checkout: &Path) -> Option<Value> {
+static ATTEMPT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DispatchAttempt {
+    submission_key: String,
+    task_id: String,
+    merge_version: u64,
+    source_sha256: String,
+    head: String,
+    #[serde(default)]
+    handle: Option<String>,
+    #[serde(default)]
+    previous_id: Option<String>,
+    #[serde(default)]
+    registration_id: Option<String>,
+}
+
+/// Verify `.git` inside `checkout` is a real non-symlink directory contained in `checkout`.
+fn verified_git_dir(checkout: &Path) -> Option<PathBuf> {
     let git_dir = checkout.join(".git");
-    if !std::fs::symlink_metadata(&git_dir)
-        .ok()
-        .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir())
-    {
+    let meta = std::fs::symlink_metadata(&git_dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return None;
     }
+    let canon_checkout = checkout.canonicalize().ok()?;
+    let canon_git = git_dir.canonicalize().ok()?;
+    if canon_git.parent() != Some(canon_checkout.as_path()) || !canon_git.is_dir() {
+        return None;
+    }
+    Some(canon_git)
+}
+
+fn git_head_sha(checkout: &Path) -> Option<String> {
+    verified_git_dir(checkout)?;
+    let out = run_git(
+        checkout,
+        &[
+            std::ffi::OsStr::new("rev-parse"),
+            std::ffi::OsStr::new("HEAD"),
+        ],
+    )?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = std::str::from_utf8(&out.stdout).ok()?.trim();
+    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(sha.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn read_dispatch_attempt(checkout: &Path) -> Option<DispatchAttempt> {
+    let git_dir = verified_git_dir(checkout)?;
+    let bytes = read_regular_bounded(
+        checkout,
+        &git_dir.join("pm-dispatch-attempt.json"),
+        MAX_API_RESPONSE_BYTES,
+    )?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_dispatch_attempt(checkout: &Path, attempt: &DispatchAttempt) -> Result<(), ()> {
+    use std::io::Write;
+    let git_dir = verified_git_dir(checkout).ok_or(())?;
+    let target = git_dir.join("pm-dispatch-attempt.json");
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return Err(()),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(()),
+    }
+    let bytes = serde_json::to_vec(attempt).map_err(|_| ())?;
+    let seq = ATTEMPT_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = git_dir.join(format!(
+        ".pm-dispatch-attempt.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|_| ())?;
+    if out.write_all(&bytes).is_err() || out.sync_all().is_err() {
+        drop(out);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(());
+    }
+    drop(out);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(());
+        }
+    }
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(());
+    }
+    Ok(())
+}
+
+fn read_goldbach_requested(checkout: &Path) -> Option<Value> {
+    let git_dir = verified_git_dir(checkout)?;
+    let bytes = read_regular_bounded(
+        checkout,
+        &git_dir.join("goldbach-requested.json"),
+        MAX_API_RESPONSE_BYTES,
+    )?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn attempt_confirms_receipt(
+    dir: &Path,
+    target: &DispatchTarget,
+    attempt: Option<&DispatchAttempt>,
+    remote: &Value,
+    id: &str,
+) -> bool {
+    let Some(attempt) = attempt else {
+        return false;
+    };
+    if attempt.submission_key != target.submission_key
+        || attempt.task_id != target.task_id
+        || attempt.merge_version != target.merge_version
+        || attempt.source_sha256 != target.source_sha256
+        || attempt.head.is_empty()
+    {
+        return false;
+    }
+    if let Some((_, account)) = &target.binding {
+        let acct = account.trim();
+        let handle = attempt.handle.as_deref();
+        if acct.is_empty() || handle.is_none_or(|h| !h.eq_ignore_ascii_case(acct)) {
+            return false;
+        }
+    }
+    if git_head_sha(dir).as_deref() != Some(attempt.head.as_str()) {
+        return false;
+    }
+    if hash_checkout_proof(dir).as_deref() != Some(target.source_sha256.as_str()) {
+        return false;
+    }
+    let Ok(remote_head) = optional_str(remote, "head") else {
+        return false;
+    };
+    let Ok(remote_commit) = optional_str(remote, "commit") else {
+        return false;
+    };
+    if remote_head.is_some_and(|h| !h.eq_ignore_ascii_case(&attempt.head))
+        || remote_commit.is_some_and(|c| !c.eq_ignore_ascii_case(&attempt.head))
+    {
+        return false;
+    }
+    let reg_matches = attempt.registration_id.as_deref() == Some(id);
+    let head = attempt.head.as_str();
+    let requested_matches = read_goldbach_requested(dir).is_some_and(|req| {
+        let req_head = req["head"].as_str();
+        req["uploaded"] == true
+            && req_head.is_some_and(|h| h.eq_ignore_ascii_case(head))
+            && req["submission_id"].as_str().map(str::trim) == Some(id)
+    });
+    reg_matches || requested_matches
+}
+
+/// Inspect `.git/goldbach-lease.json` inside `checkout` for a declared `gap.file`.
+fn checkout_lease(checkout: &Path) -> Option<Value> {
+    let git_dir = verified_git_dir(checkout)?;
     let lease_bytes = read_regular_bounded(
         checkout,
         &git_dir.join("goldbach-lease.json"),
@@ -710,15 +886,17 @@ fn matches_lease(dir: &Path, target: &DispatchTarget) -> bool {
     let Some((problem, account)) = &target.binding else {
         return true;
     };
+    if account.trim().is_empty() {
+        return false;
+    }
     let Some(lease) = checkout_lease(dir) else {
         return false;
     };
     lease["problem"] == *problem
         && lease["gap"]["id"] == target.task_id
-        && (account.is_empty()
-            || lease["handle"]
-                .as_str()
-                .is_some_and(|v| v.eq_ignore_ascii_case(account)))
+        && lease["handle"]
+            .as_str()
+            .is_some_and(|v| !v.trim().is_empty() && v.eq_ignore_ascii_case(account.trim()))
         && lease_declared_proof_file(dir).is_some()
 }
 
@@ -972,6 +1150,7 @@ pub struct GoldbachCliBridge {
     status_timeout: Duration,
     catalogue_timeout: Duration,
     strict_desk: bool,
+    require_git_checkout: bool,
 }
 
 impl GoldbachCliBridge {
@@ -996,6 +1175,7 @@ impl GoldbachCliBridge {
             status_timeout: Duration::from_secs(30),
             catalogue_timeout: Duration::from_secs(120),
             strict_desk: false,
+            require_git_checkout: false,
         })
     }
 
@@ -1003,6 +1183,13 @@ impl GoldbachCliBridge {
     /// even when querying `"goldbach"` (always enabled in multi-desk deployments).
     pub fn with_strict_desk(mut self, strict: bool) -> Self {
         self.strict_desk = strict;
+        self
+    }
+
+    /// Require per-gap checkout directories to contain a real non-symlink `.git`
+    /// directory before `checkout_ready` returns true (`task_gateway` mode).
+    pub fn with_require_git_checkout(mut self, require: bool) -> Self {
+        self.require_git_checkout = require;
         self
     }
 
@@ -1164,49 +1351,66 @@ impl GoldbachCliBridge {
 
     fn submit_blocking(&self, target: &DispatchTarget) -> SubmitOutcome {
         let Some(dir) = self.resolve_checkout_dir(&target.task_id) else {
-            return SubmitOutcome::ConfirmedAbsent {
-                http_status: 400,
-                retry_after_ms: None,
+            let unmounted_valid_gap = target.task_id.len() <= 200
+                && crate::is_goldbach_gap_id(&target.task_id)
+                && std::fs::symlink_metadata(self.state_dir.join(&target.task_id))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            return if unmounted_valid_gap {
+                SubmitOutcome::ConfirmedAbsent {
+                    http_status: 503,
+                    retry_after_ms: Some(30_000),
+                }
+            } else {
+                SubmitOutcome::ConfirmedAbsent {
+                    http_status: 400,
+                    retry_after_ms: None,
+                }
             };
         };
-        if let Some((problem, account)) = &target.binding {
-            if !account.is_empty() {
-                if target.content.is_empty()
-                    || sha256_hex(target.content.as_bytes()) != target.source_sha256
-                {
-                    return SubmitOutcome::ConfirmedAbsent {
-                        http_status: 422,
-                        retry_after_ms: None,
-                    };
-                }
-                // Only the opt-in Planner gateway may claim. A missing mount,
-                // an existing lease or unrecognised checkout never triggers a claim.
-                let git = dir.join(".git");
-                if git.symlink_metadata().is_ok_and(|m| m.is_dir())
-                    && git
-                        .join("goldbach-lease.json")
-                        .symlink_metadata()
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                    && self
-                        .run_cli_blocking(
-                            &dir,
-                            &["claim", &target.task_id, "--problem", problem],
-                            self.submit_timeout,
-                            MAX_API_RESPONSE_BYTES,
-                        )
-                        .is_err()
-                {
-                    return SubmitOutcome::OutcomeUnknown;
-                }
-                if !matches_lease(&dir, target) || !stage_task_file(&dir, target) {
+        if target.content.is_empty()
+            || sha256_hex(target.content.as_bytes()) != target.source_sha256
+        {
+            return SubmitOutcome::ConfirmedAbsent {
+                http_status: 422,
+                retry_after_ms: None,
+            };
+        }
+        if target.allow_claim {
+            if let Some((problem, account)) = &target.binding {
+                if account.trim().is_empty() {
                     return SubmitOutcome::ConfirmedAbsent {
                         http_status: 409,
                         retry_after_ms: None,
                     };
                 }
+                // Only the opt-in Planner gateway may claim. A missing mount,
+                // an existing lease or unrecognised checkout never triggers a claim.
+                if let Some(git) = verified_git_dir(&dir) {
+                    if git
+                        .join("goldbach-lease.json")
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        && self
+                            .run_cli_blocking(
+                                &dir,
+                                &["claim", &target.task_id, "--problem", problem],
+                                self.submit_timeout,
+                                MAX_API_RESPONSE_BYTES,
+                            )
+                            .is_err()
+                    {
+                        return SubmitOutcome::OutcomeUnknown;
+                    }
+                }
             }
         }
         if !matches_lease(&dir, target) {
+            return SubmitOutcome::ConfirmedAbsent {
+                http_status: 409,
+                retry_after_ms: None,
+            };
+        }
+        if lease_declared_proof_file(&dir).is_some() && !stage_task_file(&dir, target) {
             return SubmitOutcome::ConfirmedAbsent {
                 http_status: 409,
                 retry_after_ms: None,
@@ -1221,6 +1425,60 @@ impl GoldbachCliBridge {
                 };
             }
         };
+
+        // Persist attempt provenance (submission key, version, SHA, Git HEAD,
+        // handle, and prior submission ID) atomically before invoking `submit`.
+        let mut active_attempt = if verified_git_dir(&dir).is_some() {
+            if let Some(head) = git_head_sha(&dir) {
+                let prior = read_dispatch_attempt(&dir);
+                let mut previous_id = match prior {
+                    Some(prev)
+                        if prev.submission_key == target.submission_key
+                            && prev.task_id == target.task_id
+                            && prev.merge_version == target.merge_version
+                            && prev.source_sha256 == target.source_sha256 =>
+                    {
+                        prev.previous_id
+                    }
+                    Some(prev) => prev.registration_id.or(prev.previous_id),
+                    None => None,
+                };
+                if previous_id.is_none() {
+                    if let Some(req) = read_goldbach_requested(&dir) {
+                        let req_head = req["head"].as_str().unwrap_or("");
+                        if !req_head.is_empty() && !req_head.eq_ignore_ascii_case(&head) {
+                            previous_id = req["submission_id"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                        }
+                    }
+                }
+                let attempt = DispatchAttempt {
+                    submission_key: target.submission_key.clone(),
+                    task_id: target.task_id.clone(),
+                    merge_version: target.merge_version,
+                    source_sha256: target.source_sha256.clone(),
+                    head,
+                    handle: target.binding.as_ref().map(|(_, a)| a.trim().to_string()),
+                    previous_id,
+                    registration_id: None,
+                };
+                if write_dispatch_attempt(&dir, &attempt).is_err() {
+                    return SubmitOutcome::ConfirmedAbsent {
+                        http_status: 409,
+                        retry_after_ms: None,
+                    };
+                }
+                Some(attempt)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let args = [
             "submit",
             "--model",
@@ -1262,15 +1520,30 @@ impl GoldbachCliBridge {
                     .filter(|s| !s.is_empty());
                 if target.binding.is_some() {
                     // Official desk submit normally returns a registration, not a verdict.
-                    // Stay query-only until an ACCEPTED verdict names the exact task.
+                    // Record fresh registration ID atomically, then stay query-only until
+                    // an ACCEPTED verdict names the exact task.
                     if verdict != Some("ACCEPTED")
                         || v["gap"].as_str() != Some(target.task_id.as_str())
                     {
+                        if let (Some(id), Some(attempt)) =
+                            (submission_id, active_attempt.as_mut())
+                        {
+                            if v["gap"].as_str() == Some(target.task_id.as_str())
+                                && !target.previous_receipt_ids.contains(id)
+                                && attempt.previous_id.as_deref() != Some(id)
+                            {
+                                attempt.registration_id = Some(id.to_string());
+                                let _ = write_dispatch_attempt(&dir, attempt);
+                            }
+                        }
                         return SubmitOutcome::OutcomeUnknown;
                     }
                     let Some(id) = submission_id else {
                         return SubmitOutcome::OutcomeUnknown;
                     };
+                    if target.previous_receipt_ids.contains(id) {
+                        return SubmitOutcome::OutcomeUnknown;
+                    }
                     let reported_sha = source_sha
                         .or(content_sha)
                         .map(str::to_string)
@@ -1300,6 +1573,9 @@ impl GoldbachCliBridge {
                     && version.is_none_or(|ver| ver == target.merge_version)
                 {
                     if let Some(id) = submission_id {
+                        if target.previous_receipt_ids.contains(id) {
+                            return SubmitOutcome::OutcomeUnknown;
+                        }
                         return SubmitOutcome::Accepted {
                             receipt_id: id.to_string(),
                             source_sha256: target.source_sha256.clone(),
@@ -1312,7 +1588,18 @@ impl GoldbachCliBridge {
                     }
                 }
                 if let Some(id) = submission_id {
+                    if target.previous_receipt_ids.contains(id) {
+                        return SubmitOutcome::OutcomeUnknown;
+                    }
                     if v["verdict"].as_str() != Some("ACCEPTED") {
+                        if let Some(attempt) = active_attempt.as_mut() {
+                            if v["gap"].as_str() == Some(target.task_id.as_str())
+                                && attempt.previous_id.as_deref() != Some(id)
+                            {
+                                attempt.registration_id = Some(id.to_string());
+                                let _ = write_dispatch_attempt(&dir, attempt);
+                            }
+                        }
                         return SubmitOutcome::OutcomeUnknown;
                     }
                     let Some(reported_sha) = v["source_sha256"]
@@ -1374,6 +1661,10 @@ impl GoldbachCliBridge {
             Ok(version_field),
             Ok(source_sha),
             Ok(content_sha),
+            Ok(gap_field),
+            Ok(remote_handle),
+            Ok(explicit_conflict),
+            Ok(explicit_rejected),
         ) = (
             optional_bool(&v, "submitted"),
             optional_str(&v, "verdict"),
@@ -1381,16 +1672,41 @@ impl GoldbachCliBridge {
             optional_u64(&v, "version"),
             optional_str(&v, "source_sha256"),
             optional_str(&v, "content_sha256"),
+            optional_str(&v, "gap"),
+            optional_str(&v, "handle"),
+            optional_bool(&v, "conflict"),
+            optional_bool(&v, "rejected"),
         )
         else {
             return QueryStatusOutcome::Unavailable;
         };
+        if gap_field.is_some_and(|gap| gap != target.task_id) {
+            return QueryStatusOutcome::Unavailable;
+        }
+        if let (Some((_, account)), Some(handle)) = (&target.binding, remote_handle) {
+            if account.trim().is_empty() || !handle.eq_ignore_ascii_case(account.trim()) {
+                return QueryStatusOutcome::Unavailable;
+            }
+        }
+        let attempt = read_dispatch_attempt(&dir);
         let submission_id = v["submission_id"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         match submission_id {
             Some(id) => {
+                // Reject stale prior-version receipts BEFORE classifying as
+                // Found, Rejected, or NotFound.
+                let (prev_id, reg_id) = match attempt.as_ref() {
+                    Some(a) => (a.previous_id.as_deref(), a.registration_id.as_deref()),
+                    None => (None, None),
+                };
+                if target.previous_receipt_ids.contains(id)
+                    || prev_id == Some(id)
+                    || reg_id.is_some_and(|reg| reg != id)
+                {
+                    return QueryStatusOutcome::Unavailable;
+                }
                 // Live `goldbach-proofs-cli status --json` reports `state: "accepted"`
                 // (sometimes without an uppercase `verdict` field); honor either an
                 // explicit `ACCEPTED` verdict or an unambiguous `state: "accepted"`
@@ -1399,37 +1715,97 @@ impl GoldbachCliBridge {
                     Some(v_str) => v_str.eq_ignore_ascii_case("ACCEPTED"),
                     None => state.is_some_and(|s| s.eq_ignore_ascii_case("accepted")),
                 };
-                let state_rejected = state.is_some_and(|s| {
+                let verdict_rejected =
+                    verdict.is_some_and(|v_str| v_str.eq_ignore_ascii_case("REJECTED"));
+                let state_lower = state.map(str::to_ascii_lowercase);
+                let state_rejected = state_lower.as_deref() == Some("rejected");
+                let state_not_found = matches!(
+                    state_lower.as_deref(),
+                    Some("released" | "expired" | "error")
+                );
+                let in_flight_state = matches!(
+                    state_lower.as_deref(),
+                    Some(
+                        "working"
+                            | "submitting"
+                            | "submitted"
+                            | "checking"
+                            | "kernel_verified"
+                            | "pending"
+                            | "claiming"
+                            | "claimed"
+                    )
+                );
+                let in_flight_verdict = verdict.is_some_and(|v_str| {
                     matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "rejected" | "released" | "expired" | "error"
+                        v_str.to_ascii_lowercase().as_str(),
+                        "working" | "submitting" | "submitted" | "checking" | "pending"
                     )
                 });
-                if !accepted
+                let is_rejected = verdict_rejected
                     || state_rejected
-                    || submitted == Some(false)
-                    || v["conflict"] == true
-                    || v["rejected"] == true
+                    || explicit_conflict == Some(true)
+                    || explicit_rejected == Some(true);
+
+                if accepted
+                    && (submitted == Some(false)
+                        || is_rejected
+                        || state_not_found
+                        || in_flight_state)
                 {
                     return QueryStatusOutcome::Unavailable;
                 }
-                let Some(observed_sha) =
-                    source_sha.or(content_sha).map(str::to_string).or_else(|| {
-                        target
-                            .binding
-                            .as_ref()
-                            .and_then(|_| hash_checkout_proof(&dir))
-                    })
-                else {
+                if is_rejected {
+                    if source_sha.is_some_and(|sha| sha != target.source_sha256)
+                        || content_sha.is_some_and(|sha| sha != target.source_sha256)
+                        || version_field.is_some_and(|ver| ver != target.merge_version)
+                    {
+                        return QueryStatusOutcome::Unavailable;
+                    }
+                    let reason = optional_str(&v, "reason")
+                        .ok()
+                        .flatten()
+                        .or_else(|| optional_str(&v, "error").ok().flatten())
+                        .or(verdict)
+                        .or(state)
+                        .unwrap_or(if explicit_conflict == Some(true) {
+                            "conflict"
+                        } else {
+                            "rejected"
+                        })
+                        .to_string();
+                    return QueryStatusOutcome::Rejected { reason };
+                }
+                if state_not_found {
+                    if source_sha.is_some_and(|sha| sha != target.source_sha256)
+                        || content_sha.is_some_and(|sha| sha != target.source_sha256)
+                        || version_field.is_some_and(|ver| ver != target.merge_version)
+                    {
+                        return QueryStatusOutcome::Unavailable;
+                    }
+                    return QueryStatusOutcome::NotFound;
+                }
+                if in_flight_state || in_flight_verdict || !accepted || submitted == Some(false) {
                     return QueryStatusOutcome::Unavailable;
+                }
+
+                let explicit_sha = source_sha.or(content_sha).map(str::to_string);
+                let explicit_version = version_field.filter(|&ver| ver > 0);
+                let (observed_sha, version) = match (explicit_sha, explicit_version) {
+                    (Some(sha), Some(ver)) => (sha, ver),
+                    (opt_sha, opt_ver) => {
+                        if !attempt_confirms_receipt(&dir, target, attempt.as_ref(), &v, id) {
+                            return QueryStatusOutcome::Unavailable;
+                        }
+                        let sha = opt_sha.unwrap_or_else(|| target.source_sha256.clone());
+                        let ver = opt_ver.unwrap_or(target.merge_version);
+                        if ver == 0 {
+                            return QueryStatusOutcome::Unavailable;
+                        }
+                        (sha, ver)
+                    }
                 };
-                let Some(version) = version_field.filter(|&ver| ver > 0).or_else(|| {
-                    (target.binding.is_some() && target.merge_version > 0)
-                        .then_some(target.merge_version)
-                }) else {
-                    return QueryStatusOutcome::Unavailable;
-                };
-                if v["gap"].as_str() != Some(target.task_id.as_str())
+                if gap_field != Some(target.task_id.as_str())
                     || observed_sha != target.source_sha256
                     || source_sha.is_some_and(|sha| sha != target.source_sha256)
                     || content_sha.is_some_and(|sha| sha != target.source_sha256)
@@ -1445,10 +1821,62 @@ impl GoldbachCliBridge {
                     total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p > 0.0),
                 }
             }
-            // A working job without a receipt can still be the delayed result of our
-            // timed out submit. It is not evidence that no submission exists.
-            None if v["state"].as_str() == Some("working") => QueryStatusOutcome::Unavailable,
-            None => QueryStatusOutcome::Unavailable,
+            None => {
+                let state_lower = state.map(str::to_ascii_lowercase);
+                let in_flight = matches!(
+                    state_lower.as_deref(),
+                    Some(
+                        "working"
+                            | "submitting"
+                            | "submitted"
+                            | "checking"
+                            | "kernel_verified"
+                            | "pending"
+                            | "claiming"
+                    )
+                ) || submitted == Some(true);
+                if in_flight {
+                    return QueryStatusOutcome::Unavailable;
+                }
+                if explicit_conflict == Some(true)
+                    || explicit_rejected == Some(true)
+                    || verdict.is_some_and(|v_str| v_str.eq_ignore_ascii_case("REJECTED"))
+                    || state_lower.as_deref() == Some("rejected")
+                {
+                    let reason = optional_str(&v, "reason")
+                        .ok()
+                        .flatten()
+                        .or_else(|| optional_str(&v, "error").ok().flatten())
+                        .or(verdict)
+                        .or(state)
+                        .unwrap_or(if explicit_conflict == Some(true) {
+                            "conflict"
+                        } else {
+                            "rejected"
+                        })
+                        .to_string();
+                    return QueryStatusOutcome::Rejected { reason };
+                }
+                let clearly_absent = submitted == Some(false)
+                    || matches!(
+                        state_lower.as_deref(),
+                        Some(
+                            "not_found"
+                                | "none"
+                                | "unsubmitted"
+                                | "open"
+                                | "idle"
+                                | "released"
+                                | "expired"
+                                | "claimed"
+                        )
+                    );
+                if clearly_absent {
+                    QueryStatusOutcome::NotFound
+                } else {
+                    QueryStatusOutcome::Unavailable
+                }
+            }
         }
     }
 }
@@ -1456,9 +1884,7 @@ impl GoldbachCliBridge {
 impl GatewayBridge for GoldbachCliBridge {
     fn checkout_ready(&self, task_id: &str) -> bool {
         self.resolve_checkout_dir(task_id).is_some_and(|dir| {
-            dir.join(".git")
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.is_dir())
+            !self.require_git_checkout || verified_git_dir(&dir).is_some()
         })
     }
 

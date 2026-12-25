@@ -14,8 +14,8 @@ use crate::adapter::{
     ProjectGrant, SubmissionStatus, Writer,
 };
 use crate::config::{ConfigError, RuntimeConfig};
-use crate::cutover_store::{CutoverStore, StoreError};
-use crate::goldbach_sync::Source;
+use crate::cutover_store::{CutoverStore, StoreError, SyncCheckpoint};
+use crate::goldbach_sync::{Progress, Source};
 use crate::http_client::{
     DispatchGuardRequest, DispatchTarget, GatewayBridge, GoldbachSiteClient, ProofMeshHostClient,
     QueryStatusOutcome, SubmitOutcome, TransportError,
@@ -61,15 +61,20 @@ pub enum RuntimeError {
     Catalogue(String),
     #[error("dispatch lock failed")]
     DispatchLock,
+    #[error("pagination truncated on {endpoint} after {max_pages} pages")]
+    PaginationTruncated {
+        endpoint: &'static str,
+        max_pages: usize,
+    },
 }
 
 /// Process-wide advisory lock for one adapter database. It remains held over
 /// async network work so a second process cannot recover/release an in-flight
 /// Host guard while the first process is still calling the gateway.
-struct DispatchLock(Connection);
+pub(crate) struct DispatchLock(Connection);
 
 impl DispatchLock {
-    fn acquire(db_path: &std::path::Path) -> io::Result<Self> {
+    pub(crate) fn acquire(db_path: &std::path::Path) -> io::Result<Self> {
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -157,6 +162,11 @@ impl AdapterRuntime {
     }
     pub fn open(config: RuntimeConfig) -> Result<Self, RuntimeError> {
         config.validate()?;
+        if config.task_gateway {
+            eprintln!(
+                "WARN: PROOFMESH_GOLDBACH_TASK_GATEWAY=1 is deprecated and bypasses v4 dispatch guards; migrate to /api/v4/projects"
+            );
+        }
         let _open_lock =
             DispatchLock::acquire(&config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
         let writer = Writer::new(config.writer_id.clone(), config.writer_epoch)?;
@@ -221,7 +231,14 @@ impl AdapterRuntime {
         if fresh.checkpoint_revision() != self.adapter.checkpoint_revision() {
             self.adapter = fresh;
         }
-        self.ingest_deliveries_locked(now).await
+        let prior = self.adapter.clone();
+        match self.ingest_deliveries_locked(now).await {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                self.adapter = prior;
+                Err(err)
+            }
+        }
     }
 
     async fn ingest_deliveries_locked(&mut self, now: u64) -> Result<Value, RuntimeError> {
@@ -243,8 +260,10 @@ impl AdapterRuntime {
             .saturating_add(1)
             .max(1);
         let mut newly_assigned: Vec<(String, u64)> = Vec::new();
+        let max_pages = self.config.max_list_pages.max(1);
+        let mut truncated = true;
 
-        for _ in 0..200 {
+        for _ in 0..max_pages {
             let page = if self.config.task_gateway {
                 self.task_page().await?
             } else {
@@ -259,6 +278,7 @@ impl AdapterRuntime {
                 .cloned()
                 .unwrap_or_default();
             if items.is_empty() {
+                truncated = false;
                 break;
             }
             let mut last_id = None;
@@ -344,9 +364,8 @@ impl AdapterRuntime {
                 let event_grant = if !is_new_pos && kind == "delivery.accepted" {
                     let key = crate::adapter::submission_key(&track_id, delivery_id, merge_version);
                     self.adapter
-                        .submissions
-                        .get(&key)
-                        .map_or(auth_version, |s| s.authorization_version)
+                        .submission_authorization_version(&key)?
+                        .unwrap_or(auth_version)
                 } else {
                     auth_version
                 };
@@ -389,11 +408,27 @@ impl AdapterRuntime {
                     Err(err) => return Err(RuntimeError::Adapter(err)),
                 }
             }
-            let next_after = page["next_after"].as_str().map(str::to_string).or(last_id);
-            if self.config.task_gateway || items.len() < 50 || next_after == after {
+            let has_next_cursor = page["next_after"].as_str().is_some_and(|c| !c.is_empty());
+            let next_after = page["next_after"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .or(last_id);
+            if self.config.task_gateway || !has_next_cursor || next_after == after {
+                truncated = false;
                 break;
             }
             after = next_after;
+        }
+        if truncated {
+            eprintln!(
+                "goldbach-adapter ingest list_deliveries pagination truncated after {max_pages} pages (project={})",
+                self.config.project_id
+            );
+            return Err(RuntimeError::PaginationTruncated {
+                endpoint: "list_deliveries",
+                max_pages,
+            });
         }
 
         // A grant belongs to the original event. Never silently re-sign it
@@ -502,6 +537,8 @@ impl AdapterRuntime {
         let mut sent = 0usize;
         let mut deferred = 0usize;
         let mut uncertain = 0usize;
+        let mut first_release_err: Option<RuntimeError> = None;
+        let mut release_errors = 0usize;
 
         let crashed_dispatching: Vec<(String, u32)> = self
             .adapter
@@ -538,9 +575,18 @@ impl AdapterRuntime {
                 continue;
             }
             if let (Some(work), Some(id)) = (&sub.dispatch_guard_work_id, &sub.dispatch_guard_id) {
-                self.host
+                if let Err(err) = self
+                    .host
                     .release_dispatch_guard(&self.config.project_id, work, id)
-                    .await?;
+                    .await
+                {
+                    eprintln!(
+                        "goldbach-adapter failed to release acquiring guard {id} for {key}: {err}"
+                    );
+                    release_errors += 1;
+                    first_release_err.get_or_insert(err.into());
+                    continue;
+                }
             }
             if let Some(current) = self.adapter.submissions.get_mut(&key) {
                 current.status = sub
@@ -590,7 +636,12 @@ impl AdapterRuntime {
             {
                 continue;
             }
-            self.release_submission_guard(&key, &work_id, ts).await?;
+            if let Err(err) = self.release_submission_guard(&key, &work_id, ts).await {
+                eprintln!("goldbach-adapter failed to release stale guard for {key}: {err}");
+                release_errors += 1;
+                first_release_err.get_or_insert(err);
+                continue;
+            }
         }
 
         let queries = self.adapter.pending_queries();
@@ -654,8 +705,16 @@ impl AdapterRuntime {
                         self.adapter = prior;
                         return Err(error);
                     }
-                    self.release_submission_guard(&key, &target.task_id, ts)
-                        .await?;
+                    if let Err(err) = self
+                        .release_submission_guard(&key, &target.task_id, ts)
+                        .await
+                    {
+                        eprintln!(
+                            "goldbach-adapter failed to release guard after query Found for {key}: {err}"
+                        );
+                        release_errors += 1;
+                        first_release_err.get_or_insert(err);
+                    }
                     reconciled += 1;
                 }
                 QueryStatusOutcome::NotFound => {
@@ -668,8 +727,38 @@ impl AdapterRuntime {
                         ts,
                     )?;
                     self.adapter.persist(&self.writer, &self.config.db_path)?;
-                    self.release_submission_guard(&key, &target.task_id, ts)
-                        .await?;
+                    if let Err(err) = self
+                        .release_submission_guard(&key, &target.task_id, ts)
+                        .await
+                    {
+                        eprintln!(
+                            "goldbach-adapter failed to release guard after query NotFound for {key}: {err}"
+                        );
+                        release_errors += 1;
+                        first_release_err.get_or_insert(err);
+                    }
+                }
+                QueryStatusOutcome::Rejected { reason } => {
+                    self.adapter.record_fact(
+                        &self.writer,
+                        GatewayFact::StatusRejected {
+                            key: key.clone(),
+                            attempt,
+                            reason,
+                        },
+                        ts,
+                    )?;
+                    self.adapter.persist(&self.writer, &self.config.db_path)?;
+                    if let Err(err) = self
+                        .release_submission_guard(&key, &target.task_id, ts)
+                        .await
+                    {
+                        eprintln!(
+                            "goldbach-adapter failed to release guard after query Rejected for {key}: {err}"
+                        );
+                        release_errors += 1;
+                        first_release_err.get_or_insert(err);
+                    }
                 }
                 QueryStatusOutcome::Unavailable => {
                     uncertain += 1;
@@ -696,7 +785,7 @@ impl AdapterRuntime {
                 continue;
             };
             let target = candidate.target.clone();
-            if self.config.task_gateway && !bridge.checkout_ready(&target.task_id) {
+            if !bridge.checkout_ready(&target.task_id) {
                 deferred += 1;
                 continue;
             }
@@ -722,6 +811,15 @@ impl AdapterRuntime {
                     continue;
                 }
             };
+            if let Some((_, ref account)) = target.binding {
+                if !account.trim().is_empty() {
+                    self.adapter
+                        .submissions
+                        .get_mut(&key)
+                        .unwrap()
+                        .dispatch_account = Some(account.trim().to_string());
+                }
+            }
             if let Some(ref gid) = guard_id {
                 let durable = self.adapter.submissions.get_mut(&key).unwrap();
                 durable.dispatch_guard_id = Some(gid.clone());
@@ -758,6 +856,7 @@ impl AdapterRuntime {
                     bench_id: self.config.bench_id.clone(),
                     kind: self.config.work_kind.clone(),
                     content_sha256: target.source_sha256.clone(),
+                    evidence_level: Some("l2_merged".into()),
                 };
                 if self
                     .host
@@ -824,8 +923,16 @@ impl AdapterRuntime {
                         self.adapter = prior;
                         return Err(error);
                     }
-                    self.release_submission_guard(&key, &target.task_id, ts)
-                        .await?;
+                    if let Err(err) = self
+                        .release_submission_guard(&key, &target.task_id, ts)
+                        .await
+                    {
+                        eprintln!(
+                            "goldbach-adapter failed to release guard after submit Accepted for {key}: {err}"
+                        );
+                        release_errors += 1;
+                        first_release_err.get_or_insert(err);
+                    }
                     sent += 1;
                 }
                 SubmitOutcome::ConfirmedAbsent {
@@ -843,8 +950,16 @@ impl AdapterRuntime {
                         ts,
                     )?;
                     self.adapter.persist(&self.writer, &self.config.db_path)?;
-                    self.release_submission_guard(&key, &target.task_id, ts)
-                        .await?;
+                    if let Err(err) = self
+                        .release_submission_guard(&key, &target.task_id, ts)
+                        .await
+                    {
+                        eprintln!(
+                            "goldbach-adapter failed to release guard after submit ConfirmedAbsent for {key}: {err}"
+                        );
+                        release_errors += 1;
+                        first_release_err.get_or_insert(err);
+                    }
                     deferred += 1;
                 }
                 SubmitOutcome::OutcomeUnknown => {
@@ -923,6 +1038,13 @@ impl AdapterRuntime {
                     )?;
                 }
             }
+        }
+
+        if let Some(err) = first_release_err {
+            eprintln!(
+                "goldbach-adapter dispatch tick completed with {release_errors} guard release error(s)"
+            );
+            return Err(err);
         }
 
         Ok(json!({
@@ -1025,6 +1147,7 @@ impl AdapterRuntime {
             report_stuck: false,
             frozen_request_body: None,
             frozen_uid_members: None,
+            row_version: 1,
         };
         let (desk, data_json) = CutoverStore::prepare_staged_pass_row(&pass)?;
         let desk = desk.to_string();
@@ -1043,23 +1166,66 @@ impl AdapterRuntime {
         Ok(())
     }
 
-    /// JSON status summary (never includes any tokens or secrets).
-    pub fn status_summary(&self) -> Result<Value, RuntimeError> {
-        let sync = self.store.load_sync_checkpoint(Source::Host)?;
-        let passes = self.store.list_staged_passes()?;
-        let events = self.store.list_ledger_events()?;
-        let unpushed = self.store.unpushed_ledger_events()?.len();
-        let congestion = self.store.load_congestion_snapshot()?;
-        let breaker = self.store.load_breaker_snapshot()?;
+    /// Lock-free, read-only status summary against rollback-journal SQLite.
+    /// Never acquires `DispatchLock` or creates/mutates database files.
+    pub fn status_readonly(config: &RuntimeConfig) -> Result<Value, RuntimeError> {
+        config.validate()?;
+        let writer = Writer::new(config.writer_id.clone(), config.writer_epoch)?;
+        if !config.db_path.exists() {
+            let sync = SyncCheckpoint {
+                source: Source::Host.key().to_string(),
+                version: 0,
+                progress: Progress::read(&Value::Null)
+                    .ok_or_else(|| StoreError::Decode("default progress failed".into()))?,
+            };
+            return Ok(json!({
+                "db_initialized": false,
+                "project_id": config.project_id,
+                "desk": config.desk,
+                "problems": config.problems(),
+                "task_gateway": config.task_gateway,
+                "writer": writer,
+                "contiguous_position": 0,
+                "submissions": 0,
+                "archived_submissions": 0,
+                "pending_queries": 0,
+                "sync_checkpoint": sync,
+                "staged_passes": 0,
+                "ledger_events": 0,
+                "unpushed_ledger_events": 0,
+                "congestion_records": 0,
+                "breaker_records": 0,
+            }));
+        }
+        let adapter = Adapter::load(&config.db_path)?;
+        let store = CutoverStore::open_readonly(&config.db_path)?;
+        Self::build_status_summary(config, &adapter.writer, &adapter, &store)
+    }
+
+    fn build_status_summary(
+        config: &RuntimeConfig,
+        writer: &Writer,
+        adapter: &Adapter,
+        store: &CutoverStore,
+    ) -> Result<Value, RuntimeError> {
+        let sync = store.load_sync_checkpoint(Source::Host)?;
+        let passes = store.list_staged_passes()?;
+        let events = store.list_ledger_events()?;
+        let unpushed = store.unpushed_ledger_events()?.len();
+        let congestion = store.load_congestion_snapshot()?;
+        let breaker = store.load_breaker_snapshot()?;
+        let archived = adapter.archived_submission_count()?;
         Ok(json!({
-            "project_id": self.config.project_id,
-            "desk": self.config.desk,
-            "problems":self.config.problems(),
-            "task_gateway":self.config.task_gateway,
-            "writer": self.writer,
-            "contiguous_position": self.adapter.contiguous_position,
-            "submissions": self.adapter.submissions.len(),
-            "pending_queries": self.adapter.pending_queries().len(),
+            "db_initialized": true,
+            "project_id": config.project_id,
+            "desk": config.desk,
+            "problems": config.problems(),
+            "task_gateway": config.task_gateway,
+            "writer": writer,
+            "contiguous_position": adapter.contiguous_position,
+            "submissions": adapter.submissions.len(),
+            "archived_submissions": archived,
+            "pending_queries": adapter.pending_queries().len(),
             "sync_checkpoint": sync,
             "staged_passes": passes.len(),
             "ledger_events": events.len(),
@@ -1067,6 +1233,11 @@ impl AdapterRuntime {
             "congestion_records": congestion.records.len(),
             "breaker_records": breaker.records.len(),
         }))
+    }
+
+    /// JSON status summary (never includes any tokens or secrets).
+    pub fn status_summary(&self) -> Result<Value, RuntimeError> {
+        Self::build_status_summary(&self.config, &self.writer, &self.adapter, &self.store)
     }
 
     /// Resilient daemon loop with graceful `SIGINT` / `SIGTERM` shutdown.
@@ -1098,11 +1269,13 @@ impl AdapterRuntime {
                     if let Err(err) = self.settle_tick(&[], s).await {
                         eprintln!("settle tick failed (will retry): {err}");
                     }
-                    if let Err(err) = self.congestion_tick(s).await {
-                        eprintln!("congestion tick failed (will retry): {err}");
-                    }
-                    if let Err(err) = self.breaker_tick_from_host(s).await {
-                        eprintln!("breaker tick failed (will retry): {err}");
+                    if !self.config.task_gateway {
+                        if let Err(err) = self.congestion_tick(s).await {
+                            eprintln!("congestion tick failed (will retry): {err}");
+                        }
+                        if let Err(err) = self.breaker_tick_from_host(s).await {
+                            eprintln!("breaker tick failed (will retry): {err}");
+                        }
                     }
                 }
             }
@@ -1210,7 +1383,10 @@ mod dispatch_lock_tests {
             work_kind: "theorem".into(),
             desk: "D1".into(),
             desks: vec![],
+            goldbach_account: None,
             task_gateway: false,
+            allow_unguarded_task_gateway: false,
+            max_list_pages: crate::config::DEFAULT_MAX_LIST_PAGES,
             writer_id: "w1".into(),
             writer_epoch: 1,
             full_sync_interval_secs: 300.,

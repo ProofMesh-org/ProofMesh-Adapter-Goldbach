@@ -1,8 +1,8 @@
 //! Signed distributions settlement/reversal loop, Host settlement sink push,
 //! reflux congestion scan, and task breaker evaluation.
 
-use super::{work_track_id, AdapterRuntime, RuntimeError, MAX_REPORT_ATTEMPTS};
-use crate::adapter::SubmissionStatus;
+use super::{work_track_id, AdapterRuntime, DispatchLock, RuntimeError, MAX_REPORT_ATTEMPTS};
+use crate::adapter::{Adapter, AdapterError, SubmissionStatus};
 use crate::cutover_store::StoreError;
 use crate::goldbach_report::{
     apply_report_result, build_distribution_payload, ApplyOutcome, BatchIdentity, ReportOutcome,
@@ -28,6 +28,8 @@ impl AdapterRuntime {
         recheck_batches: &[(&str, &str)],
         now: f64,
     ) -> Result<Value, RuntimeError> {
+        let _lock =
+            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
         let (Some(secret), Some(signer_uid)) = (
             self.config.report_secret.as_deref(),
             self.config.report_signer_uid,
@@ -55,10 +57,12 @@ impl AdapterRuntime {
             if !explicit_recheck && !pass.reportable() {
                 continue;
             }
+            let mut row_version = pass.row_version;
             if !explicit_recheck && pass.report_attempts >= MAX_REPORT_ATTEMPTS {
                 self.store.update_pass_transport(
                     desk,
                     &pass.receipt_key,
+                    row_version,
                     pass.reported,
                     pass.report_attempts,
                     true,
@@ -100,16 +104,19 @@ impl AdapterRuntime {
                 let encoded = serde_json::to_string(&payload).map_err(StoreError::Json)?;
                 let frozen_uids = uid_members_for_body(&encoded, &roster);
                 // Persist frozen body & UID mapping BEFORE the first send.
-                self.store.update_pass_transport(
+                if let Some(next_version) = self.store.update_pass_transport(
                     desk,
                     &pass.receipt_key,
+                    row_version,
                     pass.reported,
                     attempts,
                     pass.report_stuck,
                     Some(&encoded),
                     frozen_uids.as_deref(),
                     now,
-                )?;
+                )? {
+                    row_version = next_version;
+                }
                 encoded
             };
 
@@ -126,6 +133,7 @@ impl AdapterRuntime {
                         self.store.update_pass_transport(
                             desk,
                             &pass.receipt_key,
+                            row_version,
                             false,
                             attempts,
                             stuck,
@@ -147,16 +155,6 @@ impl AdapterRuntime {
                             now,
                         ) {
                             Ok(ApplyOutcome::Applied) => {
-                                self.store.update_pass_transport(
-                                    desk,
-                                    &pass.receipt_key,
-                                    true,
-                                    attempts,
-                                    false,
-                                    None,
-                                    None,
-                                    now,
-                                )?;
                                 if matches!(outcome, ReportOutcome::Reversed) {
                                     reversed += 1;
                                 } else {
@@ -177,6 +175,7 @@ impl AdapterRuntime {
                                 self.store.update_pass_transport(
                                     desk,
                                     &pass.receipt_key,
+                                    row_version,
                                     pass.reported,
                                     attempts,
                                     stuck,
@@ -199,6 +198,7 @@ impl AdapterRuntime {
                     self.store.update_pass_transport(
                         desk,
                         &pass.receipt_key,
+                        row_version,
                         pass.reported,
                         attempts,
                         stuck,
@@ -241,9 +241,20 @@ impl AdapterRuntime {
     /// Evaluate reflux congestion against ProofMesh `/api/v4/projects/{project}/work`
     /// and local `Adapter` submissions, persisting the snapshot to SQLite.
     pub async fn congestion_tick(&self, now: f64) -> Result<CongestionSnapshot, RuntimeError> {
+        let _lock =
+            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
+        if self.config.task_gateway {
+            return Ok(self.store.load_congestion_snapshot()?);
+        }
+        let adapter = Adapter::load(&self.config.db_path)?;
+        if adapter.writer != self.writer {
+            return Err(RuntimeError::Adapter(AdapterError::Fenced));
+        }
         let mut inputs = BTreeMap::new();
         let mut after: Option<String> = None;
-        for _ in 0..200 {
+        let max_pages = self.config.max_list_pages.max(1);
+        let mut truncated = true;
+        for _ in 0..max_pages {
             let page = self
                 .host
                 .list_work(&self.config.project_id, after.as_deref(), 50)
@@ -255,6 +266,7 @@ impl AdapterRuntime {
                 .cloned()
                 .unwrap_or_default();
             if items.is_empty() {
+                truncated = false;
                 break;
             }
             let mut last_id = None;
@@ -279,8 +291,7 @@ impl AdapterRuntime {
                 );
                 let track = work_track_id(&self.config.project_id, work_id);
                 let delivery_id = item["delivery_id"].as_str();
-                let matching_subs: Vec<_> = self
-                    .adapter
+                let matching_subs: Vec<_> = adapter
                     .submissions
                     .values()
                     .filter(|s| {
@@ -289,10 +300,13 @@ impl AdapterRuntime {
                             || s.delivery_id == work_id
                     })
                     .collect();
-                let pushback_started = matching_subs.iter().any(|s| s.attempts > 0);
-                let received = matching_subs
+                let in_memory_started = matching_subs.iter().any(|s| s.attempts > 0);
+                let in_memory_received = matching_subs
                     .iter()
                     .any(|s| s.status == SubmissionStatus::Reconciled);
+                let received = in_memory_received
+                    || adapter.is_work_reconciled(&track, delivery_id, work_id)?;
+                let pushback_started = in_memory_started || received;
                 inputs.insert(
                     work_id.to_string(),
                     TaskCongestionInput {
@@ -305,11 +319,27 @@ impl AdapterRuntime {
                     },
                 );
             }
-            let next_after = page["next_after"].as_str().map(str::to_string).or(last_id);
-            if items.len() < 50 || next_after == after {
+            let has_next_cursor = page["next_after"].as_str().is_some_and(|c| !c.is_empty());
+            let next_after = page["next_after"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .or(last_id);
+            if !has_next_cursor || next_after == after {
+                truncated = false;
                 break;
             }
             after = next_after;
+        }
+        if truncated {
+            eprintln!(
+                "goldbach-adapter congestion list_work pagination truncated after {max_pages} pages (project={})",
+                self.config.project_id
+            );
+            return Err(RuntimeError::PaginationTruncated {
+                endpoint: "list_work",
+                max_pages,
+            });
         }
         let previous = self.store.load_congestion_snapshot()?;
         let next = reflux_congestion::scan_snapshot(
@@ -328,12 +358,27 @@ impl AdapterRuntime {
         &self,
         now: f64,
     ) -> Result<BreakerPassOutcome, RuntimeError> {
+        let _lock =
+            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
+        if self.config.task_gateway {
+            return Ok(BreakerPassOutcome {
+                snapshot: self.store.load_breaker_snapshot()?,
+                alerts: Vec::new(),
+                paused_now: Vec::new(),
+            });
+        }
+        let adapter = Adapter::load(&self.config.db_path)?;
+        if adapter.writer != self.writer {
+            return Err(RuntimeError::Adapter(AdapterError::Fenced));
+        }
         let mut active_leases_by_work: BTreeMap<String, i64> = BTreeMap::new();
         let mut false_counts_by_work: BTreeMap<String, i64> = BTreeMap::new();
         let mut all_works: BTreeSet<String> = BTreeSet::new();
+        let max_pages = self.config.max_list_pages.max(1);
 
         let mut after: Option<String> = None;
-        for _ in 0..200 {
+        let mut work_truncated = true;
+        for _ in 0..max_pages {
             let page = self
                 .host
                 .list_work(&self.config.project_id, after.as_deref(), 50)
@@ -345,6 +390,7 @@ impl AdapterRuntime {
                 .cloned()
                 .unwrap_or_default();
             if items.is_empty() {
+                work_truncated = false;
                 break;
             }
             let mut last_id = None;
@@ -363,15 +409,32 @@ impl AdapterRuntime {
                         .or_default() += 1;
                 }
             }
-            let next_after = page["next_after"].as_str().map(str::to_string).or(last_id);
-            if items.len() < 50 || next_after == after {
+            let has_next_cursor = page["next_after"].as_str().is_some_and(|c| !c.is_empty());
+            let next_after = page["next_after"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .or(last_id);
+            if !has_next_cursor || next_after == after {
+                work_truncated = false;
                 break;
             }
             after = next_after;
         }
+        if work_truncated {
+            eprintln!(
+                "goldbach-adapter breaker list_work pagination truncated after {max_pages} pages (project={})",
+                self.config.project_id
+            );
+            return Err(RuntimeError::PaginationTruncated {
+                endpoint: "list_work",
+                max_pages,
+            });
+        }
 
         let mut del_after: Option<String> = None;
-        for _ in 0..200 {
+        let mut deliveries_truncated = true;
+        for _ in 0..max_pages {
             let page = self
                 .host
                 .list_deliveries(&self.config.project_id, del_after.as_deref(), 50)
@@ -383,6 +446,7 @@ impl AdapterRuntime {
                 .cloned()
                 .unwrap_or_default();
             if items.is_empty() {
+                deliveries_truncated = false;
                 break;
             }
             let mut last_id = None;
@@ -402,19 +466,34 @@ impl AdapterRuntime {
                     *false_counts_by_work.entry(work_id.to_string()).or_default() += 1;
                 }
             }
-            let next_after = page["next_after"].as_str().map(str::to_string).or(last_id);
-            if items.len() < 50 || next_after == del_after {
+            let has_next_cursor = page["next_after"].as_str().is_some_and(|c| !c.is_empty());
+            let next_after = page["next_after"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .or(last_id);
+            if !has_next_cursor || next_after == del_after {
+                deliveries_truncated = false;
                 break;
             }
             del_after = next_after;
+        }
+        if deliveries_truncated {
+            eprintln!(
+                "goldbach-adapter breaker list_deliveries pagination truncated after {max_pages} pages (project={})",
+                self.config.project_id
+            );
+            return Err(RuntimeError::PaginationTruncated {
+                endpoint: "list_deliveries",
+                max_pages,
+            });
         }
 
         let staged_passes = self.store.list_staged_passes()?;
         let mut facts = Vec::new();
         for work_id in all_works {
             let track = work_track_id(&self.config.project_id, &work_id);
-            let sub_stuck = self
-                .adapter
+            let sub_stuck = adapter
                 .submissions
                 .values()
                 .filter(|s| {
