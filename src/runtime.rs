@@ -444,7 +444,7 @@ impl AdapterRuntime {
                 continue;
             };
             let target = candidate.target;
-            let effect = self.adapter.record_fact(
+            let effect = self.adapter.record_fact_with_production_jitter(
                 &self.writer,
                 GatewayFact::RecheckConfirmed {
                     key,
@@ -516,7 +516,7 @@ impl AdapterRuntime {
             .map(|s| (s.key.clone(), s.attempts))
             .collect();
         for (key, attempt) in crashed_dispatching {
-            self.adapter.record_fact(
+            self.adapter.record_fact_with_production_jitter(
                 &self.writer,
                 GatewayFact::OutcomeUnknown { key, attempt },
                 ts,
@@ -635,7 +635,7 @@ impl AdapterRuntime {
                     }
                     let prior = self.adapter.clone();
                     let committed = (|| -> Result<(), RuntimeError> {
-                        self.adapter.record_fact(
+                        self.adapter.record_fact_with_production_jitter(
                             &self.writer,
                             GatewayFact::Receipt {
                                 key: key.clone(),
@@ -662,7 +662,7 @@ impl AdapterRuntime {
                     reconciled += 1;
                 }
                 QueryStatusOutcome::NotFound => {
-                    self.adapter.record_fact(
+                    self.adapter.record_fact_with_production_jitter(
                         &self.writer,
                         GatewayFact::StatusNotFound {
                             key: key.clone(),
@@ -710,7 +710,7 @@ impl AdapterRuntime {
                 .as_ref()
                 .map(|_| uuid::Uuid::new_v4().to_string());
             let environment_digest = self.guard_environment_digest();
-            let effect = self.adapter.record_fact(
+            let effect = self.adapter.record_fact_with_production_jitter(
                 &self.writer,
                 GatewayFact::DispatchStarted { key: key.clone() },
                 ts,
@@ -837,7 +837,7 @@ impl AdapterRuntime {
                 } => {
                     let prior = self.adapter.clone();
                     let committed = (|| -> Result<(), RuntimeError> {
-                        self.adapter.record_fact(
+                        self.adapter.record_fact_with_production_jitter(
                             &self.writer,
                             GatewayFact::Receipt {
                                 key: key.clone(),
@@ -869,7 +869,7 @@ impl AdapterRuntime {
                     http_status,
                     retry_after_ms,
                 } => {
-                    self.adapter.record_fact(
+                    self.adapter.record_fact_with_production_jitter(
                         &self.writer,
                         GatewayFact::ConfirmedAbsent {
                             key: key.clone(),
@@ -890,7 +890,7 @@ impl AdapterRuntime {
                         sub.dispatch_guard_phase =
                             Some(crate::adapter::DispatchGuardPhase::Unknown);
                     }
-                    self.adapter.record_fact(
+                    self.adapter.record_fact_with_production_jitter(
                         &self.writer,
                         GatewayFact::OutcomeUnknown {
                             key: key.clone(),

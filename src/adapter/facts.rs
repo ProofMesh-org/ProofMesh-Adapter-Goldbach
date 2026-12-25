@@ -17,14 +17,13 @@ impl Adapter {
         }
     }
 
-    fn retry_delay_ms(&self, attempt: u32) -> Option<u64> {
+    fn retry_delay_ms(&self, attempt: u32, jitter_sample: f64) -> Option<u64> {
         let policy = Backoff {
             base_seconds: self.config.backoff_base_ms as f64 / 1000.,
             max_seconds: self.config.backoff_max_ms as f64 / 1000.,
             jitter_ratio: 0.25,
         };
-        // Offline replay fixes the jitter sample; production jitter is owned by the transport.
-        let seconds = policy.delay(u64::from(attempt), 0.5)?;
+        let seconds = policy.delay(u64::from(attempt), jitter_sample)?;
         Some((seconds * 1000.).round() as u64)
     }
 
@@ -33,6 +32,7 @@ impl Adapter {
         key: &str,
         now_ms: u64,
         retry_after_ms: Option<u64>,
+        jitter_sample: f64,
     ) -> Result<Effect, AdapterError> {
         let attempts = self
             .submissions
@@ -40,7 +40,7 @@ impl Adapter {
             .ok_or_else(|| AdapterError::UnknownSubmission(key.to_string()))?
             .attempts;
         let delay = self
-            .retry_delay_ms(attempts)
+            .retry_delay_ms(attempts, jitter_sample)
             .ok_or(AdapterError::InvalidInput("invalid retry policy"))?;
         let retry_floor = now_ms.saturating_add(retry_after_ms.unwrap_or(0));
         let until_ms = now_ms.saturating_add(delay).max(retry_floor);
@@ -66,8 +66,34 @@ impl Adapter {
         fact: GatewayFact,
         now_ms: u64,
     ) -> Result<Effect, AdapterError> {
+        self.record_fact_with_jitter_sample(actor, fact, now_ms, 0.5)
+    }
+
+    /// Record a production fact with a fresh jitter sample. Offline replay uses
+    /// `record_fact`, which intentionally keeps the historical midpoint sample.
+    pub fn record_fact_with_production_jitter(
+        &mut self,
+        actor: &Writer,
+        fact: GatewayFact,
+        now_ms: u64,
+    ) -> Result<Effect, AdapterError> {
+        let entropy = uuid::Uuid::new_v4().as_u128();
+        let sample = (entropy >> 75) as u64 as f64 / ((1_u64 << 53) - 1) as f64;
+        self.record_fact_with_jitter_sample(actor, fact, now_ms, sample)
+    }
+
+    pub fn record_fact_with_jitter_sample(
+        &mut self,
+        actor: &Writer,
+        fact: GatewayFact,
+        now_ms: u64,
+        jitter_sample: f64,
+    ) -> Result<Effect, AdapterError> {
         self.ensure_writer(actor)?;
         self.check_clock(now_ms)?;
+        if !(0.0..=1.0).contains(&jitter_sample) || !jitter_sample.is_finite() {
+            return Err(AdapterError::InvalidInput("invalid retry jitter sample"));
+        }
         // A redelivered negative result is evidence for one attempt only.
         // A verified positive receipt remains valid for the business key.
         match &fact {
@@ -84,12 +110,17 @@ impl Adapter {
             }
             _ => {}
         }
-        let effect = self.apply_fact(fact, now_ms)?;
+        let effect = self.apply_fact(fact, now_ms, jitter_sample)?;
         self.updated_at_ms = now_ms;
         Ok(effect)
     }
 
-    fn apply_fact(&mut self, fact: GatewayFact, now_ms: u64) -> Result<Effect, AdapterError> {
+    fn apply_fact(
+        &mut self,
+        fact: GatewayFact,
+        now_ms: u64,
+        jitter_sample: f64,
+    ) -> Result<Effect, AdapterError> {
         let effect = match fact {
             GatewayFact::GatewayOffline { until_ms } => {
                 if until_ms < now_ms {
@@ -234,7 +265,14 @@ impl Adapter {
                 let Some(class) = classify_http_error(http_status) else {
                     return Err(AdapterError::InvalidInput("unclassified HTTP status"));
                 };
-                self.confirm_absent(key, now_ms, Some(http_status), class, retry_after_ms)?
+                self.confirm_absent(
+                    key,
+                    now_ms,
+                    Some(http_status),
+                    class,
+                    retry_after_ms,
+                    jitter_sample,
+                )?
             }
             GatewayFact::StatusNotFound { key, .. } => {
                 let status = self
@@ -248,7 +286,14 @@ impl Adapter {
                 ) {
                     return Err(self.invalid_transition(&key));
                 }
-                self.confirm_absent(key, now_ms, None, ErrorClass::Retryable, None)?
+                self.confirm_absent(
+                    key,
+                    now_ms,
+                    None,
+                    ErrorClass::Retryable,
+                    None,
+                    jitter_sample,
+                )?
             }
             GatewayFact::Receipt {
                 key,
@@ -323,6 +368,7 @@ impl Adapter {
         http_status: Option<u16>,
         class: ErrorClass,
         retry_after_ms: Option<u64>,
+        jitter_sample: f64,
     ) -> Result<Effect, AdapterError> {
         let current = self.submissions.get(&key).expect("submission exists");
         if current.withdrawn {
@@ -357,7 +403,7 @@ impl Adapter {
         } else if !self.authorized_for(current) {
             // A pause must not charge the shared circuit or erase the transport's retry floor.
             let delay = self
-                .retry_delay_ms(current.attempts)
+                .retry_delay_ms(current.attempts, jitter_sample)
                 .ok_or(AdapterError::InvalidInput("invalid retry policy"))?;
             let sub = self.submission_mut(&key)?;
             sub.status = SubmissionStatus::Paused;
@@ -374,7 +420,7 @@ impl Adapter {
                     .unwrap_or_else(|| "confirmed_absent_after_query".into()),
             );
             sub.updated_at_ms = now_ms;
-            self.schedule_retry(&key, now_ms, retry_after_ms)
+            self.schedule_retry(&key, now_ms, retry_after_ms, jitter_sample)
         }
     }
 }

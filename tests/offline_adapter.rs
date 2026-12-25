@@ -892,6 +892,41 @@ fn confirmed_errors_obey_terminal_retry_after_and_exhaustion_rules() {
 }
 
 #[test]
+fn production_retry_jitter_is_variable_while_offline_replay_stays_deterministic() {
+    fn scheduled_at(sample: Option<f64>, event_id: &str) -> u64 {
+        let actor = writer();
+        let mut adapter = setup().0;
+        let sub = ready(
+            &mut adapter,
+            &actor,
+            accepted(event_id, "demo", event_id, 1, &digest('a')),
+            100,
+        );
+        dispatch(&mut adapter, &actor, &sub.key, 200);
+        let fact = GatewayFact::ConfirmedAbsent {
+            attempt: 1,
+            key: sub.key,
+            http_status: 503,
+            retry_after_ms: None,
+        };
+        let effect = match sample {
+            Some(sample) => adapter
+                .record_fact_with_jitter_sample(&actor, fact, 201, sample)
+                .unwrap(),
+            None => adapter.record_fact(&actor, fact, 201).unwrap(),
+        };
+        let Effect::RetryScheduled { at_ms, .. } = effect else {
+            panic!("expected retry scheduling")
+        };
+        at_ms
+    }
+
+    assert_eq!(scheduled_at(Some(0.0), "jitter-low"), 1_701);
+    assert_eq!(scheduled_at(Some(1.0), "jitter-high"), 2_701);
+    assert_eq!(scheduled_at(None, "jitter-offline"), 2_201);
+}
+
+#[test]
 fn circuit_breaker_defers_dispatch_then_allows_a_probe_after_cooldown() {
     let actor = writer();
     let mut adapter = Adapter::new(&actor.id, actor.epoch)
