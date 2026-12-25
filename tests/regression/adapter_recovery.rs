@@ -144,8 +144,11 @@ fn early_return_must_keep_clock_monotonic() {
 }
 #[test]
 fn checkpoint_after_ignored_events() {
+    // Stress the persisted receipt/cursor path with enough events to exercise
+    // the index without paying a 50k SQLite round-trip in every CI run.
+    const IGNORED_EVENTS: u64 = 1_000;
     let (mut a, w) = setup();
-    for i in 1..=50000u64 {
+    for i in 1..=IGNORED_EVENTS {
         let mut env = accepted(&format!("e{i}"), "demo", "d", 1, &digest('a'));
         env.position = i;
         env.event.root = false;
@@ -155,19 +158,20 @@ fn checkpoint_after_ignored_events() {
     let path = temp_state("ignored");
     a.persist(&w, &path).unwrap();
     let mut restored = Adapter::load(&path).unwrap();
-    assert_eq!(restored.contiguous_position, 50000);
+    assert_eq!(restored.contiguous_position, IGNORED_EVENTS);
     assert!(restored.submissions.is_empty());
     let mut first = accepted("e1", "demo", "d", 1, &digest('a'));
     first.event.root = false;
+    let after_checkpoint = IGNORED_EVENTS + 11;
     assert!(
         restored
-            .ingest(&w, first.clone(), 50011)
+            .ingest(&w, first.clone(), after_checkpoint)
             .unwrap()
             .deduplicated
     );
     first.event.root = true;
     assert!(matches!(
-        restored.ingest(&w, first, 50012),
+        restored.ingest(&w, first, after_checkpoint + 1),
         Err(AdapterError::EventIdConflict(_))
     ));
     std::fs::remove_file(path).unwrap();
