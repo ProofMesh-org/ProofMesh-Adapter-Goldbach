@@ -317,6 +317,8 @@ impl AdapterRuntime {
         let mut inputs = BTreeMap::new();
         let mut after: Option<String> = None;
         let max_pages = self.config.max_list_pages.max(1);
+        let mut receipts = adapter.work_receipt_reader()?;
+        let mut active = None;
         let mut truncated = true;
         for _ in 0..max_pages {
             let page = self
@@ -327,73 +329,66 @@ impl AdapterRuntime {
                 .get("items")
                 .or_else(|| page.get("work"))
                 .and_then(Value::as_array)
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
-            if items.is_empty() {
-                truncated = false;
-                break;
-            }
-            let mut last_id = None;
-            for item in &items {
+            let mut page_inputs = Vec::with_capacity(items.len());
+            for item in items {
                 let Some(work_id) = item["work_id"].as_str() else {
                     continue;
                 };
-                last_id = Some(work_id.to_string());
-                let status = item["status"].as_str().unwrap_or("OPEN").to_string();
-                let verification_status = item["verification_status"].as_str().unwrap_or("");
+                let status = item["status"].as_str().unwrap_or("OPEN");
+                let completed = reflux_congestion::is_completed(status);
                 let leaves_total = item["leaves_total"].as_i64().unwrap_or(1);
-                let leaves_verified = item["leaves_verified"].as_i64().unwrap_or(
-                    if matches!(
-                        status.as_str(),
-                        "ACCEPTED" | "GOLDBACH_PROVED" | "MERGED" | "PREFLIGHT_PASSED"
-                    ) || (status == "SUBMITTED" && verification_status == "verified")
-                    {
+                let verified = completed
+                    || (status == "SUBMITTED" && item["verification_status"] == "verified");
+                let mut input = TaskCongestionInput {
+                    task_status: status.to_string(),
+                    leaves_total,
+                    leaves_verified: item["leaves_verified"].as_i64().unwrap_or(if verified {
                         leaves_total
                     } else {
                         0
-                    },
-                );
-                let track = work_track_id(&self.config.project_id, work_id);
+                    }),
+                    is_goldbach_gap: crate::is_goldbach_gap_id(work_id),
+                    pushback_started: false,
+                    received: false,
+                };
                 let delivery_id = item["delivery_id"].as_str();
-                let matching_subs: Vec<_> = adapter
-                    .submissions
-                    .values()
-                    .filter(|s| {
-                        s.project_id == track
-                            || delivery_id.is_some_and(|did| s.delivery_id == did)
-                            || s.delivery_id == work_id
-                    })
-                    .collect();
-                let in_memory_started = matching_subs.iter().any(|s| s.attempts > 0);
-                let in_memory_received = matching_subs
-                    .iter()
-                    .any(|s| s.status == SubmissionStatus::Reconciled);
-                let received = in_memory_received
-                    || adapter.is_work_reconciled(&track, delivery_id, work_id)?;
-                let pushback_started = in_memory_started || received;
-                inputs.insert(
-                    work_id.to_string(),
-                    TaskCongestionInput {
-                        task_status: status,
-                        leaves_total,
-                        leaves_verified,
-                        is_goldbach_gap: crate::is_goldbach_gap_id(work_id),
-                        pushback_started,
-                        received,
-                    },
-                );
+                let mut pending_track = None;
+                if input.is_goldbach_gap && completed {
+                    let (started, received) = active.get_or_insert_with(|| adapter.pushback_ids());
+                    let track = work_track_id(&self.config.project_id, work_id);
+                    input.received = received.matches(&track, delivery_id, work_id);
+                    input.pushback_started =
+                        input.received || started.matches(&track, delivery_id, work_id);
+                    if !input.received {
+                        pending_track = Some(track);
+                    }
+                }
+                page_inputs.push((work_id, delivery_id, pending_track, input));
             }
-            let has_next_cursor = page["next_after"].as_str().is_some_and(|c| !c.is_empty());
-            let next_after = page["next_after"]
-                .as_str()
-                .filter(|c| !c.is_empty())
-                .map(str::to_string)
-                .or(last_id);
-            if !has_next_cursor || next_after == after {
+            let mut pending = crate::adapter::WorkIds::default();
+            for (work, delivery, track, _) in &page_inputs {
+                if let Some(track) = track {
+                    pending.tracks.insert(track.as_str());
+                    pending.deliveries.insert(*work);
+                    pending.deliveries.extend(*delivery);
+                }
+            }
+            let received = receipts.page(&pending)?;
+            for (work, delivery, track, mut input) in page_inputs {
+                if track.is_some_and(|t| received.matches(&t, delivery, work)) {
+                    input.received = true;
+                    input.pushback_started = true;
+                }
+                inputs.insert(work.to_string(), input);
+            }
+            let next_after = page["next_after"].as_str().filter(|c| !c.is_empty());
+            if items.is_empty() || next_after.is_none() || next_after == after.as_deref() {
                 truncated = false;
                 break;
             }
-            after = next_after;
+            after = next_after.map(str::to_string);
         }
         if truncated {
             eprintln!(

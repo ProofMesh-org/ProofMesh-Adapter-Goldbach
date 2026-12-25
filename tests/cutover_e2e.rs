@@ -4044,6 +4044,9 @@ async fn pagination_truncation_fails_loud_across_ingest_sync_congestion_and_brea
     assert!(rt.breaker_tick_from_host(110.0).await.is_ok());
 }
 
+#[path = "regression/congestion_scan.rs"]
+mod congestion_scan;
+
 fn archive_bulk_terminal_submissions(rt: &mut AdapterRuntime, template_key: &str, count: u64) {
     let template = rt.adapter.submissions[template_key].clone();
     let base_ms = rt.adapter.updated_at_ms.max(10);
