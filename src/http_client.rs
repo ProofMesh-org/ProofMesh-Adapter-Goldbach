@@ -61,6 +61,8 @@ pub enum TransportError {
     RequestTooLarge { limit: usize },
     #[error("malformed response payload")]
     Decode,
+    #[error("gateway command did not start")]
+    CommandNotStarted,
     #[error("gateway command failed: {0}")]
     Command(&'static str),
 }
@@ -548,6 +550,9 @@ pub enum SubmitOutcome {
         http_status: u16,
         retry_after_ms: Option<u64>,
     },
+    /// The submit command provably never started. Only local, fixed reason codes
+    /// belong here. Once started, any ambiguity requires a status query.
+    LocalPreconditionFailed { reason: &'static str },
     /// Network timeout, non-zero CLI exit, or malformed response: MUST reconcile
     /// via `query_status` before any retry is permitted.
     OutcomeUnknown,
@@ -603,6 +608,12 @@ pub trait GatewayBridge: Send + Sync {
     /// Defer before recording an attempt if the operator has not mounted the checkout.
     fn checkout_ready(&self, _task_id: &str) -> bool {
         true
+    }
+    /// Read-only preflight before consuming an attempt or acquiring a Host guard.
+    fn check_checkout(&self, target: &DispatchTarget) -> Result<(), &'static str> {
+        self.checkout_ready(&target.task_id)
+            .then_some(())
+            .ok_or("checkout_unmounted")
     }
     /// Submit a verified delivery once. Ambiguous failures MUST return `OutcomeUnknown`.
     fn submit<'a>(&'a self, target: &'a DispatchTarget) -> BoxFuture<'a, SubmitOutcome>;
@@ -943,46 +954,36 @@ fn hash_checkout_proof(checkout: &Path) -> Option<String> {
 
 /// Verify or stage `target.content` inside `checkout` and return the verified
 /// SHA-256 computed from the file on disk.
-fn verify_or_stage_checkout_proof(checkout: &Path, target: &DispatchTarget) -> Result<String, u16> {
-    if sha256_hex(target.content.as_bytes()) != target.source_sha256 {
-        return Err(422);
-    }
-    if let Some(lease_file) = lease_declared_proof_file(checkout) {
-        let Some(disk_bytes) =
-            read_regular_bounded(checkout, &lease_file, MAX_CATALOGUE_OUTPUT_BYTES)
-        else {
-            return Err(409);
-        };
-        let disk_sha = sha256_hex(&disk_bytes);
-        if disk_sha != target.source_sha256 {
-            return Err(409);
+fn verify_or_stage_checkout_proof(
+    checkout: &Path,
+    target: &DispatchTarget,
+) -> Result<String, &'static str> {
+    let staged_path = if let Some(lease_file) = lease_declared_proof_file(checkout) {
+        lease_file
+    } else if target.binding.is_some() {
+        return Err("lease_mismatch");
+    } else {
+        let staged_path = checkout.join("proof.lean");
+        if let Ok(meta) = std::fs::symlink_metadata(&staged_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("proof_verification_failed");
+            }
         }
-        return Ok(disk_sha);
-    }
-    let staged_path = checkout.join("proof.lean");
-    if let Ok(meta) = std::fs::symlink_metadata(&staged_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(409);
+        let tmp_path = checkout.join(format!(".proof.lean.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp_path, target.content.as_bytes()).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("proof_stage_failed");
         }
-    }
-    let tmp_path = checkout.join(format!(".proof.lean.tmp.{}", std::process::id()));
-    if std::fs::write(&tmp_path, target.content.as_bytes()).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(500);
-    }
-    if std::fs::rename(&tmp_path, &staged_path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(500);
-    }
-    let Some(disk_bytes) = read_regular_bounded(checkout, &staged_path, MAX_CATALOGUE_OUTPUT_BYTES)
-    else {
-        return Err(409);
+        if std::fs::rename(&tmp_path, &staged_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("proof_stage_failed");
+        }
+        staged_path
     };
-    let disk_sha = sha256_hex(&disk_bytes);
-    if disk_sha != target.source_sha256 {
-        return Err(409);
-    }
-    Ok(disk_sha)
+    read_regular_bounded(checkout, &staged_path, MAX_CATALOGUE_OUTPUT_BYTES)
+        .map(|bytes| sha256_hex(&bytes))
+        .filter(|sha| sha == &target.source_sha256)
+        .ok_or("proof_verification_failed")
 }
 
 fn run_git(dir: &Path, args: &[&std::ffi::OsStr]) -> Option<std::process::Output> {
@@ -1233,20 +1234,31 @@ impl GoldbachCliBridge {
     }
 
     /// Resolve a per-gap checkout directory strictly inside canonical `state_dir`.
-    fn resolve_checkout_dir(&self, task_id: &str) -> Option<PathBuf> {
+    fn resolve_checkout_dir(&self, task_id: &str) -> Result<PathBuf, &'static str> {
         if task_id.len() > 200 || !crate::is_goldbach_gap_id(task_id) {
-            return None;
+            return Err("invalid_checkout");
         }
         let candidate = self.state_dir.join(task_id);
-        let meta = std::fs::symlink_metadata(&candidate).ok()?;
+        let meta = candidate.symlink_metadata().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "checkout_unmounted",
+            _ => "invalid_checkout",
+        })?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
-            return None;
+            return Err("invalid_checkout");
         }
-        let canon = candidate.canonicalize().ok()?;
+        let canon = candidate.canonicalize().map_err(|_| "invalid_checkout")?;
         if canon.parent() != Some(self.state_dir.as_path()) || !canon.is_dir() {
-            return None;
+            return Err("invalid_checkout");
         }
-        Some(canon)
+        Ok(canon)
+    }
+
+    fn submission_checkout(&self, task_id: &str) -> Result<PathBuf, &'static str> {
+        let dir = self.resolve_checkout_dir(task_id)?;
+        if self.require_git_checkout && verified_git_dir(&dir).is_none() {
+            return Err("invalid_checkout");
+        }
+        Ok(dir)
     }
 
     fn run_cli_blocking(
@@ -1274,9 +1286,8 @@ impl GoldbachCliBridge {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| TransportError::Command("spawn failed"))?;
+        let mut child = cmd.spawn().map_err(|_| TransportError::CommandNotStarted)?;
+        #[cfg(unix)]
         let pid = child.id();
         let stdout_pipe = child
             .stdout
@@ -1376,37 +1387,26 @@ impl GoldbachCliBridge {
     }
 
     fn submit_blocking(&self, target: &DispatchTarget) -> SubmitOutcome {
-        let Some(dir) = self.resolve_checkout_dir(&target.task_id) else {
-            let unmounted_valid_gap = target.task_id.len() <= 200
-                && crate::is_goldbach_gap_id(&target.task_id)
-                && std::fs::symlink_metadata(self.state_dir.join(&target.task_id))
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-            return if unmounted_valid_gap {
-                SubmitOutcome::ConfirmedAbsent {
-                    http_status: 503,
-                    retry_after_ms: Some(30_000),
-                }
-            } else {
-                SubmitOutcome::ConfirmedAbsent {
-                    http_status: 400,
-                    retry_after_ms: None,
-                }
-            };
+        use SubmitOutcome::LocalPreconditionFailed;
+
+        // Revalidate even after preflight. The mount and lease can change while
+        // the runtime acquires its Host guard.
+        let dir = match self.submission_checkout(&target.task_id) {
+            Ok(dir) => dir,
+            Err(reason) => return LocalPreconditionFailed { reason },
         };
         if target.content.is_empty()
             || sha256_hex(target.content.as_bytes()) != target.source_sha256
         {
-            return SubmitOutcome::ConfirmedAbsent {
-                http_status: 422,
-                retry_after_ms: None,
+            return LocalPreconditionFailed {
+                reason: "content_digest_mismatch",
             };
         }
         if target.allow_claim {
             if let Some((problem, account)) = &target.binding {
                 if account.trim().is_empty() {
-                    return SubmitOutcome::ConfirmedAbsent {
-                        http_status: 409,
-                        retry_after_ms: None,
+                    return LocalPreconditionFailed {
+                        reason: "lease_mismatch",
                     };
                 }
                 // Only the opt-in Planner gateway may claim. A missing mount,
@@ -1431,25 +1431,18 @@ impl GoldbachCliBridge {
             }
         }
         if !matches_lease(&dir, target) {
-            return SubmitOutcome::ConfirmedAbsent {
-                http_status: 409,
-                retry_after_ms: None,
+            return LocalPreconditionFailed {
+                reason: "lease_mismatch",
             };
         }
         if lease_declared_proof_file(&dir).is_some() && !stage_task_file(&dir, target) {
-            return SubmitOutcome::ConfirmedAbsent {
-                http_status: 409,
-                retry_after_ms: None,
+            return LocalPreconditionFailed {
+                reason: "proof_stage_failed",
             };
         }
         let disk_sha = match verify_or_stage_checkout_proof(&dir, target) {
             Ok(sha) => sha,
-            Err(status) => {
-                return SubmitOutcome::ConfirmedAbsent {
-                    http_status: status,
-                    retry_after_ms: None,
-                };
-            }
+            Err(reason) => return LocalPreconditionFailed { reason },
         };
 
         // Persist attempt provenance (submission key, version, SHA, Git HEAD,
@@ -1492,9 +1485,8 @@ impl GoldbachCliBridge {
                     registration_id: None,
                 };
                 if write_dispatch_attempt(&dir, &attempt).is_err() {
-                    return SubmitOutcome::ConfirmedAbsent {
-                        http_status: 409,
-                        retry_after_ms: None,
+                    return LocalPreconditionFailed {
+                        reason: "attempt_write_failed",
                     };
                 }
                 Some(attempt)
@@ -1655,12 +1647,15 @@ impl GoldbachCliBridge {
                     SubmitOutcome::OutcomeUnknown
                 }
             }
+            Err(TransportError::CommandNotStarted) => LocalPreconditionFailed {
+                reason: "cli_spawn_failed",
+            },
             Err(_) => SubmitOutcome::OutcomeUnknown,
         }
     }
 
     fn query_status_blocking(&self, target: &DispatchTarget) -> QueryStatusOutcome {
-        let Some(dir) = self.resolve_checkout_dir(&target.task_id) else {
+        let Ok(dir) = self.resolve_checkout_dir(&target.task_id) else {
             // Unmounted / missing / invalid checkout directory MUST NOT return
             // `NotFound`, which would authorize a duplicate submission retry.
             return QueryStatusOutcome::Unavailable;
@@ -1923,8 +1918,15 @@ impl GoldbachCliBridge {
 
 impl GatewayBridge for GoldbachCliBridge {
     fn checkout_ready(&self, task_id: &str) -> bool {
-        self.resolve_checkout_dir(task_id)
-            .is_some_and(|dir| !self.require_git_checkout || verified_git_dir(&dir).is_some())
+        self.submission_checkout(task_id).is_ok()
+    }
+
+    fn check_checkout(&self, target: &DispatchTarget) -> Result<(), &'static str> {
+        let dir = self.submission_checkout(&target.task_id)?;
+        if !target.allow_claim && !matches_lease(&dir, target) {
+            return Err("lease_mismatch");
+        }
+        Ok(())
     }
 
     fn read_catalogue<'a>(
