@@ -3246,7 +3246,7 @@ async fn unknown_outcome_not_found_after_restart_retries_only_after_authoritativ
     assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 1);
     assert_eq!(submission.status, SubmissionStatus::RetryScheduled);
     let retry_at = submission.next_retry_at_ms.unwrap();
-    assert_eq!(retry_at, absent_at + 2_000);
+    assert!((absent_at + 1_500..=absent_at + 2_500).contains(&retry_at));
     assert!(submission.dispatch_guard_id.is_none());
     assert!(state.lock().unwrap().active_guards.is_empty());
 
@@ -4039,9 +4039,10 @@ async fn sending_phase_crash_with_guard_not_found_retries_only_after_backoff() {
     assert_eq!(sub.attempts, 1);
     let retry_at = sub.next_retry_at_ms.unwrap();
     // Runtime ticks are clamped to the persisted clock, which starts at the
-    // SQLite open time; the retry deadline is that tick time plus the 2s
-    // first-attempt backoff (jitter sample fixed at 0.5 by the adapter).
-    assert_eq!(retry_at, recovered.adapter.updated_at_ms + 2_000);
+    // SQLite open time. The first-attempt backoff includes ±25% production
+    // jitter, so the deadline must stay within the documented window.
+    let backoff_base = recovered.adapter.updated_at_ms;
+    assert!((backoff_base + 1_500..=backoff_base + 2_500).contains(&retry_at));
     assert!(sub.dispatch_guard_id.is_none());
     {
         let host = state.lock().unwrap();
