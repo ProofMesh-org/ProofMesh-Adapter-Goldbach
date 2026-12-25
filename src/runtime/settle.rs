@@ -21,19 +21,17 @@ impl AdapterRuntime {
     /// `cluster_roster` when non-empty. Never wipes an existing local roster on
     /// transport error or empty response; falls back to the cached SQLite roster.
     pub(super) async fn sync_roster_from_host(&self) -> Result<Roster, RuntimeError> {
-        if !self.config.task_gateway {
-            match self.host.get_project_roster(&self.config.project_id).await {
-                Ok(live) if !live.is_empty() => {
-                    self.store.save_roster(&live)?;
-                    return Ok(live);
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    eprintln!(
-                        "goldbach-adapter roster sync failed for {}: {err}",
-                        self.config.project_id
-                    );
-                }
+        match self.host.get_project_roster(&self.config.project_id).await {
+            Ok(live) if !live.is_empty() => {
+                self.store.save_roster(&live)?;
+                return Ok(live);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!(
+                    "goldbach-adapter roster sync failed for {}: {err}",
+                    self.config.project_id
+                );
             }
         }
         Ok(self.store.load_roster()?)
@@ -312,9 +310,6 @@ impl AdapterRuntime {
     pub async fn congestion_tick(&self, now: f64) -> Result<CongestionSnapshot, RuntimeError> {
         let _lock =
             DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
-        if self.config.task_gateway {
-            return Ok(self.store.load_congestion_snapshot()?);
-        }
         let adapter = Adapter::load(&self.config.db_path)?;
         if adapter.writer != self.writer {
             return Err(RuntimeError::Adapter(AdapterError::Fenced));
@@ -429,13 +424,6 @@ impl AdapterRuntime {
     ) -> Result<BreakerPassOutcome, RuntimeError> {
         let _lock =
             DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
-        if self.config.task_gateway {
-            return Ok(BreakerPassOutcome {
-                snapshot: self.store.load_breaker_snapshot()?,
-                alerts: Vec::new(),
-                paused_now: Vec::new(),
-            });
-        }
         let adapter = Adapter::load(&self.config.db_path)?;
         if adapter.writer != self.writer {
             return Err(RuntimeError::Adapter(AdapterError::Fenced));

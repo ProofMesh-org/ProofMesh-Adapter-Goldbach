@@ -110,10 +110,6 @@ pub struct RuntimeConfig {
     pub desks: Vec<String>,
     /// Required Goldbach handle binding in multi-desk v4 mode (`PROOFMESH_GOLDBACH_ACCOUNT`).
     pub goldbach_account: Option<String>,
-    /// Explicit operator opt-in for the Planner-only task gateway.
-    pub task_gateway: bool,
-    /// Explicit acknowledgement required while unguarded legacy `task_gateway` mode is enabled.
-    pub allow_unguarded_task_gateway: bool,
     /// Maximum paginated list pages fetched per Host list scan before failing loud.
     pub max_list_pages: usize,
     /// Writer ID & monotonic epoch for `Adapter` single-writer fencing.
@@ -182,19 +178,10 @@ impl RuntimeConfig {
                 "must not be blank when set",
             ));
         }
-        if !self.task_gateway
-            && self.problems() != ["goldbach"]
-            && account.is_none_or(|v| v.trim().is_empty())
-        {
+        if self.problems() != ["goldbach"] && account.is_none_or(|v| v.trim().is_empty()) {
             return Err(ConfigError::Invalid(
                 "PROOFMESH_GOLDBACH_ACCOUNT",
                 "required in multi-desk mode to bind lease handles",
-            ));
-        }
-        if self.task_gateway && !self.allow_unguarded_task_gateway {
-            return Err(ConfigError::Invalid(
-                "PROOFMESH_GOLDBACH_ALLOW_UNGUARDED_TASK_GATEWAY",
-                "must be set to 1 to acknowledge unguarded legacy task_gateway mode; migrate to v4 /api/v4/projects",
             ));
         }
         if self.max_list_pages == 0 {
@@ -253,6 +240,12 @@ impl RuntimeConfig {
     }
 
     pub fn from_env() -> Result<Self, ConfigError> {
+        if non_empty_env("PROOFMESH_GOLDBACH_TASK_GATEWAY").is_some() {
+            return Err(ConfigError::Invalid(
+                "PROOFMESH_GOLDBACH_TASK_GATEWAY",
+                "retired: remove this variable and use the v4 delivery mode",
+            ));
+        }
         let proofmesh_raw = env::var("PROOFMESH_BASE_URL")
             .map_err(|_| ConfigError::Missing("PROOFMESH_BASE_URL"))?;
         let proofmesh_base_url = validate_origin(&proofmesh_raw).ok_or(ConfigError::Invalid(
@@ -310,10 +303,6 @@ impl RuntimeConfig {
             }
             Err(_) => None,
         };
-        let task_gateway = non_empty_env("PROOFMESH_GOLDBACH_TASK_GATEWAY").as_deref() == Some("1");
-        let allow_unguarded_task_gateway =
-            non_empty_env("PROOFMESH_GOLDBACH_ALLOW_UNGUARDED_TASK_GATEWAY").as_deref()
-                == Some("1");
         let max_list_pages = match env::var("PROOFMESH_ADAPTER_MAX_LIST_PAGES") {
             Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<usize>().map_err(|_| {
                 ConfigError::Invalid("PROOFMESH_ADAPTER_MAX_LIST_PAGES", "must be >= 1")
@@ -341,8 +330,6 @@ impl RuntimeConfig {
                 .map(|list| list.split(',').map(|s| s.trim().to_string()).collect())
                 .unwrap_or_default(),
             goldbach_account,
-            task_gateway,
-            allow_unguarded_task_gateway,
             max_list_pages,
             desk: non_empty_env("PROOFMESH_GOLDBACH_DESK").unwrap_or_else(|| "goldbach".into()),
             writer_id: non_empty_env("PROOFMESH_WRITER_ID")
@@ -398,11 +385,6 @@ impl fmt::Debug for RuntimeConfig {
             .field("desk", &self.desk)
             .field("desks", &self.desks)
             .field("goldbach_account", &self.goldbach_account)
-            .field("task_gateway", &self.task_gateway)
-            .field(
-                "allow_unguarded_task_gateway",
-                &self.allow_unguarded_task_gateway,
-            )
             .field("max_list_pages", &self.max_list_pages)
             .field("writer_id", &self.writer_id)
             .field("writer_epoch", &self.writer_epoch)
@@ -478,8 +460,6 @@ mod tests {
             desk: "goldbach".into(),
             desks: vec![],
             goldbach_account: None,
-            task_gateway: false,
-            allow_unguarded_task_gateway: false,
             max_list_pages: DEFAULT_MAX_LIST_PAGES,
             writer_id: "w1".into(),
             writer_epoch: 1,
@@ -522,8 +502,6 @@ mod tests {
             desk: "goldbach".into(),
             desks: vec![],
             goldbach_account: None,
-            task_gateway: false,
-            allow_unguarded_task_gateway: false,
             max_list_pages: DEFAULT_MAX_LIST_PAGES,
             writer_id: "w1".into(),
             writer_epoch: 1,
@@ -550,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_multi_desk_account_unguarded_task_gateway_and_max_list_pages() {
+    fn validates_multi_desk_account_and_max_list_pages() {
         let mut cfg = RuntimeConfig {
             db_path: PathBuf::from("/tmp/test.sqlite3"),
             proofmesh_base_url: Url::parse("https://pm.example").unwrap(),
@@ -569,8 +547,6 @@ mod tests {
             desk: "goldbach".into(),
             desks: vec!["goldbach".into(), "erdos".into()],
             goldbach_account: None,
-            task_gateway: false,
-            allow_unguarded_task_gateway: false,
             max_list_pages: DEFAULT_MAX_LIST_PAGES,
             writer_id: "w1".into(),
             writer_epoch: 1,
@@ -602,17 +578,6 @@ mod tests {
         cfg.goldbach_account = Some("team".into());
         assert!(cfg.validate().is_ok());
 
-        cfg.task_gateway = true;
-        assert_eq!(
-            cfg.validate(),
-            Err(ConfigError::Invalid(
-                "PROOFMESH_GOLDBACH_ALLOW_UNGUARDED_TASK_GATEWAY",
-                "must be set to 1 to acknowledge unguarded legacy task_gateway mode; migrate to v4 /api/v4/projects",
-            ))
-        );
-        cfg.allow_unguarded_task_gateway = true;
-        assert!(cfg.validate().is_ok());
-
         cfg.max_list_pages = 0;
         assert_eq!(
             cfg.validate(),
@@ -621,5 +586,37 @@ mod tests {
                 "must be >= 1",
             ))
         );
+    }
+
+    #[test]
+    fn retired_task_gateway_values_are_rejected_during_startup_parsing() {
+        let key = "PROOFMESH_GOLDBACH_TASK_GATEWAY";
+        let base_key = "PROOFMESH_BASE_URL";
+        let old = env::var(key).ok();
+        let old_base = env::var(base_key).ok();
+        env::set_var(base_key, "https://pm.example");
+
+        for value in ["1", "true", "TRUE", "yes", " enabled "] {
+            env::set_var(key, value);
+            assert!(
+                matches!(
+                    RuntimeConfig::from_env(),
+                    Err(ConfigError::Invalid(
+                        "PROOFMESH_GOLDBACH_TASK_GATEWAY",
+                        "retired: remove this variable and use the v4 delivery mode",
+                    ))
+                ),
+                "retired value {value:?} must fail closed"
+            );
+        }
+
+        match old {
+            Some(value) => env::set_var(key, value),
+            None => env::remove_var(key),
+        }
+        match old_base {
+            Some(value) => env::set_var(base_key, value),
+            None => env::remove_var(base_key),
+        }
     }
 }

@@ -6,8 +6,8 @@
 //!   is ever blindly retried by the transport layer.
 //! - Every response is streamed with a hard byte cap BEFORE JSON parsing.
 //! - Error values never echo raw response bodies or credentials.
-//! - `ProofMeshHostClient` calls project and authorized task gateway routes (plus an
-//!   explicitly configured settlement sink URL when provided).
+//! - `ProofMeshHostClient` calls project delivery/work routes (plus an explicitly
+//!   configured settlement sink URL when provided).
 //! - `GoldbachSiteClient` calls ONLY real upstream endpoints:
 //!   `GET /api/task?lemma=<id>` and signed `POST /api/internal/proofmesh/distributions`.
 
@@ -196,12 +196,7 @@ impl ProofMeshHostClient {
         url: Url,
         body: Option<&Value>,
     ) -> Result<Value, TransportError> {
-        // The Planner detail includes the entire 2 MiB Lean module as escaped JSON.
-        let limit = if url.path().starts_with("/api/admin/goldbach/") {
-            5 * 1024 * 1024
-        } else {
-            MAX_API_RESPONSE_BYTES
-        };
+        let limit = MAX_API_RESPONSE_BYTES;
         let mut req = self.client.request(method, url);
         if let Some(tok) = &self.token {
             req = req.bearer_auth(tok);
@@ -228,16 +223,6 @@ impl ProofMeshHostClient {
         }
         let bytes = read_body_capped(response, limit).await?;
         serde_json::from_slice(&bytes).map_err(|_| TransportError::Decode)
-    }
-
-    pub async fn task_gateway(&self, gap: Option<&str>) -> Result<Value, TransportError> {
-        let path = match gap {
-            None => "/api/admin/goldbach".to_string(),
-            Some(id) if crate::is_goldbach_gap_id(id) => format!("/api/admin/goldbach/{id}"),
-            _ => return Err(TransportError::InvalidUrl),
-        };
-        self.send_json(Method::GET, self.endpoint(&path)?, None)
-            .await
     }
 
     /// `GET /api/v4/projects/{project}`

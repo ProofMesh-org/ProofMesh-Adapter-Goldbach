@@ -1,4 +1,136 @@
 {
+  "adapter": {
+    "AWAITING_RECHECK": {
+      "confirmed_absent:retryable": "err:invalid_transition",
+      "confirmed_absent:terminal": "err:invalid_transition",
+      "dispatch_started": "err:invalid_transition",
+      "gateway_offline": "ok:gateway_offline:AWAITING_RECHECK",
+      "gateway_online": "ok:none:AWAITING_RECHECK",
+      "outcome_unknown": "err:invalid_transition",
+      "receipt:other": "ok:reconciled:RECONCILED",
+      "receipt:same": "ok:reconciled:RECONCILED",
+      "recheck_confirmed": "ok:gateway_send_ready:PENDING",
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
+    },
+    "DISPATCHING": {
+      "confirmed_absent:retryable": "ok:retry_scheduled:RETRY_SCHEDULED",
+      "confirmed_absent:terminal": "ok:dead_lettered:FAILED_TERMINAL",
+      "dispatch_started": "err:invalid_transition",
+      "gateway_offline": "ok:gateway_offline:DISPATCHING",
+      "gateway_online": "ok:none:DISPATCHING",
+      "outcome_unknown": "ok:query_gateway:UNCERTAIN_AWAITING_QUERY",
+      "receipt:other": "ok:reconciled:RECONCILED",
+      "receipt:same": "ok:reconciled:RECONCILED",
+      "recheck_confirmed": "err:invalid_transition",
+      "status_not_found": "ok:retry_scheduled:RETRY_SCHEDULED",
+      "status_rejected": "ok:dead_lettered:FAILED_TERMINAL"
+    },
+    "FAILED_TERMINAL": {
+      "confirmed_absent:retryable": "err:invalid_transition",
+      "confirmed_absent:terminal": "err:invalid_transition",
+      "dispatch_started": "err:invalid_transition",
+      "gateway_offline": "ok:gateway_offline:FAILED_TERMINAL",
+      "gateway_online": "ok:none:FAILED_TERMINAL",
+      "outcome_unknown": "err:invalid_transition",
+      "receipt:other": "ok:reconciled:RECONCILED",
+      "receipt:same": "ok:reconciled:RECONCILED",
+      "recheck_confirmed": "err:invalid_transition",
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
+    },
+    "PAUSED": {
+      "confirmed_absent:retryable": "err:invalid_transition",
+      "confirmed_absent:terminal": "err:invalid_transition",
+      "dispatch_started": "err:invalid_transition",
+      "gateway_offline": "ok:gateway_offline:PAUSED",
+      "gateway_online": "ok:none:PAUSED",
+      "outcome_unknown": "err:invalid_transition",
+      "receipt:other": "ok:reconciled:RECONCILED",
+      "receipt:same": "ok:reconciled:RECONCILED",
+      "recheck_confirmed": "err:invalid_transition",
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
+    },
+    "PENDING": {
+      "confirmed_absent:retryable": "err:invalid_transition",
+      "confirmed_absent:terminal": "err:invalid_transition",
+      "dispatch_started": "ok:dispatch_recorded:DISPATCHING",
+      "gateway_offline": "ok:gateway_offline:PENDING",
+      "gateway_online": "ok:none:PENDING",
+      "outcome_unknown": "err:invalid_transition",
+      "receipt:other": "ok:reconciled:RECONCILED",
+      "receipt:same": "ok:reconciled:RECONCILED",
+      "recheck_confirmed": "ok:gateway_send_ready:PENDING",
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
+    },
+    "RECONCILED": {
+      "confirmed_absent:retryable": "err:invalid_transition",
+      "confirmed_absent:terminal": "err:invalid_transition",
+      "dispatch_started": "err:invalid_transition",
+      "gateway_offline": "ok:gateway_offline:RECONCILED",
+      "gateway_online": "ok:none:RECONCILED",
+      "outcome_unknown": "err:invalid_transition",
+      "receipt:other": "err:receipt_conflict",
+      "receipt:same": "ok:reconciled:RECONCILED",
+      "recheck_confirmed": "err:invalid_transition",
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
+    },
+    "RETRY_SCHEDULED": {
+      "confirmed_absent:retryable": "err:invalid_transition",
+      "confirmed_absent:terminal": "err:invalid_transition",
+      "dispatch_started": "ok:deferred:RETRY_SCHEDULED",
+      "gateway_offline": "ok:gateway_offline:RETRY_SCHEDULED",
+      "gateway_online": "ok:none:RETRY_SCHEDULED",
+      "outcome_unknown": "err:invalid_transition",
+      "receipt:other": "ok:reconciled:RECONCILED",
+      "receipt:same": "ok:reconciled:RECONCILED",
+      "recheck_confirmed": "err:invalid_transition",
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
+    },
+    "SUPERSEDED": {
+      "confirmed_absent:retryable": "err:invalid_transition",
+      "confirmed_absent:terminal": "err:invalid_transition",
+      "dispatch_started": "ok:superseded:SUPERSEDED",
+      "gateway_offline": "ok:gateway_offline:SUPERSEDED",
+      "gateway_online": "ok:none:SUPERSEDED",
+      "outcome_unknown": "err:invalid_transition",
+      "receipt:other": "ok:reconciled:RECONCILED",
+      "receipt:same": "ok:reconciled:RECONCILED",
+      "recheck_confirmed": "err:invalid_transition",
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
+    },
+    "UNCERTAIN_AWAITING_QUERY": {
+      "confirmed_absent:retryable": "err:invalid_transition",
+      "confirmed_absent:terminal": "err:invalid_transition",
+      "dispatch_started": "err:invalid_transition",
+      "gateway_offline": "ok:gateway_offline:UNCERTAIN_AWAITING_QUERY",
+      "gateway_online": "ok:none:UNCERTAIN_AWAITING_QUERY",
+      "outcome_unknown": "err:invalid_transition",
+      "receipt:other": "ok:reconciled:RECONCILED",
+      "receipt:same": "ok:reconciled:RECONCILED",
+      "recheck_confirmed": "err:invalid_transition",
+      "status_not_found": "ok:retry_scheduled:RETRY_SCHEDULED",
+      "status_rejected": "ok:dead_lettered:FAILED_TERMINAL"
+    },
+    "WITHDRAWN": {
+      "confirmed_absent:retryable": "err:invalid_transition",
+      "confirmed_absent:terminal": "err:invalid_transition",
+      "dispatch_started": "ok:withdrawn:WITHDRAWN",
+      "gateway_offline": "ok:gateway_offline:WITHDRAWN",
+      "gateway_online": "ok:none:WITHDRAWN",
+      "outcome_unknown": "err:invalid_transition",
+      "receipt:other": "ok:reconciled:RECONCILED",
+      "receipt:same": "ok:reconciled:RECONCILED",
+      "recheck_confirmed": "err:invalid_transition",
+      "status_not_found": "err:invalid_transition",
+      "status_rejected": "err:invalid_transition"
+    }
+  },
   "dispatch_guard_phase": {
     "(none)": [
       "acquiring"

@@ -21,11 +21,7 @@ fn require_cli_bridge(config: &RuntimeConfig) -> Result<GoldbachCliBridge, Strin
     })?;
     let strict_desk = config.problems() != ["goldbach"];
     GoldbachCliBridge::new(cli, state_dir, config.goldbach_site.clone())
-        .map(|bridge| {
-            bridge
-                .with_strict_desk(strict_desk)
-                .with_require_git_checkout(config.task_gateway)
-        })
+        .map(|bridge| bridge.with_strict_desk(strict_desk))
         .map_err(|e| format!("invalid gateway CLI config: {e}"))
 }
 
@@ -152,37 +148,25 @@ fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
                     .settle_tick(&[], s)
                     .await
                     .map_err(|e| e.to_string())?;
-                let (congestion, breaker) = if runtime.config.task_gateway {
-                    let skipped = serde_json::json!({
-                        "skipped": true,
-                        "reason": "task_gateway_mode",
-                    });
-                    (skipped.clone(), skipped)
-                } else {
-                    let congestion = runtime
-                        .congestion_tick(s)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let breaker = runtime
-                        .breaker_tick_from_host(s)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    (
-                        serde_json::to_value(&congestion).map_err(|e| e.to_string())?,
-                        serde_json::json!({
-                            "alerts": breaker.alerts,
-                            "paused_now": breaker.paused_now,
-                            "records": breaker.snapshot.records.len(),
-                        }),
-                    )
-                };
+                let congestion = runtime
+                    .congestion_tick(s)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let breaker = runtime
+                    .breaker_tick_from_host(s)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let report = serde_json::json!({
                     "sync": sync,
                     "ingest": ingest,
                     "dispatch": dispatch,
                     "settle": settle,
-                    "congestion": congestion,
-                    "breaker": breaker,
+                    "congestion": serde_json::to_value(&congestion).map_err(|e| e.to_string())?,
+                    "breaker": {
+                        "alerts": breaker.alerts,
+                        "paused_now": breaker.paused_now,
+                        "records": breaker.snapshot.records.len(),
+                    },
                 });
                 println!(
                     "{}",
