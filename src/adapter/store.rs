@@ -104,33 +104,6 @@ impl Ledger {
             |row| row.get(0),
         )?)
     }
-    pub(super) fn is_delivery_reconciled(&self, delivery_id: &str) -> Result<bool, AdapterError> {
-        let Some(db) = &self.0 else {
-            return Ok(false);
-        };
-        if table_exists(db, "reconciled_receipts")? {
-            let found: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM reconciled_receipts WHERE delivery_id=?1)",
-                [delivery_id],
-                |row| row.get(0),
-            )?;
-            if found {
-                return Ok(true);
-            }
-        }
-        if table_exists(db, "submissions_archive")? {
-            let found: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM submissions_archive
-                 WHERE delivery_id=?1 AND status='RECONCILED')",
-                [delivery_id],
-                |row| row.get(0),
-            )?;
-            if found {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
     pub(super) fn is_work_reconciled(
         &self,
         track_id: &str,

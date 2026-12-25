@@ -12,7 +12,7 @@ CI 强校验**，手写文档只负责语义与决策，不重复列举名字。
 | 出站 HTTP（静态/模板 `/api/*`、`/problems/*`、`*_PATH` 常量，以及动态结算 `POST ${PROOFMESH_SETTLEMENT_SINK_URL}`） | `src/http_client.rs`、`src/goldbach_report.rs` 的调用点与 `*_PATH` 常量 | `contracts/interface.json` (`http_outbound`) | `python3 tools/contract_dump.py --check`（含 `declared_only: true` 零容忍门禁） |
 | CLI 子命令、退出码 0/1/2、stdin 上限（`preview` 16 KiB + `replay` 1 MiB） | `src/main.rs`（AST 精确求值全部 `read_limited(...)`） | `contracts/interface.json` (`cli`) | `python3 tools/contract_dump.py --check` |
 | 子进程与跨 `.env_clear()` 透传环境变量（`git` 透传 `PATH`；`goldbach` CLI 透传 `SAFE_CLI_ENV_KEYS` + `GOLDBACH_SITE`） | `src/http_client.rs` 的 `Command::new(...)` 与 `SAFE_CLI_ENV_KEYS` | `contracts/interface.json` (`subprocesses`, `passthrough_env`) | `python3 tools/contract_dump.py --check` |
-| 线上状态机迁移矩阵（10 态 `SubmissionStatus` + 3 态 `DispatchGuardPhase`） | `src/adapter.rs`、`src/adapter/facts.rs`、`src/runtime.rs` | `contracts/states.json` (schema v2) | `cargo test --locked --test contract_states` |
+| 线上状态机迁移矩阵（10 态 `SubmissionStatus` 可达矩阵 + `SubmissionStatus x GatewayFact` 动作矩阵 + 3 态 `DispatchGuardPhase`） | `src/adapter.rs`、`src/adapter/facts.rs`、`src/runtime.rs` | `contracts/states.json` (schema v2) | `cargo test --locked --test contract_states` |
 | Rust 源码单文件体量棘轮（新文件 `<= 1000` 行，存量超限文件只减不增） | `src/**/*.rs` + `loc-ratchet.toml` | `loc-ratchet.toml` | `python3 scripts/check_loc_ratchet.py` |
 | 本地持久化结构 | `src/cutover_store.rs` | 待补（阶段 2） | — |
 | `status` 输出字段 | `src/runtime.rs` | 待补（阶段 2） | — |
@@ -37,6 +37,12 @@ python3 scripts/check_loc_ratchet.py
 ```
 
 `contracts/*.json` 禁止手改；任何手改都会在下次 `--check` 或 `contract_states` 测试时被判漂移。
+
+`UPDATE_CONTRACT=1` 只在本地重新生成 `contracts/states.json`；检测到 `CI`/`GITHUB_ACTIONS`
+时生成测试会拒绝写盘并失败，避免 CI 静默改契约。`interface.json` 只派生环境变量名、路由与
+CLI 面，不校验请求/响应 body 字段或状态码语义；`POST /api/internal/proofmesh/distributions`
+的冻结 body 契约由 `tests/cutover_e2e.rs` 的校验型 mock 与请求断言保护（`contract_version`、
+desk/gap/submission_id/run_id/version、`total` 缩放、成员 uid/login/weight 与 `Content-Type`）。
 
 ## 变更分级
 
@@ -74,7 +80,7 @@ python3 scripts/check_loc_ratchet.py
 
 - 不手写“接口清单”Markdown 表格来复述 `interface.json` 的内容——那正是会腐烂的部分。
 - 不把语义塞进 JSON：`contracts/*.json` 只记可观测事实（名字、动词、路径、上限、子进程、透传键、允许的迁移），
-  “为什么这样设计”写在本文档与 `docs/CUTOVER_AND_ROLLBACK.md`。
+  “为什么这样设计”写在本文档与 [CUTOVER_AND_ROLLBACK.md](CUTOVER_AND_ROLLBACK.md)。
 
 ## 合并冲突时怎么办
 
@@ -83,3 +89,5 @@ python3 scripts/check_loc_ratchet.py
 不是误报。处理方式只有一条：在合并后的树上重新运行 `python3 tools/contract_dump.py` 与
 `python3 tools/contract_dump.py --check`，审阅 `git diff contracts/` 里新增/删除的 env、路由、
 子命令、透传键或子进程，再提交。
+
+实例：接口迁移涉及 `config.rs` 或 `http_client.rs` 时，合并后的 `dev` CI 会通过契约生成检查发现漂移。处理方式是在合并后的树上重新运行生成脚本，审阅环境变量与出站路由变化。

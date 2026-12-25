@@ -85,9 +85,6 @@
     "PROOFMESH_GOLDBACH_ACCOUNT": [
       "src/config.rs"
     ],
-    "PROOFMESH_GOLDBACH_ALLOW_UNGUARDED_TASK_GATEWAY": [
-      "src/config.rs"
-    ],
     "PROOFMESH_GOLDBACH_DESK": [
       "src/config.rs"
     ],
@@ -155,24 +152,6 @@
       ],
       "module": "src/http_client.rs",
       "path": "${PROOFMESH_SETTLEMENT_SINK_URL}",
-      "templated": true
-    },
-    {
-      "declared_only": false,
-      "methods": [
-        "GET"
-      ],
-      "module": "src/http_client.rs",
-      "path": "/api/admin/goldbach",
-      "templated": false
-    },
-    {
-      "declared_only": false,
-      "methods": [
-        "GET"
-      ],
-      "module": "src/http_client.rs",
-      "path": "/api/admin/goldbach/{id}",
       "templated": true
     },
     {

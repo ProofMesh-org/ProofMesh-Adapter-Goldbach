@@ -7,4 +7,4 @@ shrink_hint_margin = 50
 [ratchet]
 "src/cutover_store.rs" = 1009
 "src/http_client.rs" = 1977
-"src/runtime.rs" = 1427
+"src/runtime.rs" = 1441

@@ -6,7 +6,6 @@
 mod delivery;
 mod settle;
 mod sync;
-mod tasks;
 
 use self::delivery::{allows_root, TargetUse};
 use crate::adapter::{
@@ -24,6 +23,7 @@ use crate::problem_pass::{ratio_vector, StagedProblemPass};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -162,11 +162,6 @@ impl AdapterRuntime {
     }
     pub fn open(config: RuntimeConfig) -> Result<Self, RuntimeError> {
         config.validate()?;
-        if config.task_gateway {
-            eprintln!(
-                "WARN: PROOFMESH_GOLDBACH_TASK_GATEWAY=1 is deprecated and bypasses v4 dispatch guards; migrate to /api/v4/projects"
-            );
-        }
         let _open_lock =
             DispatchLock::acquire(&config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
         let writer = Writer::new(config.writer_id.clone(), config.writer_epoch)?;
@@ -264,13 +259,10 @@ impl AdapterRuntime {
         let mut truncated = true;
 
         for _ in 0..max_pages {
-            let page = if self.config.task_gateway {
-                self.task_page().await?
-            } else {
-                self.host
-                    .list_deliveries(&self.config.project_id, after.as_deref(), 50)
-                    .await?
-            };
+            let page = self
+                .host
+                .list_deliveries(&self.config.project_id, after.as_deref(), 50)
+                .await?;
             let items = page
                 .get("items")
                 .or_else(|| page.get("deliveries"))
@@ -299,10 +291,8 @@ impl AdapterRuntime {
                 if kind == "delivery.accepted"
                     && (!project_authorized
                         || !root
-                        || (!self.config.task_gateway
-                            && (item["project_id"].as_str()
-                                != Some(self.config.project_id.as_str())
-                                || item["is_current"].as_bool() != Some(true))))
+                        || item["project_id"].as_str() != Some(self.config.project_id.as_str())
+                        || item["is_current"].as_bool() != Some(true))
                 {
                     continue;
                 }
@@ -347,8 +337,7 @@ impl AdapterRuntime {
 
                 // Real v4 list rows have no root flag. Resolve the gap binding
                 // before a new accepted event can advance this track's version.
-                if !self.config.task_gateway
-                    && is_new_pos
+                if is_new_pos
                     && kind == "delivery.accepted"
                     && evidence_level == "l2_merged"
                     && self
@@ -384,12 +373,7 @@ impl AdapterRuntime {
                         authorization_version: event_grant,
                     },
                 };
-                match self.adapter.ingest_from_feed(
-                    &self.writer,
-                    envelope,
-                    ts,
-                    self.config.task_gateway,
-                ) {
+                match self.adapter.ingest_from_feed(&self.writer, envelope, ts) {
                     Ok(receipt) => {
                         if !receipt.deduplicated {
                             if is_new_pos {
@@ -414,7 +398,7 @@ impl AdapterRuntime {
                 .filter(|c| !c.is_empty())
                 .map(str::to_string)
                 .or(last_id);
-            if self.config.task_gateway || !has_next_cursor || next_after == after {
+            if !has_next_cursor || next_after == after {
                 truncated = false;
                 break;
             }
@@ -478,7 +462,7 @@ impl AdapterRuntime {
                 continue;
             };
             let target = candidate.target;
-            let effect = self.adapter.record_fact(
+            let effect = self.adapter.record_fact_with_production_jitter(
                 &self.writer,
                 GatewayFact::RecheckConfirmed {
                     key,
@@ -539,6 +523,7 @@ impl AdapterRuntime {
         let mut uncertain = 0usize;
         let mut first_release_err: Option<RuntimeError> = None;
         let mut release_errors = 0usize;
+        let mut recovered_acquiring = BTreeSet::new();
 
         let crashed_dispatching: Vec<(String, u32)> = self
             .adapter
@@ -551,7 +536,7 @@ impl AdapterRuntime {
             .map(|s| (s.key.clone(), s.attempts))
             .collect();
         for (key, attempt) in crashed_dispatching {
-            self.adapter.record_fact(
+            self.adapter.record_fact_with_production_jitter(
                 &self.writer,
                 GatewayFact::OutcomeUnknown { key, attempt },
                 ts,
@@ -608,6 +593,7 @@ impl AdapterRuntime {
             }
             self.adapter.updated_at_ms = ts;
             self.adapter.persist(&self.writer, &self.config.db_path)?;
+            recovered_acquiring.insert(key);
         }
         if !self.adapter.submissions.is_empty() {
             self.adapter.persist(&self.writer, &self.config.db_path)?;
@@ -644,7 +630,7 @@ impl AdapterRuntime {
             }
         }
 
-        if !self.config.task_gateway && self.store.load_roster()?.is_empty() {
+        if self.store.load_roster()?.is_empty() {
             let _ = self.sync_roster_from_host().await?;
         }
 
@@ -687,7 +673,7 @@ impl AdapterRuntime {
                     }
                     let prior = self.adapter.clone();
                     let committed = (|| -> Result<(), RuntimeError> {
-                        self.adapter.record_fact(
+                        self.adapter.record_fact_with_production_jitter(
                             &self.writer,
                             GatewayFact::Receipt {
                                 key: key.clone(),
@@ -722,7 +708,7 @@ impl AdapterRuntime {
                     reconciled += 1;
                 }
                 QueryStatusOutcome::NotFound => {
-                    self.adapter.record_fact(
+                    self.adapter.record_fact_with_production_jitter(
                         &self.writer,
                         GatewayFact::StatusNotFound {
                             key: key.clone(),
@@ -743,7 +729,7 @@ impl AdapterRuntime {
                     }
                 }
                 QueryStatusOutcome::Rejected { reason } => {
-                    self.adapter.record_fact(
+                    self.adapter.record_fact_with_production_jitter(
                         &self.writer,
                         GatewayFact::StatusRejected {
                             key: key.clone(),
@@ -780,6 +766,7 @@ impl AdapterRuntime {
                     s.status,
                     SubmissionStatus::Pending | SubmissionStatus::RetryScheduled
                 ) && s.dispatch_guard_id.is_none()
+                    && !recovered_acquiring.contains(&s.key)
             })
             .map(|s| s.key.clone())
             .collect();
@@ -808,7 +795,7 @@ impl AdapterRuntime {
                 .as_ref()
                 .map(|_| uuid::Uuid::new_v4().to_string());
             let environment_digest = self.guard_environment_digest();
-            let effect = self.adapter.record_fact(
+            let effect = self.adapter.record_fact_with_production_jitter(
                 &self.writer,
                 GatewayFact::DispatchStarted { key: key.clone() },
                 ts,
@@ -895,6 +882,39 @@ impl AdapterRuntime {
                     deferred += 1;
                     continue;
                 }
+            }
+            // Re-read the authoritative Host state after acquiring the guard.
+            // This closes the final revocation/version window between the
+            // guard request and the irreversible gateway submission.
+            let final_checked = self.build_dispatch_target(&key, TargetUse::Submit).await;
+            let final_matches =
+                matches!(&final_checked, Ok(Some(current)) if current == &candidate);
+            if !final_matches {
+                let release_result = if let Some(gid) = self
+                    .adapter
+                    .submissions
+                    .get(&key)
+                    .and_then(|sub| sub.dispatch_guard_id.clone())
+                {
+                    self.host
+                        .release_dispatch_guard(&self.config.project_id, &target.task_id, &gid)
+                        .await
+                } else {
+                    Ok(())
+                };
+                if release_result.is_ok() {
+                    self.adapter.submissions.insert(key.clone(), before);
+                    self.adapter.persist(&self.writer, &self.config.db_path)?;
+                }
+                final_checked?;
+                deferred += 1;
+                continue;
+            }
+            // Only mark the attempt as Sending after every final Host check has
+            // passed, immediately before the irreversible gateway call. Until
+            // this checkpoint, recovery must treat the attempt as Acquiring so
+            // it can idempotently release the guard and restore the prior state.
+            if candidate.generation.is_some() {
                 self.adapter
                     .submissions
                     .get_mut(&key)
@@ -912,7 +932,7 @@ impl AdapterRuntime {
                 } => {
                     let prior = self.adapter.clone();
                     let committed = (|| -> Result<(), RuntimeError> {
-                        self.adapter.record_fact(
+                        self.adapter.record_fact_with_production_jitter(
                             &self.writer,
                             GatewayFact::Receipt {
                                 key: key.clone(),
@@ -952,7 +972,7 @@ impl AdapterRuntime {
                     http_status,
                     retry_after_ms,
                 } => {
-                    self.adapter.record_fact(
+                    self.adapter.record_fact_with_production_jitter(
                         &self.writer,
                         GatewayFact::ConfirmedAbsent {
                             key: key.clone(),
@@ -981,7 +1001,7 @@ impl AdapterRuntime {
                         sub.dispatch_guard_phase =
                             Some(crate::adapter::DispatchGuardPhase::Unknown);
                     }
-                    self.adapter.record_fact(
+                    self.adapter.record_fact_with_production_jitter(
                         &self.writer,
                         GatewayFact::OutcomeUnknown {
                             key: key.clone(),
@@ -1196,7 +1216,6 @@ impl AdapterRuntime {
                 "project_id": config.project_id,
                 "desk": config.desk,
                 "problems": config.problems(),
-                "task_gateway": config.task_gateway,
                 "writer": writer,
                 "contiguous_position": 0,
                 "submissions": 0,
@@ -1240,7 +1259,6 @@ impl AdapterRuntime {
             "project_id": config.project_id,
             "desk": config.desk,
             "problems": config.problems(),
-            "task_gateway": config.task_gateway,
             "writer": writer,
             "contiguous_position": adapter.contiguous_position,
             "submissions": adapter.submissions.len(),
@@ -1291,13 +1309,11 @@ impl AdapterRuntime {
                     if let Err(err) = self.settle_tick(&[], s).await {
                         eprintln!("settle tick failed (will retry): {err}");
                     }
-                    if !self.config.task_gateway {
-                        if let Err(err) = self.congestion_tick(s).await {
-                            eprintln!("congestion tick failed (will retry): {err}");
-                        }
-                        if let Err(err) = self.breaker_tick_from_host(s).await {
-                            eprintln!("breaker tick failed (will retry): {err}");
-                        }
+                    if let Err(err) = self.congestion_tick(s).await {
+                        eprintln!("congestion tick failed (will retry): {err}");
+                    }
+                    if let Err(err) = self.breaker_tick_from_host(s).await {
+                        eprintln!("breaker tick failed (will retry): {err}");
                     }
                 }
             }
@@ -1406,8 +1422,6 @@ mod dispatch_lock_tests {
             desk: "D1".into(),
             desks: vec![],
             goldbach_account: None,
-            task_gateway: false,
-            allow_unguarded_task_gateway: false,
             max_list_pages: crate::config::DEFAULT_MAX_LIST_PAGES,
             writer_id: "w1".into(),
             writer_epoch: 1,
