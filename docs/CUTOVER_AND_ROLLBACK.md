@@ -1,4 +1,4 @@
-# Goldbach 独立适配器停服切换与回滚操作单（Cutover-2A）
+# Goldbach 独立适配器停服切换与回滚操作单（Cutover-2B）
 
 本操作单作为 `ProofMesh#1017`（摘除主仓 13.2k 行 Goldbach 耦合代码）的前置通行证，覆盖**在线 Cutover-2A 运行时**基于本地 SQLite（`dev` 单写入方 fencing 状态机 + append-only 结算账本）的边界规范、计划停服切流、状态迁移、冒烟验证与回滚步骤。
 
@@ -35,17 +35,18 @@
 - `PROOFMESH_REPORT_SECRET` + `PROOFMESH_REPORT_SIGNER_UID`：仅用于对 `POST /api/internal/proofmesh/distributions` 计算 `X-PM-Uid` / `X-PM-Time` / `X-PM-Signature` HMAC-SHA256；任一缺失时，`settle` 返回 `{"state":"parked","reason":"missing_report_secret_or_signer_uid"}`，不发未签名请求。
 - `PROOFMESH_PROJECT_ID` / `PROOFMESH_BENCH_ID` / `PROOFMESH_MANIFEST_VERSION` / `PROOFMESH_WORK_KIND`：映射 `/api/v4/projects/{project}/work` 的 `NewWork` 契约字段。
 - `PROOFMESH_SETTLEMENT_SINK_URL`（可选）：ProofMesh Host 公开积分回流接口完整 URL（允许非根路径，仍强制 HTTPS 或字面回环并禁止凭据/query/fragment，且**必须与 `PROOFMESH_BASE_URL` 同源**，否则配置校验与发送前校验均拒绝；见第 2 节最小缺口说明）。
-- `PROOFMESH_RUST_GOLDBACH_CLI` + `PROOFMESH_RUST_GOLDBACH_STATE_DIR`：必须均为绝对路径，且 CLI 规范化路径不得位于 `state_dir` 内；仅 `sync` / `reconcile` / `dispatch` / `once` / `daemon` 强制要求。
+- `PROOFMESH_RUST_GOLDBACH_CLI` + `PROOFMESH_RUST_GOLDBACH_STATE_DIR`：必须均为绝对路径，且 CLI 规范化路径不得位于 `state_dir` 内。`sync` / `reconcile` / `dispatch` / `once` / `daemon` 强制要求。
+- `PROOFMESH_GOLDBACH_TASK_GATEWAY`：已退役。只要传入非空值，启动配置解析就显式拒绝，并提示迁移到 v4 delivery。该变量不能触发兼容分支，也不能被静默忽略。
 
 ---
 
-### 多研究台与 Planner 整题提交
+### 多研究台与 v4 delivery
 
 - 设置 `PROOFMESH_GOLDBACH_DESKS=goldbach,erdos` 让同步轮询多个研究台（逗号分隔的唯一小写 slug）。未设置时沿用单台 `goldbach` 配置。跨台出现相同题号会中止本轮同步。
-- 默认使用 v4 delivery。仅在 Host 已提供 `/api/admin/goldbach` 的 `preflight_candidates` 和 `/api/admin/goldbach/{id}` 任务详情、`PROOFMESH_TOKEN` 有 Planner 权限且已明确授权该项目时，设置 `PROOFMESH_GOLDBACH_TASK_GATEWAY=1` 改读整题。使用独立的 SQLite 文件和工作目录，切换前先对账并停用同一批题目的其他提交进程。开启整题模式时，`sync` 不调用 Host `GET /api/v4/projects/{project}` 或 `POST /api/v4/projects/{project}/work`，仅同步本地目录缓存。
-- 整题模式仅接收已通过完整源码预检的 Lean 单文件任务，源码限 2 MiB（Host 详情 JSON 响应上限 5 MiB）。Host 须开启派发，配置提交账号、`source` 格式及 `before_submit` 或 `on_progress` 模式。预检回执与 v4 的 `l2_merged` 证据分开判断，不生成 KProof。
-- 运维为每题在 `$PROOFMESH_RUST_GOLDBACH_STATE_DIR/<题号>` 预置独立、干净的官方 Git 仓库和对应 Lean 目录，确保受控 CLI 能在清空环境后使用指定账号。未挂载时延后派发。整题模式下若 `.git/goldbach-lease.json` 缺失，适配器先调用 `goldbach claim <题号> --problem <slug>`，校验租约后再以受限 `git`（空环境仅保留 `PATH`、`-c core.hooksPath=/dev/null`、绝不 `git push`）仅提交租约指定的 `lean/.../*.lean` 文件，随后调用 `goldbach submit`；默认 v4 模式下若存在租约只核验磁盘文件 SHA-256，无租约时仅原子写入 `proof.lean` 且不调用 `git`。
-- 首轮核查 `status` 中的研究台和模式。仅收到登记号时继续用 `status --json` 对账，等同一题的 `ACCEPTED` 回执再记通过。回滚前保留对应 checkout 与 SQLite 以便继续对账。
+- 适配器统一使用 v4 delivery。同步通过 `catalogue-status`、主站题目详情与 ProofMesh Host 的 `/api/v4/projects/{project}/work` 建立或复用工单，发送前重新读取 delivery 与 work，并由 dispatch guard 绑定版本、租约、研究台和正文摘要。
+- 适配器不再调用 Host `/api/admin/goldbach`，也不再识别整题 TASK_GATEWAY 语义。旧环境变量 `PROOFMESH_GOLDBACH_TASK_GATEWAY` 只用于启动时拒绝并给出迁移提示。
+- 受控 `goldbach` CLI 继续负责 `catalogue-status`、`status --json` 和 `submit`。未挂载 checkout、租约不匹配或正文校验失败会延迟派发，不记录为远端确认缺失，不消耗派发尝试。
+- 首轮核查 `status` 中的研究台、v4 项目和在途状态。回滚前保留 checkout 与 SQLite 以便继续对账。
 
 ## 2. 网络、凭据、写入与重试边界（以及主仓最小缺口）
 
@@ -57,9 +58,9 @@
 | --- | --- | --- | --- |
 | `preview` / `replay` | 无（纯离线） | 无 | 无 |
 | `status` | 无（仅校验运行时环境变量） | 打开/初始化 SQLite（高 `epoch` 时接管写入方）及旁路 `.dispatch-lock` | 无 |
-| `ingest` / `congestion` / `breaker` | 只读 `GET`（Host；`task_gateway=1` 复核时含主站 `GET`） | 写入本地 SQLite（`ingest` 持 `.dispatch-lock`） | 无 |
-| `sync` | 受控 CLI `catalogue-status` + 主站 `GET` + Host `GET`/`POST` | 更新本地 SQLite 目录缓存与同步检查点 | 默认模式 `POST /api/v4/projects/{project}/work`（`task_gateway=1` 不写 Host） |
-| `reconcile` / `dispatch`（同一实现） | Host `GET`/`POST` + 受控 CLI `status`/`submit`（`task_gateway=1` 含 `claim` 与主站 `GET`） | 写入本地 SQLite（持 `.dispatch-lock`）及按模式暂存每题 checkout 文件 | Host `POST .../dispatch-guard` & `.../release`（v4 模式）+ Gateway `submit` / `claim` |
+| `ingest` / `congestion` / `breaker` | 只读 `GET`（Host；题目校验时含主站 `GET`） | 写入本地 SQLite（`ingest` 持 `.dispatch-lock`） | 无 |
+| `sync` | 受控 CLI `catalogue-status` + 主站 `GET` + Host `GET`/`POST` | 更新本地 SQLite 目录缓存与同步检查点 | `POST /api/v4/projects/{project}/work` |
+| `reconcile` / `dispatch`（同一实现） | Host `GET`/`POST` + 受控 CLI `status`/`submit` + 主站 `GET` | 写入本地 SQLite（持 `.dispatch-lock`）及按模式暂存每题 checkout 文件 | Host `POST .../dispatch-guard` & `.../release` + CLI `submit` |
 | `settle` | 主站签名 `POST` + 可选 Host 同源 `POST` | 更新本地 SQLite `staged_passes` 与 append-only `score_ledger_events` | `POST /api/internal/proofmesh/distributions` + 可选 `POST $PROOFMESH_SETTLEMENT_SINK_URL` |
 | `once` / `daemon` | 依次执行 `sync` → `ingest` → `reconcile` → `settle` → `congestion` → `breaker` | 同上 | 同上（`daemon` 按 `PROOFMESH_ADAPTER_DAEMON_INTERVAL_SECS` 循环，默认 15s） |
 
@@ -71,7 +72,6 @@
 - `GET /api/v4/projects/{project}/work/{work}` 提供当前工单和锁定的研究台清单。核对项目、工单、`work_version`、`delivery_id`、`ACCEPTED` 状态及配置的研究台和工单类型。适配器导入的根工单以 `spec.task_id == work_id` 绑定外部题目。缺少绑定的历史工单暂停发送，需人工核实来源。
 - `GET /api/v4/projects/{project}/deliveries/{delivery}` 提供指定版本的详情。核对交付标识、工单、版本、复核结果、证据等级和内容摘要。按原始正文 UTF-8 字节重算 SHA-256，结果须同时匹配交付摘要和本地提交意图。
 - `POST /api/v4/projects/{project}/work/{work}/dispatch-guard` 与 `POST /api/v4/projects/{project}/work/{work}/dispatch-guard/release`：v4 模式发送前原子锁定工单/交付代次并在结果落盘后幂等释放（详见第 5 节）。
-- `GET /api/admin/goldbach` 与 `GET /api/admin/goldbach/{id}`（可选）：仅在 `PROOFMESH_GOLDBACH_TASK_GATEWAY=1` 时使用；详情响应上限 5 MiB，其余 Host JSON 响应上限 1 MiB。
 
 当清单为该交付类型声明 `auto_verify_capability` 时，工单和交付详情的 `verification_status` 均须为 `verified`。自动验证尚未完成的交付留待复核。纯人工复核类型沿用 `accepted` 和 `l2_merged` 条件。主仓 v4 列表不提供 `root`，交付详情也不提供 `is_current`，请使用上述工单接口确认身份与当前版本。
 
@@ -80,7 +80,7 @@
 - `POST /api/internal/proofmesh/distributions`：携带 `X-PM-Uid`、`X-PM-Time`、`X-PM-Signature`（`POST\n/api/internal/proofmesh/distributions\n{time}\n{body}` 的 HMAC-SHA256），正文按 `contract_version=1` 与 `UNIT_SCALE=1_000_000` 冻结后先落 SQLite 再发送（请求与响应各 64 KiB 上限，禁止重定向，不自动重试 POST）。注：`src/goldbach_report.rs` 中的 `HEARTBEAT_PATH` 目前仅声明未调用（`contracts/interface.json` 标记 `declared_only: true`）。
 - 受控 `goldbach` CLI：子进程清空环境后仅保留 `GOLDBACH_SITE` 与代理/TLS 白名单变量（大小写 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`、`SSL_CERT_FILE` / `SSL_CERT_DIR`），stdin 关闭并在独立进程组内限时执行，stderr 上限 64 KiB：
   - `catalogue-status --problem <slug>`：在 CLI 可执行文件父目录运行，超时 120s，stdout 上限 16 MiB；
-  - `status --json`（超时 30s）、`submit --model <m> --harness <h>`（超时 300s）与 `task_gateway=1` 缺失租约时的 `claim <gap_id> --problem <slug>`（超时 300s）：均在 `$PROOFMESH_RUST_GOLDBACH_STATE_DIR/<题号>` 运行，stdout 上限 1 MiB。
+  - `status --json`（超时 30s）、`submit --model <m> --harness <h>`（超时 300s）：均在 `$PROOFMESH_RUST_GOLDBACH_STATE_DIR/<题号>` 运行，stdout 上限 1 MiB。
 
 ### 传输上限、429 与重试边界
 - **HTTP 客户端通用上限**：连接超时 10s、单请求超时 30s、禁用重定向（`Policy::none()`）、禁用传输层自动重试（`retry::never()`，绝不盲目重发 POST）；所有响应先流式计数再解析 JSON，错误消息不回显响应体或凭据。

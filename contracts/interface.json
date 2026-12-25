@@ -137,24 +137,6 @@
     {
       "declared_only": false,
       "methods": [
-        "GET"
-      ],
-      "module": "src/http_client.rs",
-      "path": "/api/admin/goldbach",
-      "templated": false
-    },
-    {
-      "declared_only": false,
-      "methods": [
-        "GET"
-      ],
-      "module": "src/http_client.rs",
-      "path": "/api/admin/goldbach/{id}",
-      "templated": true
-    },
-    {
-      "declared_only": false,
-      "methods": [
         "POST"
       ],
       "module": "src/goldbach_report.rs",

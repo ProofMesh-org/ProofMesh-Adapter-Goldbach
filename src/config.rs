@@ -106,8 +106,6 @@ pub struct RuntimeConfig {
     pub desk: String,
     /// Ordered CLI problem slugs. Empty preserves the single-desk configuration.
     pub desks: Vec<String>,
-    /// Explicit operator opt-in for the Planner-only task gateway.
-    pub task_gateway: bool,
     /// Writer ID & monotonic epoch for `Adapter` single-writer fencing.
     pub writer_id: String,
     pub writer_epoch: u64,
@@ -217,6 +215,12 @@ impl RuntimeConfig {
     }
 
     pub fn from_env() -> Result<Self, ConfigError> {
+        if non_empty_env("PROOFMESH_GOLDBACH_TASK_GATEWAY").is_some() {
+            return Err(ConfigError::Invalid(
+                "PROOFMESH_GOLDBACH_TASK_GATEWAY",
+                "retired: remove this variable and use the v4 delivery mode",
+            ));
+        }
         let proofmesh_raw = env::var("PROOFMESH_BASE_URL")
             .map_err(|_| ConfigError::Missing("PROOFMESH_BASE_URL"))?;
         let proofmesh_base_url = validate_origin(&proofmesh_raw).ok_or(ConfigError::Invalid(
@@ -281,7 +285,6 @@ impl RuntimeConfig {
             desks: non_empty_env("PROOFMESH_GOLDBACH_DESKS")
                 .map(|list| list.split(',').map(|s| s.trim().to_string()).collect())
                 .unwrap_or_default(),
-            task_gateway: non_empty_env("PROOFMESH_GOLDBACH_TASK_GATEWAY").as_deref() == Some("1"),
             desk: non_empty_env("PROOFMESH_GOLDBACH_DESK").unwrap_or_else(|| "goldbach".into()),
             writer_id: non_empty_env("PROOFMESH_WRITER_ID")
                 .unwrap_or_else(|| "goldbach-adapter".into()),
@@ -335,7 +338,6 @@ impl fmt::Debug for RuntimeConfig {
             .field("project_id", &self.project_id)
             .field("desk", &self.desk)
             .field("desks", &self.desks)
-            .field("task_gateway", &self.task_gateway)
             .field("writer_id", &self.writer_id)
             .field("writer_epoch", &self.writer_epoch)
             .finish()
@@ -409,7 +411,6 @@ mod tests {
             work_kind: "theorem".into(),
             desk: "goldbach".into(),
             desks: vec![],
-            task_gateway: false,
             writer_id: "w1".into(),
             writer_epoch: 1,
             full_sync_interval_secs: 300.,
@@ -450,7 +451,6 @@ mod tests {
             work_kind: "theorem".into(),
             desk: "goldbach".into(),
             desks: vec![],
-            task_gateway: false,
             writer_id: "w1".into(),
             writer_epoch: 1,
             full_sync_interval_secs: 300.,
@@ -473,5 +473,37 @@ mod tests {
         cfg.settlement_sink_url =
             Some(Url::parse("https://pm.example/api/v4/projects/goldbach/settlements").unwrap());
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn retired_task_gateway_values_are_rejected_during_startup_parsing() {
+        let key = "PROOFMESH_GOLDBACH_TASK_GATEWAY";
+        let base_key = "PROOFMESH_BASE_URL";
+        let old = env::var(key).ok();
+        let old_base = env::var(base_key).ok();
+        env::set_var(base_key, "https://pm.example");
+
+        for value in ["1", "true", "TRUE", "yes", " enabled "] {
+            env::set_var(key, value);
+            assert!(
+                matches!(
+                    RuntimeConfig::from_env(),
+                    Err(ConfigError::Invalid(
+                        "PROOFMESH_GOLDBACH_TASK_GATEWAY",
+                        "retired: remove this variable and use the v4 delivery mode",
+                    ))
+                ),
+                "retired value {value:?} must fail closed"
+            );
+        }
+
+        match old {
+            Some(value) => env::set_var(key, value),
+            None => env::remove_var(key),
+        }
+        match old_base {
+            Some(value) => env::set_var(base_key, value),
+            None => env::remove_var(base_key),
+        }
     }
 }

@@ -6,7 +6,6 @@
 mod delivery;
 mod settle;
 mod sync;
-mod tasks;
 
 use self::delivery::{allows_root, TargetUse};
 use crate::adapter::{
@@ -246,13 +245,10 @@ impl AdapterRuntime {
         let mut newly_assigned: Vec<(String, u64)> = Vec::new();
 
         for _ in 0..200 {
-            let page = if self.config.task_gateway {
-                self.task_page().await?
-            } else {
-                self.host
-                    .list_deliveries(&self.config.project_id, after.as_deref(), 50)
-                    .await?
-            };
+            let page = self
+                .host
+                .list_deliveries(&self.config.project_id, after.as_deref(), 50)
+                .await?;
             let items = page
                 .get("items")
                 .or_else(|| page.get("deliveries"))
@@ -280,10 +276,8 @@ impl AdapterRuntime {
                 if kind == "delivery.accepted"
                     && (!project_authorized
                         || !root
-                        || (!self.config.task_gateway
-                            && (item["project_id"].as_str()
-                                != Some(self.config.project_id.as_str())
-                                || item["is_current"].as_bool() != Some(true))))
+                        || item["project_id"].as_str() != Some(self.config.project_id.as_str())
+                        || item["is_current"].as_bool() != Some(true))
                 {
                     continue;
                 }
@@ -328,8 +322,7 @@ impl AdapterRuntime {
 
                 // Real v4 list rows have no root flag. Resolve the gap binding
                 // before a new accepted event can advance this track's version.
-                if !self.config.task_gateway
-                    && is_new_pos
+                if is_new_pos
                     && kind == "delivery.accepted"
                     && evidence_level == "l2_merged"
                     && self
@@ -366,12 +359,7 @@ impl AdapterRuntime {
                         authorization_version: event_grant,
                     },
                 };
-                match self.adapter.ingest_from_feed(
-                    &self.writer,
-                    envelope,
-                    ts,
-                    self.config.task_gateway,
-                ) {
+                match self.adapter.ingest_from_feed(&self.writer, envelope, ts) {
                     Ok(receipt) => {
                         if !receipt.deduplicated {
                             if is_new_pos {
@@ -391,7 +379,7 @@ impl AdapterRuntime {
                 }
             }
             let next_after = page["next_after"].as_str().map(str::to_string).or(last_id);
-            if self.config.task_gateway || items.len() < 50 || next_after == after {
+            if items.len() < 50 || next_after == after {
                 break;
             }
             after = next_after;
@@ -700,7 +688,7 @@ impl AdapterRuntime {
                 continue;
             };
             let target = candidate.target.clone();
-            if self.config.task_gateway && !bridge.checkout_ready(&target.task_id) {
+            if !bridge.checkout_ready(&target.task_id) {
                 deferred += 1;
                 continue;
             }
@@ -1092,7 +1080,6 @@ impl AdapterRuntime {
             "project_id": self.config.project_id,
             "desk": self.config.desk,
             "problems":self.config.problems(),
-            "task_gateway":self.config.task_gateway,
             "writer": self.writer,
             "contiguous_position": self.adapter.contiguous_position,
             "submissions": self.adapter.submissions.len(),
@@ -1247,7 +1234,6 @@ mod dispatch_lock_tests {
             work_kind: "theorem".into(),
             desk: "D1".into(),
             desks: vec![],
-            task_gateway: false,
             writer_id: "w1".into(),
             writer_epoch: 1,
             full_sync_interval_secs: 300.,
