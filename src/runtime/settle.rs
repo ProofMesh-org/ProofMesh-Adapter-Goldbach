@@ -9,7 +9,7 @@ use crate::goldbach_report::{
     Roster,
 };
 use crate::http_client::TransportError;
-use crate::problem_pass::uid_members_for_body;
+use crate::problem_pass::{ratio_vector_or_equal_roster, uid_members_for_body};
 use crate::reflux_congestion::{self, CongestionSnapshot, TaskCongestionInput};
 use crate::task_breaker::{self, BreakerPassOutcome, TaskFailureFacts};
 use serde_json::{json, Value};
@@ -99,6 +99,7 @@ impl AdapterRuntime {
                     true,
                     None,
                     None,
+                    None,
                     now,
                 )?;
                 continue;
@@ -123,19 +124,23 @@ impl AdapterRuntime {
                     run_id,
                     version,
                 };
-                let payload = build_distribution_payload(
-                    &identity,
-                    total_points,
-                    &pass.ratio_vector,
-                    &roster,
-                );
+                let fallback_ratios = if pass.ratio_vector.is_empty() && !roster.is_empty() {
+                    let balances = self.store.member_balances()?;
+                    Some(ratio_vector_or_equal_roster(&balances, &roster))
+                } else {
+                    None
+                };
+                let effective_ratios = fallback_ratios.as_ref().unwrap_or(&pass.ratio_vector);
+                let payload =
+                    build_distribution_payload(&identity, total_points, effective_ratios, &roster);
                 if payload.members.is_empty() {
                     missing_roster_skips += 1;
                     continue;
                 }
                 let encoded = serde_json::to_string(&payload).map_err(StoreError::Json)?;
                 let frozen_uids = uid_members_for_body(&encoded, &roster);
-                // Persist frozen body & UID mapping BEFORE the first send.
+                // Persist frozen body, UID mapping, and any recovered ratio_vector
+                // BEFORE the first send.
                 if let Some(next_version) = self.store.update_pass_transport(
                     desk,
                     &pass.receipt_key,
@@ -145,6 +150,7 @@ impl AdapterRuntime {
                     pass.report_stuck,
                     Some(&encoded),
                     frozen_uids.as_deref(),
+                    fallback_ratios.as_ref(),
                     now,
                 )? {
                     row_version = next_version;
@@ -169,6 +175,7 @@ impl AdapterRuntime {
                             false,
                             attempts,
                             stuck,
+                            None,
                             None,
                             None,
                             now,
@@ -213,6 +220,7 @@ impl AdapterRuntime {
                                     stuck,
                                     None,
                                     None,
+                                    None,
                                     now,
                                 )?;
                                 errors += 1;
@@ -238,6 +246,7 @@ impl AdapterRuntime {
                         pass.reported,
                         attempts,
                         stuck,
+                        None,
                         None,
                         None,
                         now,

@@ -141,6 +141,7 @@ struct MockGoldbachState {
     verdict_status: String,
     awards: Vec<(u64, u64)>,
     distribution_calls: usize,
+    distribution_bodies: Vec<String>,
     force_429: bool,
     force_500: bool,
     force_oversized: bool,
@@ -581,6 +582,7 @@ fn mock_goldbach_router(state: Arc<Mutex<MockGoldbachState>>) -> Router {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
                     guard.distribution_calls += 1;
+                    guard.distribution_bodies.push(body_str.to_string());
 
                     let response: Response = match guard.verdict_status.as_str() {
                         "posted" => {
@@ -3285,14 +3287,37 @@ fn apply_report_result_commits_reported_atomically_and_cas_rejects_stale_version
 
     // Stale expected_version fails with StoreError::Conflict; current version succeeds.
     assert!(matches!(
-        store.update_pass_transport("D1", "R-cas", 1, true, 1, false, None, None, 11.0),
+        store.update_pass_transport("D1", "R-cas", 1, true, 1, false, None, None, None, 11.0),
         Err(StoreError::Conflict(_))
     ));
+    let attempted_override = BTreeMap::from([("bob".into(), 1.0)]);
     assert_eq!(
         store
-            .update_pass_transport("D1", "R-cas", 2, true, 1, false, None, None, 11.0)
+            .update_pass_transport(
+                "D1",
+                "R-cas",
+                2,
+                true,
+                1,
+                false,
+                Some(r#"{"members":[{"uid":202}]}"#),
+                None,
+                Some(&attempted_override),
+                11.0,
+            )
             .unwrap(),
         Some(3)
+    );
+    let loaded3 = store.load_staged_pass("D1", "R-cas").unwrap().unwrap();
+    assert_eq!(
+        loaded3.ratio_vector,
+        BTreeMap::from([("alice".into(), 1.0)]),
+        "frozen/non-empty ratio_vector must never be mutated"
+    );
+    assert_eq!(
+        loaded3.frozen_request_body.as_deref(),
+        Some(r#"{"members":[{"uid":101}]}"#),
+        "frozen_request_body must never be mutated"
     );
 }
 
@@ -4338,4 +4363,248 @@ async fn pending_query_reconcile_bootstraps_empty_roster_before_freezing_pass() 
     assert_eq!(settle["missing_roster_skips"], 0);
     assert_eq!(settle["host_events_pushed"], 2);
     assert_eq!(host_state.lock().unwrap().settlement_events.len(), 2);
+}
+
+#[tokio::test]
+async fn settle_tick_recovers_empty_ratio_vector_once_roster_populates_and_freezes_retries() {
+    let host_state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-empty-ratio-recover",
+            "del-empty-ratio-recover",
+            1,
+            EVEN_CONTENT,
+        )],
+        // Roster is initially unavailable / empty when the pass reconciles.
+        fail_roster: true,
+        ..Default::default()
+    }));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState {
+        verdict_status: "pending".into(),
+        awards: vec![(101, 2_500_000), (102, 2_500_000)],
+        ..Default::default()
+    }));
+    let (host_url, _h) = spawn_router(mock_host_router(host_state.clone())).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state.clone())).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("settle-empty-ratio-recover.sqlite3");
+    let mut rt = AdapterRuntime::open(test_config(db_path, &host_url, &site_url)).unwrap();
+
+    rt.ingest_deliveries_tick(1_000).await.unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::Accepted {
+            receipt_id: "R-empty-ratio".into(),
+            source_sha256: content_digest(EVEN_CONTENT),
+            run_id: Some(11),
+            version: Some(1),
+            total_points: Some(5.0),
+        },
+        QueryStatusOutcome::Unavailable,
+    );
+    let dispatched = rt
+        .reconcile_and_dispatch_tick(&bridge, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(dispatched["sent"], 1);
+    assert!(rt.store.load_roster().unwrap().is_empty());
+
+    let staged = rt
+        .store
+        .load_staged_pass("D1", "R-empty-ratio")
+        .unwrap()
+        .unwrap();
+    assert!(staged.ratio_vector.is_empty());
+    assert!(staged.frozen_request_body.is_none());
+
+    // While roster is still empty, settle_tick cleanly skips without mutating the pass.
+    let skipped = rt.settle_tick(&[], 1_000.0).await.unwrap();
+    assert_eq!(skipped["missing_roster_skips"], 1);
+    assert_eq!(skipped["applied"], 0);
+    assert_eq!(gb_state.lock().unwrap().distribution_calls, 0);
+    let still_unfrozen = rt
+        .store
+        .load_staged_pass("D1", "R-empty-ratio")
+        .unwrap()
+        .unwrap();
+    assert!(still_unfrozen.ratio_vector.is_empty());
+    assert!(still_unfrozen.frozen_request_body.is_none());
+
+    // Populate Host roster; first settle_tick resolves equal split, freezes BOTH
+    // ratio_vector and frozen_request_body before send, and receives `pending`.
+    {
+        let mut host = host_state.lock().unwrap();
+        host.fail_roster = false;
+        host.roster = vec![
+            json!({"member_id": "alice", "github_id": 101, "login": "alice-gh"}),
+            json!({"member_id": "bob", "github_id": 102, "login": "bob-gh"}),
+        ];
+    }
+    let first_send = rt.settle_tick(&[], 1_100.0).await.unwrap();
+    assert_eq!(first_send["pending"], 1);
+    assert_eq!(first_send["missing_roster_skips"], 0);
+    assert_eq!(gb_state.lock().unwrap().distribution_calls, 1);
+
+    let frozen = rt
+        .store
+        .load_staged_pass("D1", "R-empty-ratio")
+        .unwrap()
+        .unwrap();
+    assert_eq!(frozen.ratio_vector.len(), 2);
+    assert!((frozen.ratio_vector["alice"] - 0.5).abs() < 1e-9);
+    assert!((frozen.ratio_vector["bob"] - 0.5).abs() < 1e-9);
+    let frozen_body = frozen
+        .frozen_request_body
+        .clone()
+        .expect("frozen_request_body must be persisted before first send");
+    assert_eq!(
+        frozen.frozen_uid_members,
+        Some(vec![(101, "alice".into()), (102, "bob".into())])
+    );
+
+    // Mutate Host roster (add carol) before retry and switch Goldbach to `posted`.
+    // Retry MUST reuse the exact frozen payload and NEVER recompute ratios.
+    host_state
+        .lock()
+        .unwrap()
+        .roster
+        .push(json!({"member_id": "carol", "github_id": 103, "login": "carol-gh"}));
+    gb_state.lock().unwrap().verdict_status = "posted".into();
+
+    let confirmed_tick = rt.settle_tick(&[], 1_200.0).await.unwrap();
+    assert_eq!(confirmed_tick["applied"], 1);
+    assert_eq!(confirmed_tick["missing_roster_skips"], 0);
+    assert_eq!(confirmed_tick["host_events_pushed"], 2);
+
+    let bodies = gb_state.lock().unwrap().distribution_bodies.clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0], frozen_body);
+    assert_eq!(bodies[1], frozen_body);
+
+    let settled = rt
+        .store
+        .load_staged_pass("D1", "R-empty-ratio")
+        .unwrap()
+        .unwrap();
+    assert!(settled.confirmed);
+    assert!(settled.reported);
+    assert_eq!(settled.ratio_vector.len(), 2);
+    assert!(!settled.ratio_vector.contains_key("carol"));
+    assert_eq!(host_state.lock().unwrap().settlement_events.len(), 2);
+}
+
+#[tokio::test]
+async fn settle_tick_empty_ratio_recovery_uses_positive_balances_and_preserves_non_empty_ratios() {
+    let host_state = Arc::new(Mutex::new(MockHostState {
+        roster: vec![
+            json!({"member_id": "alice", "github_id": 101, "login": "alice-gh"}),
+            json!({"member_id": "bob", "github_id": 102, "login": "bob-gh"}),
+        ],
+        ..Default::default()
+    }));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState {
+        verdict_status: "posted".into(),
+        awards: vec![(101, 3_000_000), (102, 1_000_000)],
+        ..Default::default()
+    }));
+    let (host_url, _h) = spawn_router(mock_host_router(host_state)).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state.clone())).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("settle-balance-priority.sqlite3");
+    let mut rt = AdapterRuntime::open(test_config(db_path, &host_url, &site_url)).unwrap();
+
+    let initial_roster: Roster = BTreeMap::from([
+        ("alice".into(), (101, "alice-gh".into())),
+        ("bob".into(), (102, "bob-gh".into())),
+    ]);
+    // Seed positive balances: alice = 3.0, bob = 1.0 (75% / 25%).
+    let seed_pass = StagedProblemPass {
+        receipt_key: "R-seed".into(),
+        task_id: "L-seed".into(),
+        desk: Some("D1".into()),
+        ratio_vector: BTreeMap::from([("alice".into(), 0.75), ("bob".into(), 0.25)]),
+        captured_at: 10.0,
+        gap: Some("L-seed".into()),
+        run_id: Some(1),
+        version: Some(1),
+        total_points: Some(4.0),
+        frozen_request_body: Some(r#"{"members":[{"uid":101},{"uid":102}]}"#.into()),
+        frozen_uid_members: Some(vec![(101, "alice".into()), (102, "bob".into())]),
+        ..Default::default()
+    };
+    rt.store.stage_pass(&seed_pass, 10.0).unwrap();
+    apply_report_result(
+        &rt.store,
+        "D1",
+        "R-seed",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 3), (102, 1)],
+        },
+        &initial_roster,
+        20.0,
+    )
+    .unwrap();
+
+    // Pass 1: empty ratio_vector -> should recover using 75/25 positive member_balances().
+    let empty_pass = StagedProblemPass {
+        receipt_key: "R-recover-balances".into(),
+        task_id: "L-recover-balances".into(),
+        desk: Some("D1".into()),
+        ratio_vector: BTreeMap::new(),
+        captured_at: 30.0,
+        gap: Some("L-recover-balances".into()),
+        run_id: Some(2),
+        version: Some(1),
+        total_points: Some(4.0),
+        ..Default::default()
+    };
+    rt.store.stage_pass(&empty_pass, 30.0).unwrap();
+
+    // Pass 2: non-empty ratio_vector for unlinked member `carol` -> must NEVER be mutated.
+    let pinned_pass = StagedProblemPass {
+        receipt_key: "R-pinned-carol".into(),
+        task_id: "L-pinned-carol".into(),
+        desk: Some("D1".into()),
+        ratio_vector: BTreeMap::from([("carol".into(), 1.0)]),
+        captured_at: 31.0,
+        gap: Some("L-pinned-carol".into()),
+        run_id: Some(3),
+        version: Some(1),
+        total_points: Some(4.0),
+        ..Default::default()
+    };
+    rt.store.stage_pass(&pinned_pass, 31.0).unwrap();
+
+    let out = rt.settle_tick(&[], 1_000.0).await.unwrap();
+    assert_eq!(out["applied"], 1);
+    assert_eq!(out["missing_roster_skips"], 1);
+
+    let recovered = rt
+        .store
+        .load_staged_pass("D1", "R-recover-balances")
+        .unwrap()
+        .unwrap();
+    assert!(recovered.confirmed);
+    assert!((recovered.ratio_vector["alice"] - 0.75).abs() < 1e-9);
+    assert!((recovered.ratio_vector["bob"] - 0.25).abs() < 1e-9);
+
+    let sent_body: Value =
+        serde_json::from_str(&gb_state.lock().unwrap().distribution_bodies[0]).unwrap();
+    assert_eq!(sent_body["members"][0]["uid"], 101);
+    assert_eq!(sent_body["members"][0]["weight"], 3_000_000);
+    assert_eq!(sent_body["members"][1]["uid"], 102);
+    assert_eq!(sent_body["members"][1]["weight"], 1_000_000);
+
+    let untouched = rt
+        .store
+        .load_staged_pass("D1", "R-pinned-carol")
+        .unwrap()
+        .unwrap();
+    assert!(!untouched.confirmed);
+    assert!(untouched.frozen_request_body.is_none());
+    assert_eq!(
+        untouched.ratio_vector,
+        BTreeMap::from([("carol".into(), 1.0)])
+    );
 }

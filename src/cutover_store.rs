@@ -686,10 +686,8 @@ impl CutoverStore {
         Ok(true)
     }
 
-    /// Persist transport state (`reported`, `report_attempts`, `report_stuck`,
-    /// `frozen_request_body`, `frozen_uid_members`) scoped strictly by `(desk, receipt_key)`
-    /// with optimistic concurrency CAS on `staged_passes.version`, preserving any
-    /// already-confirmed settlement fields.
+    /// Persist transport state (`reported`, `report_attempts`, `report_stuck`, frozen body/UIDs,
+    /// and initial `ratio_vector`) scoped by `(desk, receipt_key)` with optimistic CAS.
     #[allow(clippy::too_many_arguments)]
     pub fn update_pass_transport(
         &self,
@@ -701,18 +699,19 @@ impl CutoverStore {
         stuck: bool,
         frozen_body: Option<&str>,
         frozen_uid_members: Option<&[(u64, String)]>,
+        frozen_ratio_vector: Option<&BTreeMap<String, f64>>,
         now: f64,
     ) -> Result<Option<i64>, StoreError> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, i64)> = tx
+        let Some((raw, current_version)): Option<(String, i64)> = tx
             .query_row(
                 "SELECT data_json, version FROM staged_passes WHERE desk=?1 AND receipt_key=?2",
                 params![desk, receipt_key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?;
-        let Some((raw, current_version)) = row else {
+            .optional()?
+        else {
             return Ok(None);
         };
         if current_version != expected_version {
@@ -724,15 +723,16 @@ impl CutoverStore {
         item.reported = reported;
         item.report_attempts = attempts;
         item.report_stuck = stuck;
-        if let Some(body) = frozen_body {
-            if item.frozen_request_body.is_none() {
-                item.frozen_request_body = Some(body.to_string());
+        if item.frozen_request_body.is_none() {
+            if item.ratio_vector.is_empty() {
+                if let Some(ratios) = frozen_ratio_vector.filter(|r| !r.is_empty()) {
+                    item.ratio_vector = ratios.clone();
+                }
             }
+            item.frozen_request_body = frozen_body.map(str::to_string);
         }
-        if let Some(mapping) = frozen_uid_members {
-            if item.frozen_uid_members.is_none() {
-                item.frozen_uid_members = Some(mapping.to_vec());
-            }
+        if item.frozen_uid_members.is_none() {
+            item.frozen_uid_members = frozen_uid_members.map(<[_]>::to_vec);
         }
         let updated = serde_json::to_string(&item)?;
         let next_version = current_version

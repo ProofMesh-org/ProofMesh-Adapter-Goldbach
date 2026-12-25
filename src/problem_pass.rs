@@ -158,6 +158,22 @@ pub fn ratio_vector(balances: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
         .collect()
 }
 
+/// Derive cluster split shares from positive `balances`, falling back to an
+/// equal split across `roster` members when no positive balance exists.
+pub fn ratio_vector_or_equal_roster(
+    balances: &BTreeMap<String, f64>,
+    roster: &Roster,
+) -> BTreeMap<String, f64> {
+    let mut ratios = ratio_vector(balances);
+    if ratios.is_empty() && !roster.is_empty() {
+        let equal = 1.0 / roster.len() as f64;
+        for member_id in roster.keys() {
+            ratios.insert(member_id.clone(), equal);
+        }
+    }
+    ratios
+}
+
 /// One officially accepted batch observed on the gateway, plus optional distributions fields.
 #[derive(Clone, Debug, Default)]
 pub struct AcceptedPass {
@@ -250,6 +266,31 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert!((r["a"] - 0.75).abs() < 1e-12);
         assert!((r["b"] - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ratio_vector_or_equal_roster_prefers_positive_balances_then_equal_roster() {
+        let roster: Roster = [
+            ("m-a".to_string(), (101, "alice".to_string())),
+            ("m-b".to_string(), (102, "bob".to_string())),
+        ]
+        .into_iter()
+        .collect();
+
+        let empty_balances = BTreeMap::new();
+        let equal = ratio_vector_or_equal_roster(&empty_balances, &roster);
+        assert_eq!(equal.len(), 2);
+        assert!((equal["m-a"] - 0.5).abs() < 1e-12);
+        assert!((equal["m-b"] - 0.5).abs() < 1e-12);
+
+        let weighted_balances = BTreeMap::from([("m-a".into(), 3.0), ("m-b".into(), 1.0)]);
+        let weighted = ratio_vector_or_equal_roster(&weighted_balances, &roster);
+        assert_eq!(weighted.len(), 2);
+        assert!((weighted["m-a"] - 0.75).abs() < 1e-12);
+        assert!((weighted["m-b"] - 0.25).abs() < 1e-12);
+
+        let empty_roster = Roster::new();
+        assert!(ratio_vector_or_equal_roster(&empty_balances, &empty_roster).is_empty());
     }
 
     #[test]

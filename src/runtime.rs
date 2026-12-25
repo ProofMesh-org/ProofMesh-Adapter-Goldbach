@@ -20,7 +20,7 @@ use crate::http_client::{
     DispatchGuardRequest, DispatchTarget, GatewayBridge, GoldbachSiteClient, ProofMeshHostClient,
     QueryStatusOutcome, SubmitOutcome, TransportError,
 };
-use crate::problem_pass::{ratio_vector, StagedProblemPass};
+use crate::problem_pass::{ratio_vector_or_equal_roster, StagedProblemPass};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1128,13 +1128,7 @@ impl AdapterRuntime {
     ) -> Result<(), RuntimeError> {
         let balances = self.store.member_balances()?;
         let roster = self.store.load_roster()?;
-        let mut ratios = ratio_vector(&balances);
-        if ratios.is_empty() && !roster.is_empty() {
-            let equal = 1.0 / roster.len() as f64;
-            for member_id in roster.keys() {
-                ratios.insert(member_id.clone(), equal);
-            }
-        }
+        let ratios = ratio_vector_or_equal_roster(&balances, &roster);
         let pass = StagedProblemPass {
             receipt_key: receipt_key.to_string(),
             task_id: target.task_id.clone(),
