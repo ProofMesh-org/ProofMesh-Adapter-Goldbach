@@ -212,17 +212,24 @@ impl AdapterRuntime {
         })
     }
 
-    /// Poll `/api/v4/projects/{project}/deliveries`, ingest accepted root
-    /// deliveries into `Adapter` using per-work tracks and stable SQLite-assigned
-    /// event positions (idempotent & atomic across ticks), and perform
-    /// recheck both the historical delivery and the work's current revision.
-    pub async fn ingest_deliveries_tick(&mut self, now: u64) -> Result<Value, RuntimeError> {
-        let _lock =
+    /// Check ownership under the same lock used for takeover in `open`.
+    /// Keep the returned guard across all I/O, including awaits.
+    fn lock_tick(&self) -> Result<(DispatchLock, Adapter), RuntimeError> {
+        let lock =
             DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
         let fresh = Adapter::load(&self.config.db_path)?;
         if fresh.writer != self.writer {
             return Err(RuntimeError::Adapter(AdapterError::Fenced));
         }
+        Ok((lock, fresh))
+    }
+
+    /// Poll `/api/v4/projects/{project}/deliveries`, ingest accepted root
+    /// deliveries into `Adapter` using per-work tracks and stable SQLite-assigned
+    /// event positions (idempotent & atomic across ticks), and perform
+    /// recheck both the historical delivery and the work's current revision.
+    pub async fn ingest_deliveries_tick(&mut self, now: u64) -> Result<Value, RuntimeError> {
+        let (_lock, fresh) = self.lock_tick()?;
         if fresh.checkpoint_revision() != self.adapter.checkpoint_revision() {
             self.adapter = fresh;
         }
@@ -499,11 +506,7 @@ impl AdapterRuntime {
         bridge: &dyn GatewayBridge,
         now: u64,
     ) -> Result<Value, RuntimeError> {
-        let _dispatch_lock =
-            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
-        // A second process may have waited here with a stale in-memory Adapter.
-        // Reload after acquiring the lock before any recovery or new send.
-        let mut fresh = Adapter::load(&self.config.db_path)?;
+        let (_dispatch_lock, mut fresh) = self.lock_tick()?;
         // Public adapter operations may have staged a newer local authorization
         // or recovery change since the last explicit persist. Preserve those
         // caller-owned changes while still discarding a waiting process's stale
@@ -511,9 +514,9 @@ impl AdapterRuntime {
         if self.adapter.checkpoint_revision() == fresh.checkpoint_revision() {
             self.adapter.persist(&self.writer, &self.config.db_path)?;
             fresh = Adapter::load(&self.config.db_path)?;
-        }
-        if fresh.writer != self.writer {
-            return Err(RuntimeError::Adapter(AdapterError::Fenced));
+            if fresh.writer != self.writer {
+                return Err(RuntimeError::Adapter(AdapterError::Fenced));
+            }
         }
         self.adapter = fresh;
         let ts = now.max(self.adapter.updated_at_ms);
@@ -1280,8 +1283,17 @@ impl AdapterRuntime {
         Self::build_status_summary(&self.config, &self.writer, &self.adapter, &self.store)
     }
 
-    /// Resilient daemon loop with graceful `SIGINT` / `SIGTERM` shutdown.
+    /// Retry transient failures, but stop immediately on loss of ownership.
     pub async fn run_daemon(&mut self, bridge: &dyn GatewayBridge) -> Result<(), RuntimeError> {
+        fn check<T>(stage: &str, result: Result<T, RuntimeError>) -> Result<(), RuntimeError> {
+            match result {
+                Err(err @ RuntimeError::Adapter(AdapterError::Fenced)) => return Err(err),
+                Err(err) => eprintln!("{stage} tick failed (will retry): {err}"),
+                Ok(_) => {}
+            }
+            Ok(())
+        }
+
         let mut ticker =
             tokio::time::interval(Duration::from_secs(self.config.daemon_interval_secs));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1297,24 +1309,12 @@ impl AdapterRuntime {
                 _ = ticker.tick() => {
                     let s = now_secs();
                     let ms = now_ms();
-                    if let Err(err) = self.sync_tick(bridge, s).await {
-                        eprintln!("sync tick failed (will retry): {err}");
-                    }
-                    if let Err(err) = self.ingest_deliveries_tick(ms).await {
-                        eprintln!("ingest tick failed (will retry): {err}");
-                    }
-                    if let Err(err) = self.reconcile_and_dispatch_tick(bridge, ms).await {
-                        eprintln!("dispatch tick failed (will retry): {err}");
-                    }
-                    if let Err(err) = self.settle_tick(&[], s).await {
-                        eprintln!("settle tick failed (will retry): {err}");
-                    }
-                    if let Err(err) = self.congestion_tick(s).await {
-                        eprintln!("congestion tick failed (will retry): {err}");
-                    }
-                    if let Err(err) = self.breaker_tick_from_host(s).await {
-                        eprintln!("breaker tick failed (will retry): {err}");
-                    }
+                    check("sync", self.sync_tick(bridge, s).await)?;
+                    check("ingest", self.ingest_deliveries_tick(ms).await)?;
+                    check("dispatch", self.reconcile_and_dispatch_tick(bridge, ms).await)?;
+                    check("settle", self.settle_tick(&[], s).await)?;
+                    check("congestion", self.congestion_tick(s).await)?;
+                    check("breaker", self.breaker_tick_from_host(s).await)?;
                 }
             }
         }

@@ -2,7 +2,7 @@
 //! reflux congestion scan, and task breaker evaluation.
 
 use super::{work_track_id, AdapterRuntime, DispatchLock, RuntimeError, MAX_REPORT_ATTEMPTS};
-use crate::adapter::{Adapter, AdapterError, SubmissionStatus};
+use crate::adapter::SubmissionStatus;
 use crate::cutover_store::StoreError;
 use crate::goldbach_report::{
     apply_report_result, build_distribution_payload, ApplyOutcome, BatchIdentity, ReportOutcome,
@@ -49,8 +49,7 @@ impl AdapterRuntime {
         recheck_batches: &[(&str, &str)],
         now: f64,
     ) -> Result<Value, RuntimeError> {
-        let _lock =
-            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
+        let (_lock, _) = self.lock_tick()?;
         let (Some(secret), Some(signer_uid)) = (
             self.config.report_secret.as_deref(),
             self.config.report_signer_uid,
@@ -308,12 +307,7 @@ impl AdapterRuntime {
     /// Evaluate reflux congestion against ProofMesh `/api/v4/projects/{project}/work`
     /// and local `Adapter` submissions, persisting the snapshot to SQLite.
     pub async fn congestion_tick(&self, now: f64) -> Result<CongestionSnapshot, RuntimeError> {
-        let _lock =
-            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
-        let adapter = Adapter::load(&self.config.db_path)?;
-        if adapter.writer != self.writer {
-            return Err(RuntimeError::Adapter(AdapterError::Fenced));
-        }
+        let (_lock, adapter) = self.lock_tick()?;
         let mut inputs = BTreeMap::new();
         let mut after: Option<String> = None;
         let max_pages = self.config.max_list_pages.max(1);
@@ -422,12 +416,7 @@ impl AdapterRuntime {
         &self,
         now: f64,
     ) -> Result<BreakerPassOutcome, RuntimeError> {
-        let _lock =
-            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
-        let adapter = Adapter::load(&self.config.db_path)?;
-        if adapter.writer != self.writer {
-            return Err(RuntimeError::Adapter(AdapterError::Fenced));
-        }
+        let (lock, adapter) = self.lock_tick()?;
         let mut active_leases_by_work: BTreeMap<String, i64> = BTreeMap::new();
         let mut false_counts_by_work: BTreeMap<String, i64> = BTreeMap::new();
         let mut all_works: BTreeSet<String> = BTreeSet::new();
@@ -587,12 +576,22 @@ impl AdapterRuntime {
                 });
             }
         }
-        self.breaker_tick(&facts, now)
+        self.breaker_tick_locked(&lock, &facts, now)
     }
 
     /// Evaluate task breaker against `TaskFailureFacts` and persist snapshot to SQLite.
     pub fn breaker_tick(
         &self,
+        facts: &[TaskFailureFacts],
+        now: f64,
+    ) -> Result<BreakerPassOutcome, RuntimeError> {
+        let (lock, _) = self.lock_tick()?;
+        self.breaker_tick_locked(&lock, facts, now)
+    }
+
+    fn breaker_tick_locked(
+        &self,
+        _lock: &DispatchLock,
         facts: &[TaskFailureFacts],
         now: f64,
     ) -> Result<BreakerPassOutcome, RuntimeError> {

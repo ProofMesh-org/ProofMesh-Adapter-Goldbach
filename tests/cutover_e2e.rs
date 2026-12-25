@@ -16,7 +16,9 @@ use axum::{
     Json, Router,
 };
 use pm_goldbach_adapter::{
-    adapter::{Adapter, DispatchGuardPhase, GatewayFact, ProjectGrant, SubmissionStatus},
+    adapter::{
+        Adapter, AdapterError, DispatchGuardPhase, GatewayFact, ProjectGrant, SubmissionStatus,
+    },
     config::RuntimeConfig,
     cutover_store::StoreError,
     goldbach_report::{
@@ -50,6 +52,7 @@ const MID_CONTENT: &str = "theorem mid : True := True.intro";
 
 #[derive(Default)]
 struct MockHostState {
+    requests: usize,
     works: Vec<Value>,
     deliveries: Vec<Value>,
     work_overrides: HashMap<String, Value>,
@@ -254,6 +257,7 @@ async fn retry_after_caps_overflowing_host_header() {
 }
 
 fn check_host_bearer(headers: &HeaderMap, state: &mut MockHostState) -> bool {
+    state.requests += 1;
     let ok = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -880,6 +884,7 @@ fn mock_goldbach_router(state: Arc<Mutex<MockGoldbachState>>) -> Router {
 struct MockGatewayBridge {
     submit_mode: Mutex<SubmitOutcome>,
     query_mode: Mutex<QueryStatusOutcome>,
+    catalogue_calls: AtomicUsize,
     submit_calls: AtomicUsize,
     query_calls: AtomicUsize,
 }
@@ -889,6 +894,7 @@ impl MockGatewayBridge {
         Self {
             submit_mode: Mutex::new(submit_mode),
             query_mode: Mutex::new(query_mode),
+            catalogue_calls: AtomicUsize::new(0),
             submit_calls: AtomicUsize::new(0),
             query_calls: AtomicUsize::new(0),
         }
@@ -901,6 +907,7 @@ impl GatewayBridge for MockGatewayBridge {
         problem: &'a str,
     ) -> BoxFuture<'a, Result<CatalogueBundle, TransportError>> {
         Box::pin(async move {
+            self.catalogue_calls.fetch_add(1, Ordering::SeqCst);
             let rev = "0123456789abcdef0123456789abcdef01234567";
             let row = json!({
                 "id": if problem=="erdos" {"L-erdos-test"} else {"L-even-prime"},
@@ -2688,6 +2695,97 @@ async fn uncertain_gateway_outcome_keeps_guard_until_authoritative_query() {
         .is_none());
 }
 
+#[track_caller]
+fn assert_fenced<T>(result: Result<T, RuntimeError>) {
+    assert!(matches!(
+        result,
+        Err(RuntimeError::Adapter(AdapterError::Fenced))
+    ));
+}
+
+#[tokio::test]
+async fn writer_takeover_fences_all_ticks_and_stops_the_old_daemon() {
+    let host = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-pending",
+            "del-1",
+            1,
+            EVEN_CONTENT,
+        )],
+        roster: vec![
+            json!({"member_id": "alice", "github_id": 101, "login": "alice-gh"}),
+            json!({"member_id": "bob", "github_id": 102, "login": "bob-gh"}),
+        ],
+        ..Default::default()
+    }));
+    let site = Arc::new(Mutex::new(MockGoldbachState {
+        verdict_status: "posted".into(),
+        awards: vec![(101, 3), (102, 2)],
+        ..Default::default()
+    }));
+    let (host_url, _h) = spawn_router(mock_host_router(host.clone())).await;
+    let (site_url, _s) = spawn_router(mock_goldbach_router(site.clone())).await;
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::Accepted {
+            receipt_id: "R-takeover".into(),
+            source_sha256: content_digest(EVEN_CONTENT),
+            run_id: Some(7),
+            version: Some(1),
+            total_points: Some(5.0),
+        },
+        QueryStatusOutcome::NotFound,
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().join("takeover.db"), &host_url, &site_url);
+    let mut old = AdapterRuntime::open(config.clone()).unwrap();
+    assert_eq!(old.ingest_deliveries_tick(1).await.unwrap()["ingested"], 1);
+
+    // Keep the writer ID unchanged to verify that the epoch alone fences the old process.
+    config.writer_epoch += 1;
+    let mut current = AdapterRuntime::open(config).unwrap();
+    let requests = host.lock().unwrap().requests;
+    assert_fenced(old.ingest_deliveries_tick(2).await);
+    assert_fenced(old.sync_tick(&bridge, 1000.0).await);
+    assert_fenced(old.reconcile_and_dispatch_tick(&bridge, 2).await);
+    assert_fenced(old.congestion_tick(1000.0).await);
+    assert_fenced(old.breaker_tick_from_host(1000.0).await);
+    assert_fenced(old.breaker_tick(&[], 1000.0));
+    assert_fenced(
+        tokio::time::timeout(std::time::Duration::from_secs(5), old.run_daemon(&bridge))
+            .await
+            .expect("a fenced daemon must exit on its first tick"),
+    );
+    assert_eq!(host.lock().unwrap().requests, requests);
+    assert_eq!(bridge.catalogue_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0);
+
+    // Only the successor may import work and dispatch the inherited pending delivery.
+    assert_eq!(
+        current.sync_tick(&bridge, 1000.0).await.unwrap()["imported"],
+        1
+    );
+    let sent = current
+        .reconcile_and_dispatch_tick(&bridge, 3)
+        .await
+        .unwrap();
+    assert_eq!(sent["sent"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    let requests = host.lock().unwrap().requests;
+    assert_fenced(old.settle_tick(&[], 1100.0).await);
+    assert_fenced(old.settle_tick(&[("D1", "R-takeover")], 1100.0).await);
+    assert_eq!(host.lock().unwrap().requests, requests);
+    assert_eq!(site.lock().unwrap().distribution_calls, 0);
+    assert!(current.store.list_ledger_events().unwrap().is_empty());
+
+    let settled = current.settle_tick(&[], 1100.0).await.unwrap();
+    assert_eq!(settled["applied"], 1);
+    assert_eq!(settled["host_events_pushed"], 2);
+    assert_eq!(site.lock().unwrap().distribution_calls, 1);
+    assert_eq!(host.lock().unwrap().settlement_events.len(), 2);
+}
+
 #[tokio::test]
 async fn second_runtime_reloads_after_database_dispatch_lock() {
     let state = Arc::new(Mutex::new(MockHostState {
@@ -3690,6 +3788,16 @@ async fn status_readonly_works_under_lock_and_uninitialized_db_while_ticks_seria
     assert_eq!(live_status["submissions"], 1);
 
     // Every mutating/network tick fails fast with DispatchLock when another process holds it.
+    let mut successor = config.clone();
+    successor.writer_epoch += 1;
+    assert!(matches!(
+        AdapterRuntime::open(successor),
+        Err(RuntimeError::DispatchLock)
+    ));
+    assert!(matches!(
+        second.breaker_tick(&[], 100.0),
+        Err(RuntimeError::DispatchLock)
+    ));
     let dummy_bridge = MockGatewayBridge::new(
         SubmitOutcome::OutcomeUnknown,
         QueryStatusOutcome::Unavailable,
@@ -4338,8 +4446,14 @@ async fn parked_settle_tick_drains_unpushed_ledger_to_host_settlements() {
     let mut cfg = test_config(db_path, &host_url, &site_url);
     cfg.report_secret = None;
     cfg.report_signer_uid = None;
+    let mut old = AdapterRuntime::open(cfg.clone()).unwrap();
+    cfg.writer_id = "adapter-2".into();
+    cfg.writer_epoch += 1;
     let mut rt = AdapterRuntime::open(cfg).unwrap();
 
+    assert_fenced(old.settle_tick(&[], 100.0).await);
+    assert_eq!(host_state.lock().unwrap().requests, 0);
+    assert_eq!(store.unpushed_ledger_events().unwrap().len(), 2);
     let out = rt.settle_tick(&[], 100.0).await.unwrap();
     assert_eq!(out["state"], "parked");
     assert_eq!(out["host_events_pushed"], 2);
