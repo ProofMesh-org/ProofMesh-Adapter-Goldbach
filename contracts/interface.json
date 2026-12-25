@@ -217,6 +217,15 @@
     {
       "declared_only": false,
       "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/v4/projects/{project_id}/roster",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
         "GET",
         "POST"
       ],

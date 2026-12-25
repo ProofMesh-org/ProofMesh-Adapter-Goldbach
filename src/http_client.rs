@@ -13,7 +13,7 @@
 
 use crate::cutover_store::ScoreLedgerEvent;
 use crate::goldbach_report::{
-    parse_report_response, sign_headers, ReportOutcome, DISTRIBUTIONS_PATH,
+    parse_report_response, sign_headers, ReportOutcome, Roster, DISTRIBUTIONS_PATH,
 };
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -244,6 +244,47 @@ impl ProofMeshHostClient {
     pub async fn get_project(&self, project_id: &str) -> Result<Value, TransportError> {
         let url = self.endpoint(&format!("/api/v4/projects/{project_id}"))?;
         self.send_json(Method::GET, url, None).await
+    }
+
+    /// `GET /api/v4/projects/{project}/roster`
+    pub async fn get_project_roster(&self, project_id: &str) -> Result<Roster, TransportError> {
+        let url = self.endpoint(&format!("/api/v4/projects/{project_id}/roster"))?;
+        let value = self.send_json(Method::GET, url, None).await?;
+        let items = value
+            .get("members")
+            .or_else(|| value.get("items"))
+            .and_then(Value::as_array)
+            .ok_or(TransportError::Decode)?;
+        let mut roster = Roster::new();
+        for item in items {
+            let Some(member_id) = item["member_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(uid) = item["github_id"]
+                .as_u64()
+                .filter(|&uid| uid > 0 && uid <= i64::MAX as u64)
+                .or_else(|| {
+                    item["uid"]
+                        .as_u64()
+                        .filter(|&uid| uid > 0 && uid <= i64::MAX as u64)
+                })
+            else {
+                continue;
+            };
+            let Some(login) = item["login"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            roster.insert(member_id.to_string(), (uid, login.to_string()));
+        }
+        Ok(roster)
     }
 
     /// `GET /api/v4/projects/{project}/work?limit=...[&after=...]`
@@ -1525,8 +1566,7 @@ impl GoldbachCliBridge {
                     if verdict != Some("ACCEPTED")
                         || v["gap"].as_str() != Some(target.task_id.as_str())
                     {
-                        if let (Some(id), Some(attempt)) =
-                            (submission_id, active_attempt.as_mut())
+                        if let (Some(id), Some(attempt)) = (submission_id, active_attempt.as_mut())
                         {
                             if v["gap"].as_str() == Some(target.task_id.as_str())
                                 && !target.previous_receipt_ids.contains(id)
@@ -1816,9 +1856,24 @@ impl GoldbachCliBridge {
                 QueryStatusOutcome::Found {
                     receipt_id: id.to_string(),
                     source_sha256: observed_sha,
-                    run_id: v["run_id"].as_u64().filter(|&r| r > 0),
+                    run_id: v["run_id"]
+                        .as_u64()
+                        .filter(|&r| r > 0)
+                        .or_else(|| v["verification_run_id"].as_u64().filter(|&r| r > 0)),
                     version: Some(version),
-                    total_points: v["points"].as_f64().filter(|p| p.is_finite() && *p > 0.0),
+                    total_points: v["points"]
+                        .as_f64()
+                        .filter(|p| p.is_finite() && *p > 0.0)
+                        .or_else(|| {
+                            v["points_awarded"]
+                                .as_f64()
+                                .filter(|p| p.is_finite() && *p > 0.0)
+                        })
+                        .or_else(|| {
+                            v["points_locked"]
+                                .as_f64()
+                                .filter(|p| p.is_finite() && *p > 0.0)
+                        }),
                 }
             }
             None => {
@@ -1883,9 +1938,8 @@ impl GoldbachCliBridge {
 
 impl GatewayBridge for GoldbachCliBridge {
     fn checkout_ready(&self, task_id: &str) -> bool {
-        self.resolve_checkout_dir(task_id).is_some_and(|dir| {
-            !self.require_git_checkout || verified_git_dir(&dir).is_some()
-        })
+        self.resolve_checkout_dir(task_id)
+            .is_some_and(|dir| !self.require_git_checkout || verified_git_dir(&dir).is_some())
     }
 
     fn read_catalogue<'a>(

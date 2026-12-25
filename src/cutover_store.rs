@@ -477,6 +477,9 @@ impl CutoverStore {
 
     pub fn load_roster(&self) -> Result<Roster, StoreError> {
         let db = self.connect()?;
+        if self.read_only && !table_exists(&db, "cluster_roster")? {
+            return Ok(Roster::new());
+        }
         let mut stmt = db.prepare("SELECT member_id, uid, login FROM cluster_roster")?;
         let rows = stmt.query_map([], |r| {
             Ok((

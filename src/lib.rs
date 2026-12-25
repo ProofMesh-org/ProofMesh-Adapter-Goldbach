@@ -7,8 +7,6 @@ pub mod config;
 pub mod cutover_store;
 pub mod gateway_catalogue;
 pub mod goldbach_gap;
-pub mod goldbach_outbox;
-pub mod goldbach_receipt;
 pub mod goldbach_report;
 pub mod goldbach_retry;
 pub mod goldbach_sync;
@@ -17,11 +15,9 @@ pub mod problem_pass;
 pub mod reflux_congestion;
 pub mod runtime;
 pub mod scenario;
-pub mod submission_identity;
 pub mod task_breaker;
 
 pub use adapter::*;
-pub use goldbach_outbox::{gateway_transition, outbox_transition};
 pub use scenario::{run_scenario, ReplayReport, Scenario, ScenarioStep, StepOutput};
 
 /// Validate Goldbach gap task ID (`L-<slug>`).

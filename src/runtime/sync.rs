@@ -49,6 +49,7 @@ impl AdapterRuntime {
     ) -> Result<Value, RuntimeError> {
         if !self.config.task_gateway {
             self.host.get_project(&self.config.project_id).await?;
+            let _ = self.sync_roster_from_host().await?;
         }
         let existing_work = if self.config.task_gateway {
             BTreeSet::new()
@@ -347,6 +348,9 @@ impl AdapterRuntime {
         checkpoint: SyncCheckpoint,
         now: f64,
     ) -> Result<Value, RuntimeError> {
+        if !self.config.task_gateway {
+            let _ = self.sync_roster_from_host().await?;
+        }
         let cached = self.store.load_catalogue_cache()?;
         let mut checked = 0u64;
         let mut grace_pauses = 0u64;

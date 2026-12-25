@@ -1,15 +1,5 @@
-use pm_goldbach_adapter::{gateway_transition, outbox_transition, preview};
+use pm_goldbach_adapter::preview;
 use serde_json::{json, Value};
-
-#[test]
-fn terminal_states_do_not_restart_submission() {
-    assert_eq!(
-        outbox_transition("REMOTE_ACCEPTED", "RECONCILED"),
-        Some("RECONCILED")
-    );
-    assert_eq!(outbox_transition("RECONCILED", "DISPATCHING"), None);
-    assert_eq!(gateway_transition(Some("accepted"), "submitting"), None);
-}
 
 #[test]
 fn offline_filter_never_submits() {

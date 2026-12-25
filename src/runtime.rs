@@ -644,6 +644,10 @@ impl AdapterRuntime {
             }
         }
 
+        if !self.config.task_gateway && self.store.load_roster()?.is_empty() {
+            let _ = self.sync_roster_from_host().await?;
+        }
+
         let queries = self.adapter.pending_queries();
         for effect in queries {
             let Effect::QueryGateway { key, attempt, .. } = effect else {
@@ -766,6 +770,7 @@ impl AdapterRuntime {
             }
         }
 
+        let breaker_snapshot = self.store.load_breaker_snapshot()?;
         let candidates: Vec<String> = self
             .adapter
             .submissions
@@ -785,6 +790,14 @@ impl AdapterRuntime {
                 continue;
             };
             let target = candidate.target.clone();
+            if breaker_snapshot
+                .trip_state
+                .get(&target.task_id)
+                .is_some_and(|state| state.paused_by_breaker)
+            {
+                deferred += 1;
+                continue;
+            }
             if !bridge.checkout_ready(&target.task_id) {
                 deferred += 1;
                 continue;
@@ -1190,7 +1203,9 @@ impl AdapterRuntime {
                 "archived_submissions": 0,
                 "pending_queries": 0,
                 "sync_checkpoint": sync,
+                "roster_members": 0,
                 "staged_passes": 0,
+                "unreportable_passes": 0,
                 "ledger_events": 0,
                 "unpushed_ledger_events": 0,
                 "congestion_records": 0,
@@ -1209,7 +1224,12 @@ impl AdapterRuntime {
         store: &CutoverStore,
     ) -> Result<Value, RuntimeError> {
         let sync = store.load_sync_checkpoint(Source::Host)?;
+        let roster = store.load_roster()?;
         let passes = store.list_staged_passes()?;
+        let unreportable_passes = passes
+            .iter()
+            .filter(|p| !p.confirmed && !p.reported && !p.report_stuck && !p.reportable())
+            .count();
         let events = store.list_ledger_events()?;
         let unpushed = store.unpushed_ledger_events()?.len();
         let congestion = store.load_congestion_snapshot()?;
@@ -1227,7 +1247,9 @@ impl AdapterRuntime {
             "archived_submissions": archived,
             "pending_queries": adapter.pending_queries().len(),
             "sync_checkpoint": sync,
+            "roster_members": roster.len(),
             "staged_passes": passes.len(),
+            "unreportable_passes": unreportable_passes,
             "ledger_events": events.len(),
             "unpushed_ledger_events": unpushed,
             "congestion_records": congestion.records.len(),

@@ -186,6 +186,8 @@ case "$1" in
       not_found_claimed) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"claimed","submission_id":null}}' ;;
       not_found_expired) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"expired","submission_id":"sub-1"}}' ;;
       accepted) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"done","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","version":2,"run_id":11,"points":5.0}}' ;;
+      accepted_awarded) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"done","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","version":2,"verification_run_id":19,"points_awarded":7.5}}' ;;
+      accepted_locked) echo '{{"gap":"L-demo-gap","kind":"prove","handle":"team","state":"done","submission_id":"sub-1","verdict":"ACCEPTED","source_sha256":"{good_sha}","version":2,"verification_run_id":23,"points_locked":12.0}}' ;;
     esac
     ;;
 esac
@@ -346,7 +348,32 @@ esac
         assert!(pass.reportable());
     }
 
+    // Confirmed ACCEPTED status also accepts verification_run_id / points_awarded / points_locked.
+    fs::write(&mode_file, "accepted_awarded").unwrap();
+    assert_eq!(
+        bridge.query_status(&target).await,
+        QueryStatusOutcome::Found {
+            receipt_id: "sub-1".into(),
+            source_sha256: good_sha.clone(),
+            run_id: Some(19),
+            version: Some(2),
+            total_points: Some(7.5),
+        }
+    );
+    fs::write(&mode_file, "accepted_locked").unwrap();
+    assert_eq!(
+        bridge.query_status(&target).await,
+        QueryStatusOutcome::Found {
+            receipt_id: "sub-1".into(),
+            source_sha256: good_sha.clone(),
+            run_id: Some(23),
+            version: Some(2),
+            total_points: Some(12.0),
+        }
+    );
+
     // 5. Local checkout bytes cannot stand in for missing remote digest evidence.
+    fs::write(&mode_file, "accepted").unwrap();
     fs::write(
         gap_dir.join("proof.lean"),
         "theorem tampered : False := sorry\n",
@@ -726,9 +753,12 @@ esac"#,
             status_file.display()
         ),
     );
-    let bridge =
-        GoldbachCliBridge::new(cli, state.clone(), Url::parse("https://www.goldbach.tech").unwrap())
-            .unwrap();
+    let bridge = GoldbachCliBridge::new(
+        cli,
+        state.clone(),
+        Url::parse("https://www.goldbach.tech").unwrap(),
+    )
+    .unwrap();
 
     let v2 = "theorem Conjectures.Erdos.Stale : True := by trivial\n";
     let mut target = make_target("L-erdos-stale", v2, &sha256_hex(v2.as_bytes()));
@@ -856,7 +886,11 @@ esac"#,
     assert_eq!(fs::read_to_string(repo.join(rel)).unwrap(), proof);
 
     // Dirty uncommitted edit still fails closed with 409.
-    fs::write(repo.join(rel), "theorem V4Stub : True := by -- dirty\n  sorry\n").unwrap();
+    fs::write(
+        repo.join(rel),
+        "theorem V4Stub : True := by -- dirty\n  sorry\n",
+    )
+    .unwrap();
     let v3 = "theorem V4Stub : True := True.intro\n";
     let mut dirty_target = make_target("L-v4-stub", v3, &sha256_hex(v3.as_bytes()));
     dirty_target.merge_version = 3;

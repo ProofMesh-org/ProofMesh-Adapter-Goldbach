@@ -104,11 +104,8 @@ impl AdapterRuntime {
                 {
                     Some(acc) => acc.to_owned(),
                     None => {
-                        let from_detail = self
-                            .task_detail(&sub.delivery_id)
-                            .await
-                            .ok()
-                            .and_then(|t| {
+                        let from_detail =
+                            self.task_detail(&sub.delivery_id).await.ok().and_then(|t| {
                                 t["account"]
                                     .as_str()
                                     .map(str::trim)

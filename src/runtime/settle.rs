@@ -16,6 +16,29 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl AdapterRuntime {
+    /// Fetch the project's linked-GitHub member roster from ProofMesh Host
+    /// `GET /api/v4/projects/{project}/roster` and persist it into local SQLite
+    /// `cluster_roster` when non-empty. Never wipes an existing local roster on
+    /// transport error or empty response; falls back to the cached SQLite roster.
+    pub(super) async fn sync_roster_from_host(&self) -> Result<Roster, RuntimeError> {
+        if !self.config.task_gateway {
+            match self.host.get_project_roster(&self.config.project_id).await {
+                Ok(live) if !live.is_empty() => {
+                    self.store.save_roster(&live)?;
+                    return Ok(live);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!(
+                        "goldbach-adapter roster sync failed for {}: {err}",
+                        self.config.project_id
+                    );
+                }
+            }
+        }
+        Ok(self.store.load_roster()?)
+    }
+
     /// Report staged passes to `/api/internal/proofmesh/distributions` with
     /// persist-before-send body/UID freezing, apply `posted`/`reversed`/`no_credit`
     /// atomically into SQLite `score_ledger_events`, and push unpushed events to
@@ -34,12 +57,15 @@ impl AdapterRuntime {
             self.config.report_secret.as_deref(),
             self.config.report_signer_uid,
         ) else {
+            let (pushed, push_errors) = self.push_unpushed_settlements(now).await?;
             return Ok(json!({
                 "state": "parked",
-                "reason": "missing_report_secret_or_signer_uid"
+                "reason": "missing_report_secret_or_signer_uid",
+                "host_events_pushed": pushed,
+                "host_push_errors": push_errors
             }));
         };
-        let roster: Roster = self.store.load_roster()?;
+        let roster: Roster = self.sync_roster_from_host().await?;
         let recheck_set: BTreeSet<(&str, &str)> = recheck_batches.iter().copied().collect();
         let passes = self.store.list_staged_passes()?;
 
@@ -47,6 +73,8 @@ impl AdapterRuntime {
         let mut reversed = 0usize;
         let mut pending = 0usize;
         let mut errors = 0usize;
+        let mut unreportable_passes = 0usize;
+        let mut missing_roster_skips = 0usize;
         let mut rate_limited = false;
 
         for pass in passes {
@@ -55,6 +83,9 @@ impl AdapterRuntime {
             };
             let explicit_recheck = recheck_set.contains(&(desk, pass.receipt_key.as_str()));
             if !explicit_recheck && !pass.reportable() {
+                if !pass.confirmed && !pass.reported && !pass.report_stuck {
+                    unreportable_passes += 1;
+                }
                 continue;
             }
             let mut row_version = pass.row_version;
@@ -99,6 +130,7 @@ impl AdapterRuntime {
                     &roster,
                 );
                 if payload.members.is_empty() {
+                    missing_roster_skips += 1;
                     continue;
                 }
                 let encoded = serde_json::to_string(&payload).map_err(StoreError::Json)?;
@@ -192,7 +224,11 @@ impl AdapterRuntime {
                     rate_limited = true;
                     break;
                 }
-                Err(_) => {
+                Err(err) => {
+                    eprintln!(
+                        "settle batch ({desk}, {}) transport error: {err}",
+                        pass.receipt_key
+                    );
                     attempts = attempts.saturating_add(1);
                     let stuck = attempts >= MAX_REPORT_ATTEMPTS;
                     self.store.update_pass_transport(
@@ -206,36 +242,69 @@ impl AdapterRuntime {
                         None,
                         now,
                     )?;
+                    errors += 1;
                 }
             }
         }
 
-        let pushed = self.push_unpushed_settlements(now).await?;
+        let (pushed, push_errors) = self.push_unpushed_settlements(now).await?;
         Ok(json!({
             "applied": applied,
             "reversed": reversed,
             "pending": pending,
             "errors": errors,
             "rate_limited": rate_limited,
-            "host_events_pushed": pushed
+            "unreportable_passes": unreportable_passes,
+            "missing_roster_skips": missing_roster_skips,
+            "host_events_pushed": pushed,
+            "host_push_errors": push_errors
         }))
     }
 
-    async fn push_unpushed_settlements(&self, now: f64) -> Result<usize, RuntimeError> {
+    async fn push_unpushed_settlements(&self, now: f64) -> Result<(usize, usize), RuntimeError> {
         let Some(sink_url) = &self.config.settlement_sink_url else {
-            return Ok(0);
+            return Ok((0, 0));
         };
         let mut pushed = 0usize;
+        let mut push_errors = 0usize;
+        let mut failed_parents: BTreeSet<String> = BTreeSet::new();
         for event in self.store.unpushed_ledger_events()? {
+            if event
+                .reversal_of
+                .as_deref()
+                .is_some_and(|orig| failed_parents.contains(orig))
+            {
+                // Preserve causal FK order: skip reversals whose parent event
+                // was rejected by the Host sink in this tick.
+                continue;
+            }
             match self.host.push_settlement_event(sink_url, &event).await {
                 Ok(_) => {
                     self.store.mark_ledger_event_pushed(&event.event_id, now)?;
                     pushed += 1;
                 }
-                Err(_) => break,
+                Err(TransportError::HttpStatus {
+                    status: status @ (400 | 409 | 422),
+                    ..
+                }) => {
+                    eprintln!(
+                        "goldbach-adapter settlement sink rejected event {} with HTTP {status}",
+                        event.event_id
+                    );
+                    push_errors += 1;
+                    failed_parents.insert(event.event_id);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "goldbach-adapter settlement sink push paused at event {}: {err}",
+                        event.event_id
+                    );
+                    push_errors += 1;
+                    break;
+                }
             }
         }
-        Ok(pushed)
+        Ok((pushed, push_errors))
     }
 
     /// Evaluate reflux congestion against ProofMesh `/api/v4/projects/{project}/work`
@@ -404,9 +473,11 @@ impl AdapterRuntime {
                 }
                 all_works.insert(work_id.to_string());
                 if item["status"].as_str() == Some("LEASED") {
-                    *active_leases_by_work
+                    let lease_churn = item["lease_epoch"].as_i64().unwrap_or(1).max(1);
+                    let entry = active_leases_by_work
                         .entry(work_id.to_string())
-                        .or_default() += 1;
+                        .or_default();
+                    *entry = entry.saturating_add(lease_churn);
                 }
             }
             let has_next_cursor = page["next_after"].as_str().is_some_and(|c| !c.is_empty());
@@ -462,7 +533,12 @@ impl AdapterRuntime {
                     continue;
                 }
                 all_works.insert(work_id.to_string());
-                if item["review_status"].as_str() == Some("needs_revision") {
+                let is_statement_false = item["review_status"].as_str() == Some("needs_revision")
+                    && (item["verification_status"].as_str() == Some("failed")
+                        || item["review_note"]
+                            .as_str()
+                            .is_some_and(|note| note.contains(task_breaker::FALSE_CLASS)));
+                if is_statement_false {
                     *false_counts_by_work.entry(work_id.to_string()).or_default() += 1;
                 }
             }

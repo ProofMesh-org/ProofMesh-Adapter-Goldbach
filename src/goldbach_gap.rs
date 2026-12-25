@@ -353,20 +353,20 @@ pub fn strict_lean_tokens(source: &str) -> Vec<String> {
             errors.push(err);
         }
     }
+    fn find_violation(line: &str) -> Option<&str> {
+        let compact = line
+            .as_bytes()
+            .windows(2)
+            .position(|w| ascii_word(w[0] as char) && w[1] == b'%');
+        let token = forbidden_token(line);
+        match (compact, token) {
+            (Some(i), Some(t)) if line.find(t).is_some_and(|pos| pos <= i) => Some(t),
+            (Some(i), _) => Some(&line[i..i + 2]),
+            (_, Some(t)) => Some(t),
+            _ => None,
+        }
+    }
     for (idx, (raw_line, code_line)) in raw_masked.lines().zip(code_masked.lines()).enumerate() {
-        let find_violation = |line: &str| {
-            let compact = line
-                .as_bytes()
-                .windows(2)
-                .position(|w| ascii_word(w[0] as char) && w[1] == b'%');
-            let token = forbidden_token(line);
-            match (compact, token) {
-                (Some(i), Some(t)) if line.find(t).is_some_and(|pos| pos <= i) => Some(t),
-                (Some(i), _) => Some(&line[i..i + 2]),
-                (_, Some(t)) => Some(t),
-                _ => None,
-            }
-        };
         let Some(token) = find_violation(code_line).or_else(|| find_violation(raw_line)) else {
             continue;
         };
@@ -739,12 +739,23 @@ mod tests {
             "/-α/- -/ -/",
         ] {
             let masked = mask_lean_comments(balanced).expect("expected balanced comment");
-            assert_eq!(masked.len(), balanced.len(), "byte length drift for {balanced:?}");
+            assert_eq!(
+                masked.len(),
+                balanced.len(),
+                "byte length drift for {balanced:?}"
+            );
         }
         let sneaky = mask_lean_comments("/-/- -/\nlocal add_aesop_rules\n-- -/").unwrap();
         assert!(sneaky.contains("local add_aesop_rules"));
 
-        for unbalanced in ["/-/", "/--/", "/-!/", "True -/", "/- /-/- -/ -/", "/-α/- -/"] {
+        for unbalanced in [
+            "/-/",
+            "/--/",
+            "/-!/",
+            "True -/",
+            "/- /-/- -/ -/",
+            "/-α/- -/",
+        ] {
             assert!(
                 mask_lean_comments(unbalanced).is_none(),
                 "expected unbalanced comment for {unbalanced:?}"

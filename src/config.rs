@@ -315,11 +315,9 @@ impl RuntimeConfig {
             non_empty_env("PROOFMESH_GOLDBACH_ALLOW_UNGUARDED_TASK_GATEWAY").as_deref()
                 == Some("1");
         let max_list_pages = match env::var("PROOFMESH_ADAPTER_MAX_LIST_PAGES") {
-            Ok(raw) if !raw.trim().is_empty() => {
-                raw.trim().parse::<usize>().map_err(|_| {
-                    ConfigError::Invalid("PROOFMESH_ADAPTER_MAX_LIST_PAGES", "must be >= 1")
-                })?
-            }
+            Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<usize>().map_err(|_| {
+                ConfigError::Invalid("PROOFMESH_ADAPTER_MAX_LIST_PAGES", "must be >= 1")
+            })?,
             _ => DEFAULT_MAX_LIST_PAGES,
         };
 
