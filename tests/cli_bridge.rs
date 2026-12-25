@@ -17,8 +17,10 @@ use reqwest::Url;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -27,14 +29,38 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn write_fake_cli(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(
-        &path,
-        format!("#!/usr/bin/env bash\nset -euo pipefail\n{body}\n"),
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).unwrap();
+    let script = format!("#!/usr/bin/env bash\nset -euo pipefail\n{body}\n");
+
+    // Linux returns ETXTBSY when a process inherited a writable descriptor for
+    // an executable during fork() and another thread immediately execs it.
+    // Have a short-lived child create and chmod the script so the test parent
+    // never owns a writable descriptor for the executable. This remains safe
+    // when unrelated test threads spawn the production CLI concurrently.
+    let mut writer = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "set -eu; cat > \"$1\"; chmod 755 \"$1\"",
+            "write_fake_cli",
+            path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let status = writer.wait().unwrap();
+    assert!(status.success(), "fake CLI writer failed: {status}");
+
+    // Keep this metadata check as a useful assertion that the child applied
+    // executable permissions before the helper returns.
+    let perms = fs::metadata(&path).unwrap().permissions();
+    assert_eq!(perms.mode() & 0o777, 0o755);
     path
 }
 
