@@ -43,11 +43,7 @@ impl AdapterRuntime {
         members: &[(String, u64)],
         now: f64,
     ) -> Result<(), RuntimeError> {
-        let _lock =
-            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
-        if Adapter::load(&self.config.db_path)?.writer != self.writer {
-            return Err(RuntimeError::Adapter(AdapterError::Fenced));
-        }
+        let (_lock, _) = self.lock_tick()?;
         if members.is_empty() {
             return Err(StoreError::Query("historical roster is empty".into()).into());
         }
