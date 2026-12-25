@@ -12,6 +12,8 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use thiserror::Error;
 
+pub const DEFAULT_MAX_LIST_PAGES: usize = 2_000;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
     #[error("missing required configuration: {0}")]
@@ -106,8 +108,14 @@ pub struct RuntimeConfig {
     pub desk: String,
     /// Ordered CLI problem slugs. Empty preserves the single-desk configuration.
     pub desks: Vec<String>,
+    /// Required Goldbach handle binding in multi-desk v4 mode (`PROOFMESH_GOLDBACH_ACCOUNT`).
+    pub goldbach_account: Option<String>,
     /// Explicit operator opt-in for the Planner-only task gateway.
     pub task_gateway: bool,
+    /// Explicit acknowledgement required while unguarded legacy `task_gateway` mode is enabled.
+    pub allow_unguarded_task_gateway: bool,
+    /// Maximum paginated list pages fetched per Host list scan before failing loud.
+    pub max_list_pages: usize,
     /// Writer ID & monotonic epoch for `Adapter` single-writer fencing.
     pub writer_id: String,
     pub writer_epoch: u64,
@@ -166,6 +174,34 @@ impl RuntimeConfig {
                     "expected distinct lowercase problem slugs",
                 ));
             }
+        }
+        let account = self.goldbach_account.as_deref();
+        if account.is_some_and(|v| v.trim().is_empty()) {
+            return Err(ConfigError::Invalid(
+                "PROOFMESH_GOLDBACH_ACCOUNT",
+                "must not be blank when set",
+            ));
+        }
+        if !self.task_gateway
+            && self.problems() != ["goldbach"]
+            && account.is_none_or(|v| v.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "PROOFMESH_GOLDBACH_ACCOUNT",
+                "required in multi-desk mode to bind lease handles",
+            ));
+        }
+        if self.task_gateway && !self.allow_unguarded_task_gateway {
+            return Err(ConfigError::Invalid(
+                "PROOFMESH_GOLDBACH_ALLOW_UNGUARDED_TASK_GATEWAY",
+                "must be set to 1 to acknowledge unguarded legacy task_gateway mode; migrate to v4 /api/v4/projects",
+            ));
+        }
+        if self.max_list_pages == 0 {
+            return Err(ConfigError::Invalid(
+                "PROOFMESH_ADAPTER_MAX_LIST_PAGES",
+                "must be >= 1",
+            ));
         }
         if self.writer_id.trim().is_empty() || self.writer_epoch == 0 {
             return Err(ConfigError::Invalid(
@@ -261,6 +297,29 @@ impl RuntimeConfig {
         let report_signer_uid = env::var("PROOFMESH_REPORT_SIGNER_UID")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok());
+        let goldbach_account = match env::var("PROOFMESH_GOLDBACH_ACCOUNT") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "PROOFMESH_GOLDBACH_ACCOUNT",
+                        "must not be blank when set",
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            Err(_) => None,
+        };
+        let task_gateway = non_empty_env("PROOFMESH_GOLDBACH_TASK_GATEWAY").as_deref() == Some("1");
+        let allow_unguarded_task_gateway =
+            non_empty_env("PROOFMESH_GOLDBACH_ALLOW_UNGUARDED_TASK_GATEWAY").as_deref()
+                == Some("1");
+        let max_list_pages = match env::var("PROOFMESH_ADAPTER_MAX_LIST_PAGES") {
+            Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<usize>().map_err(|_| {
+                ConfigError::Invalid("PROOFMESH_ADAPTER_MAX_LIST_PAGES", "must be >= 1")
+            })?,
+            _ => DEFAULT_MAX_LIST_PAGES,
+        };
 
         let config = Self {
             db_path,
@@ -281,7 +340,10 @@ impl RuntimeConfig {
             desks: non_empty_env("PROOFMESH_GOLDBACH_DESKS")
                 .map(|list| list.split(',').map(|s| s.trim().to_string()).collect())
                 .unwrap_or_default(),
-            task_gateway: non_empty_env("PROOFMESH_GOLDBACH_TASK_GATEWAY").as_deref() == Some("1"),
+            goldbach_account,
+            task_gateway,
+            allow_unguarded_task_gateway,
+            max_list_pages,
             desk: non_empty_env("PROOFMESH_GOLDBACH_DESK").unwrap_or_else(|| "goldbach".into()),
             writer_id: non_empty_env("PROOFMESH_WRITER_ID")
                 .unwrap_or_else(|| "goldbach-adapter".into()),
@@ -335,7 +397,13 @@ impl fmt::Debug for RuntimeConfig {
             .field("project_id", &self.project_id)
             .field("desk", &self.desk)
             .field("desks", &self.desks)
+            .field("goldbach_account", &self.goldbach_account)
             .field("task_gateway", &self.task_gateway)
+            .field(
+                "allow_unguarded_task_gateway",
+                &self.allow_unguarded_task_gateway,
+            )
+            .field("max_list_pages", &self.max_list_pages)
             .field("writer_id", &self.writer_id)
             .field("writer_epoch", &self.writer_epoch)
             .finish()
@@ -409,7 +477,10 @@ mod tests {
             work_kind: "theorem".into(),
             desk: "goldbach".into(),
             desks: vec![],
+            goldbach_account: None,
             task_gateway: false,
+            allow_unguarded_task_gateway: false,
+            max_list_pages: DEFAULT_MAX_LIST_PAGES,
             writer_id: "w1".into(),
             writer_epoch: 1,
             full_sync_interval_secs: 300.,
@@ -450,7 +521,10 @@ mod tests {
             work_kind: "theorem".into(),
             desk: "goldbach".into(),
             desks: vec![],
+            goldbach_account: None,
             task_gateway: false,
+            allow_unguarded_task_gateway: false,
+            max_list_pages: DEFAULT_MAX_LIST_PAGES,
             writer_id: "w1".into(),
             writer_epoch: 1,
             full_sync_interval_secs: 300.,
@@ -473,5 +547,79 @@ mod tests {
         cfg.settlement_sink_url =
             Some(Url::parse("https://pm.example/api/v4/projects/goldbach/settlements").unwrap());
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_multi_desk_account_unguarded_task_gateway_and_max_list_pages() {
+        let mut cfg = RuntimeConfig {
+            db_path: PathBuf::from("/tmp/test.sqlite3"),
+            proofmesh_base_url: Url::parse("https://pm.example").unwrap(),
+            proofmesh_token: Some("pmt_secret".into()),
+            settlement_sink_url: None,
+            goldbach_site: Url::parse("https://www.goldbach.tech").unwrap(),
+            goldbach_token: None,
+            goldbach_cli: None,
+            gateway_state_dir: None,
+            report_secret: None,
+            report_signer_uid: None,
+            project_id: "goldbach".into(),
+            bench_id: "lean4".into(),
+            manifest_version: "0.1.0".into(),
+            work_kind: "theorem".into(),
+            desk: "goldbach".into(),
+            desks: vec!["goldbach".into(), "erdos".into()],
+            goldbach_account: None,
+            task_gateway: false,
+            allow_unguarded_task_gateway: false,
+            max_list_pages: DEFAULT_MAX_LIST_PAGES,
+            writer_id: "w1".into(),
+            writer_epoch: 1,
+            full_sync_interval_secs: 300.,
+            priority_sync_interval_secs: 15.,
+            import_max: 25,
+            import_min_points: 0,
+            daemon_interval_secs: 15,
+            congestion_threshold_secs: 7200.,
+            breaker_false_threshold: 10,
+            breaker_lease_threshold: 5,
+            breaker_auto_pause: false,
+        };
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::Invalid(
+                "PROOFMESH_GOLDBACH_ACCOUNT",
+                "required in multi-desk mode to bind lease handles",
+            ))
+        );
+        cfg.goldbach_account = Some("   ".into());
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::Invalid(
+                "PROOFMESH_GOLDBACH_ACCOUNT",
+                "must not be blank when set",
+            ))
+        );
+        cfg.goldbach_account = Some("team".into());
+        assert!(cfg.validate().is_ok());
+
+        cfg.task_gateway = true;
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::Invalid(
+                "PROOFMESH_GOLDBACH_ALLOW_UNGUARDED_TASK_GATEWAY",
+                "must be set to 1 to acknowledge unguarded legacy task_gateway mode; migrate to v4 /api/v4/projects",
+            ))
+        );
+        cfg.allow_unguarded_task_gateway = true;
+        assert!(cfg.validate().is_ok());
+
+        cfg.max_list_pages = 0;
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::Invalid(
+                "PROOFMESH_ADAPTER_MAX_LIST_PAGES",
+                "must be >= 1",
+            ))
+        );
     }
 }

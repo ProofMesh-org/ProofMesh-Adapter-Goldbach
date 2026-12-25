@@ -21,12 +21,24 @@ fn require_cli_bridge(config: &RuntimeConfig) -> Result<GoldbachCliBridge, Strin
     })?;
     let strict_desk = config.problems() != ["goldbach"];
     GoldbachCliBridge::new(cli, state_dir, config.goldbach_site.clone())
-        .map(|bridge| bridge.with_strict_desk(strict_desk))
+        .map(|bridge| {
+            bridge
+                .with_strict_desk(strict_desk)
+                .with_require_git_checkout(config.task_gateway)
+        })
         .map_err(|e| format!("invalid gateway CLI config: {e}"))
 }
 
 fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
     let config = RuntimeConfig::from_env().map_err(|e| e.to_string())?;
+    if command == "status" {
+        let summary = AdapterRuntime::status_readonly(&config).map_err(|e| e.to_string())?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -34,13 +46,6 @@ fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
     rt.block_on(async move {
         let mut runtime = AdapterRuntime::open(config).map_err(|e| e.to_string())?;
         match command {
-            "status" => {
-                let summary = runtime.status_summary().map_err(|e| e.to_string())?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-                );
-            }
             "sync" => {
                 let bridge = require_cli_bridge(&runtime.config)?;
                 let out = runtime
@@ -147,25 +152,37 @@ fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
                     .settle_tick(&[], s)
                     .await
                     .map_err(|e| e.to_string())?;
-                let congestion = runtime
-                    .congestion_tick(s)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let breaker = runtime
-                    .breaker_tick_from_host(s)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let (congestion, breaker) = if runtime.config.task_gateway {
+                    let skipped = serde_json::json!({
+                        "skipped": true,
+                        "reason": "task_gateway_mode",
+                    });
+                    (skipped.clone(), skipped)
+                } else {
+                    let congestion = runtime
+                        .congestion_tick(s)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let breaker = runtime
+                        .breaker_tick_from_host(s)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    (
+                        serde_json::to_value(&congestion).map_err(|e| e.to_string())?,
+                        serde_json::json!({
+                            "alerts": breaker.alerts,
+                            "paused_now": breaker.paused_now,
+                            "records": breaker.snapshot.records.len(),
+                        }),
+                    )
+                };
                 let report = serde_json::json!({
                     "sync": sync,
                     "ingest": ingest,
                     "dispatch": dispatch,
                     "settle": settle,
                     "congestion": congestion,
-                    "breaker": {
-                        "alerts": breaker.alerts,
-                        "paused_now": breaker.paused_now,
-                        "records": breaker.snapshot.records.len(),
-                    },
+                    "breaker": breaker,
                 });
                 println!(
                     "{}",

@@ -185,6 +185,22 @@ fn reverse_report_batch(
     Ok(reversed)
 }
 
+fn persist_staged_pass(
+    tx: &Transaction<'_>,
+    desk: &str,
+    submission_id: &str,
+    item: &StagedProblemPass,
+    now: f64,
+) -> Result<(), StoreError> {
+    let updated = serde_json::to_string(item)?;
+    tx.execute(
+        "UPDATE staged_passes SET data_json=?3, updated_at=?4, version=version+1
+         WHERE desk=?1 AND receipt_key=?2",
+        params![desk, submission_id, updated, now],
+    )?;
+    Ok(())
+}
+
 /// Apply one distributions verdict atomically in local SQLite (`BEGIN IMMEDIATE`).
 pub fn apply_report_result(
     store: &CutoverStore,
@@ -271,20 +287,23 @@ pub fn apply_report_result(
         }
         let reversed = reverse_report_batch(&tx, desk, submission_id, now)?;
         if already_confirmed && previously_verdict.as_deref() == Some("reversed") && reversed == 0 {
+            if !item.reported || item.report_stuck {
+                item.reported = true;
+                item.report_stuck = false;
+                persist_staged_pass(&tx, desk, submission_id, &item, now)?;
+            }
             tx.commit()?;
             return Ok(ApplyOutcome::Applied);
         }
         item.confirmed = true;
+        item.reported = true;
+        item.report_stuck = false;
         item.confirmed_verdict = Some("reversed".to_owned());
         if !already_confirmed {
             item.confirmed_points = 0.;
             item.confirmed_awards = Some(Vec::new());
         }
-        let updated = serde_json::to_string(&item)?;
-        tx.execute(
-            "UPDATE staged_passes SET data_json=?3, updated_at=?4 WHERE desk=?1 AND receipt_key=?2",
-            params![desk, submission_id, updated, now],
-        )?;
+        persist_staged_pass(&tx, desk, submission_id, &item, now)?;
         tx.commit()?;
         return Ok(ApplyOutcome::Applied);
     }
@@ -377,6 +396,11 @@ pub fn apply_report_result(
                     }
                 }
             }
+            if !item.reported || item.report_stuck {
+                item.reported = true;
+                item.report_stuck = false;
+                persist_staged_pass(&tx, desk, submission_id, &item, now)?;
+            }
             tx.commit()?;
             return Ok(ApplyOutcome::Applied);
         }
@@ -458,11 +482,18 @@ pub fn apply_report_result(
                 ));
             }
         }
+        if !item.reported || item.report_stuck {
+            item.reported = true;
+            item.report_stuck = false;
+            persist_staged_pass(&tx, desk, submission_id, &item, now)?;
+        }
         tx.commit()?;
         return Ok(ApplyOutcome::Applied);
     }
 
     item.confirmed = true;
+    item.reported = true;
+    item.report_stuck = false;
     item.confirmed_points = awarded_points;
     item.confirmed_verdict = Some(match outcome {
         ReportOutcome::Posted { .. } => "posted".to_owned(),
@@ -476,11 +507,7 @@ pub fn apply_report_result(
             .collect(),
         _ => Vec::new(),
     });
-    let updated = serde_json::to_string(&item)?;
-    tx.execute(
-        "UPDATE staged_passes SET data_json=?3, updated_at=?4 WHERE desk=?1 AND receipt_key=?2",
-        params![desk, submission_id, updated, now],
-    )?;
+    persist_staged_pass(&tx, desk, submission_id, &item, now)?;
     tx.commit()?;
     Ok(ApplyOutcome::Applied)
 }
