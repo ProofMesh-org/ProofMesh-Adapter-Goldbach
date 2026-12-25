@@ -71,8 +71,4 @@ desk/gap/submission_id/run_id/version、`total` 缩放、成员 uid/login/weight
 不是误报。处理方式只有一条：在合并后的树上重新 `python3 tools/contract_dump.py`，审阅
 `git diff contracts/` 里新增/删除的 env、路由、子命令，再提交。
 
-实例：PR #15 合并时撞上 #12/#13 同时改 `config.rs`/`http_client.rs`，合并后 `dev` 的 CI 即红
-（新增 `PROOFMESH_GOLDBACH_DESKS`、`PROOFMESH_GOLDBACH_TASK_GATEWAY`，新增
-`/api/admin/goldbach*`、`dispatch-guard*`、`/problems/{slug}/api/task`；`/api/task` 的方法因改用
-`client.get(url)` 被抽取器漏掉）。修复同时把抽取器改成：只收本适配器前缀的 env（不再把进程
-`PATH` 当契约）、认 `client.get/post` 调用形态、跳过 `starts_with(` 里的比较串。
+实例：接口迁移涉及 `config.rs` 或 `http_client.rs` 时，合并后的 `dev` CI 会通过契约生成检查发现漂移。处理方式是在合并后的树上重新运行生成脚本，审阅环境变量与出站路由变化。

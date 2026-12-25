@@ -45,14 +45,8 @@ impl AdapterRuntime {
         checkpoint: SyncCheckpoint,
         now: f64,
     ) -> Result<Value, RuntimeError> {
-        if !self.config.task_gateway {
-            self.host.get_project(&self.config.project_id).await?;
-        }
-        let existing_work = if self.config.task_gateway {
-            BTreeSet::new()
-        } else {
-            self.fetch_all_host_work_ids().await?
-        };
+        self.host.get_project(&self.config.project_id).await?;
+        let existing_work = self.fetch_all_host_work_ids().await?;
         let mut known_imported = self.store.imported_gap_ids(&self.config.project_id)?;
         known_imported.extend(existing_work.iter().cloned());
 
@@ -135,8 +129,7 @@ impl AdapterRuntime {
                             | ExternalState::Grace
                     )
                 );
-            let want_detail = !self.config.task_gateway
-                && listed
+            let want_detail = listed
                 && imported < self.config.import_max
                 && !known_imported.contains(task_id)
                 && effective_points.is_none_or(|p| p >= self.config.import_min_points);
@@ -218,8 +211,7 @@ impl AdapterRuntime {
                     listed = false;
                 }
             }
-            let can_import = !self.config.task_gateway
-                && listed
+            let can_import = listed
                 && imported < self.config.import_max
                 && !known_imported.contains(task_id)
                 && effective_points.unwrap_or(0) >= self.config.import_min_points;

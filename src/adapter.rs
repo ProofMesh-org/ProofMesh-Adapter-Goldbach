@@ -13,13 +13,7 @@ mod store;
 
 const STATE_SCHEMA: u32 = 1;
 
-pub(crate) fn expected_evidence(task_gateway: bool) -> &'static str {
-    if task_gateway {
-        "preflight_passed"
-    } else {
-        "l2_merged"
-    }
-}
+pub(crate) const EXPECTED_EVIDENCE: &str = "l2_merged";
 
 // Legacy replay fixtures omit this field. They can only describe the first attempt.
 fn first_attempt() -> u32 {
@@ -600,17 +594,14 @@ impl Adapter {
         envelope: EventEnvelope,
         now_ms: u64,
     ) -> Result<EventReceipt, AdapterError> {
-        self.ingest_from_feed(actor, envelope, now_ms, false)
+        self.ingest_from_feed(actor, envelope, now_ms)
     }
 
-    // Only the authenticated Planner projection can supply full-file preflight
-    // evidence. Public v4 and replay ingestion still require l2_merged.
     pub(crate) fn ingest_from_feed(
         &mut self,
         actor: &Writer,
         envelope: EventEnvelope,
         now_ms: u64,
-        task_gateway: bool,
     ) -> Result<EventReceipt, AdapterError> {
         self.ensure_writer(actor)?;
         self.check_clock(now_ms)?;
@@ -647,7 +638,7 @@ impl Adapter {
                 cursor = next;
             }
         }
-        let disposition = self.classify_event(event, envelope.position, now_ms, task_gateway)?;
+        let disposition = self.classify_event(event, envelope.position, now_ms)?;
         let receipt = EventReceipt {
             event_id: event.event_id.clone(),
             position: envelope.position,
@@ -673,7 +664,6 @@ impl Adapter {
         event: &GatewayEvent,
         position: u64,
         now_ms: u64,
-        task_gateway: bool,
     ) -> Result<Disposition, AdapterError> {
         let grant = self.projects.get(&event.project_id);
         if !grant.is_some_and(|g| g.authorized) {
@@ -710,7 +700,7 @@ impl Adapter {
                 reason: IgnoreReason::NotRootDelivery,
             });
         }
-        if event.evidence_level != expected_evidence(task_gateway) {
+        if event.evidence_level != EXPECTED_EVIDENCE {
             return Ok(Disposition::Ignored {
                 reason: IgnoreReason::NotFinalEvidence,
             });

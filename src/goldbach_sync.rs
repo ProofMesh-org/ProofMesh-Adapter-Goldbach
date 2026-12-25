@@ -1,18 +1,14 @@
-//! Compatibility with the two independent v1 Goldbach scheduler documents.
+//! Progress for the adapter's v4 Goldbach catalogue scheduler.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
     Host,
-    Gateway,
 }
 impl Source {
     pub fn key(self) -> &'static str {
-        match self {
-            Self::Host => "goldbach_host_sync_state",
-            Self::Gateway => "goldbach_gateway_sync_state",
-        }
+        "goldbach_host_sync_state"
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
