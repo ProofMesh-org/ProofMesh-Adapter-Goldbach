@@ -700,7 +700,7 @@ impl AdapterRuntime {
                 continue;
             };
             let target = candidate.target.clone();
-            if self.config.task_gateway && !bridge.checkout_ready(&target.task_id) {
+            if !bridge.checkout_ready(&target.task_id) {
                 deferred += 1;
                 continue;
             }
@@ -884,6 +884,19 @@ impl AdapterRuntime {
                         .await?;
                     deferred += 1;
                 }
+                SubmitOutcome::LocalPreconditionFailed { .. } => {
+                    // A local precondition failed before any gateway submit call.
+                    // Do not record a gateway-confirmed absence or consume an
+                    // attempt. Persist the Acquiring marker before releasing any
+                    // Host guard, then restore the pre-dispatch state only after
+                    // the release succeeds; a crash or release failure leaves a
+                    // durable marker for the idempotent recovery path.
+                    if self.release_guard_for_local_deferral(&key, ts).await? {
+                        self.adapter.submissions.insert(key.clone(), before);
+                        self.adapter.persist(&self.writer, &self.config.db_path)?;
+                    }
+                    deferred += 1;
+                }
                 SubmitOutcome::OutcomeUnknown => {
                     let sub = self.adapter.submissions.get_mut(&key).unwrap();
                     if sub.dispatch_guard_id.is_some() {
@@ -968,6 +981,52 @@ impl AdapterRuntime {
             "deferred": deferred,
             "uncertain": uncertain
         }))
+    }
+
+    /// Release the Host guard for a `LocalPreconditionFailed` deferral without
+    /// clearing its durable fields first. The Acquiring marker is persisted
+    /// before the external release, so a crash or release failure can always
+    /// resume through the normal Acquiring recovery path.
+    ///
+    /// Returns `true` when the caller may restore the pre-dispatch state
+    /// (no guard, or the Host release succeeded), and `false` when the durable
+    /// guard remains for the next tick's recovery.
+    async fn release_guard_for_local_deferral(
+        &mut self,
+        key: &str,
+        ts: u64,
+    ) -> Result<bool, RuntimeError> {
+        let Some(sub) = self.adapter.submissions.get(key) else {
+            return Ok(true);
+        };
+        let Some(guard_id) = sub.dispatch_guard_id.clone() else {
+            return Ok(true);
+        };
+        let work_id = sub
+            .dispatch_guard_work_id
+            .clone()
+            .ok_or(RuntimeError::DispatchLock)?;
+        let project = sub
+            .dispatch_guard_project_id
+            .clone()
+            .ok_or(RuntimeError::DispatchLock)?;
+        let host_digest = sub
+            .dispatch_guard_host_digest
+            .clone()
+            .ok_or(RuntimeError::DispatchLock)?;
+        if project != self.config.project_id || host_digest != self.guard_environment_digest() {
+            return Err(RuntimeError::DispatchLock);
+        }
+        if let Some(sub) = self.adapter.submissions.get_mut(key) {
+            sub.dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Acquiring);
+            sub.updated_at_ms = ts;
+        }
+        self.adapter.persist(&self.writer, &self.config.db_path)?;
+        Ok(self
+            .host
+            .release_dispatch_guard(&project, &work_id, &guard_id)
+            .await
+            .is_ok())
     }
 
     async fn release_submission_guard(

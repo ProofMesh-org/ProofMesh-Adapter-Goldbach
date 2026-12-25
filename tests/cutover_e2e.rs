@@ -36,7 +36,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use tokio::sync::{oneshot, Notify};
@@ -838,6 +838,7 @@ fn mock_goldbach_router(state: Arc<Mutex<MockGoldbachState>>) -> Router {
 }
 
 struct MockGatewayBridge {
+    ready: AtomicBool,
     submit_mode: Mutex<SubmitOutcome>,
     query_mode: Mutex<QueryStatusOutcome>,
     submit_calls: AtomicUsize,
@@ -847,6 +848,7 @@ struct MockGatewayBridge {
 impl MockGatewayBridge {
     fn new(submit_mode: SubmitOutcome, query_mode: QueryStatusOutcome) -> Self {
         Self {
+            ready: AtomicBool::new(true),
             submit_mode: Mutex::new(submit_mode),
             query_mode: Mutex::new(query_mode),
             submit_calls: AtomicUsize::new(0),
@@ -856,6 +858,10 @@ impl MockGatewayBridge {
 }
 
 impl GatewayBridge for MockGatewayBridge {
+    fn checkout_ready(&self, _task_id: &str) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+
     fn read_catalogue<'a>(
         &'a self,
         problem: &'a str,
@@ -884,6 +890,15 @@ impl GatewayBridge for MockGatewayBridge {
     fn submit<'a>(&'a self, _target: &'a DispatchTarget) -> BoxFuture<'a, SubmitOutcome> {
         Box::pin(async {
             self.submit_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.ready.load(Ordering::SeqCst) {
+                // Emulates the old v4 CLI bridge behavior for an unmounted
+                // checkout: a local precondition was reported as a gateway
+                // ConfirmedAbsent 400.
+                return SubmitOutcome::ConfirmedAbsent {
+                    http_status: 400,
+                    retry_after_ms: None,
+                };
+            }
             self.submit_mode.lock().unwrap().clone()
         })
     }
@@ -2564,6 +2579,226 @@ async fn dispatch_guard_closes_change_after_final_read_window() {
     let host = state.lock().unwrap();
     assert_eq!(host.guard_acquires, 0);
     assert_eq!(host.guard_releases, 1);
+    assert!(host.active_guards.is_empty());
+}
+
+#[tokio::test]
+async fn v4_unmounted_checkout_defers_instead_of_recording_terminal_absence() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-v4-unmounted",
+            "del-v4-unmounted",
+            1,
+            EVEN_CONTENT,
+        )],
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(
+        tmp.path().join("v4-unmounted.db"),
+        &url,
+        "http://127.0.0.1:1",
+    );
+    assert!(!config.task_gateway);
+    let mut rt = AdapterRuntime::open(config).unwrap();
+    rt.ingest_deliveries_tick(1).await.unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::Accepted {
+            receipt_id: "R-v4-unmounted".into(),
+            source_sha256: content_digest(EVEN_CONTENT),
+            run_id: Some(1),
+            version: Some(1),
+            total_points: Some(1.0),
+        },
+        QueryStatusOutcome::NotFound,
+    );
+    bridge.ready.store(false, Ordering::SeqCst);
+
+    let first = rt.reconcile_and_dispatch_tick(&bridge, 2).await.unwrap();
+    let submission = rt.adapter.submissions.values().next().unwrap();
+    assert_eq!(
+        submission.status,
+        SubmissionStatus::Pending,
+        "unmounted v4 checkout must defer, not become FailedTerminal"
+    );
+    assert_eq!(submission.attempts, 0);
+    assert_eq!(first["sent"], 0);
+    assert_eq!(first["deferred"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state.lock().unwrap().guard_acquires, 0);
+
+    bridge.ready.store(true, Ordering::SeqCst);
+    let second = rt.reconcile_and_dispatch_tick(&bridge, 3).await.unwrap();
+    assert_eq!(second["sent"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rt.adapter.submissions.values().next().unwrap().status,
+        SubmissionStatus::Reconciled
+    );
+}
+
+#[tokio::test]
+async fn local_precondition_failure_releases_guard_and_retries_without_terminal_state() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-local-precondition",
+            "del-local-precondition",
+            1,
+            EVEN_CONTENT,
+        )],
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(
+        tmp.path().join("local-precondition.db"),
+        &url,
+        "http://127.0.0.1:1",
+    );
+    let mut rt = AdapterRuntime::open(config.clone()).unwrap();
+    rt.ingest_deliveries_tick(1).await.unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "lease_or_stage_mismatch",
+        },
+        QueryStatusOutcome::NotFound,
+    );
+
+    let first = rt.reconcile_and_dispatch_tick(&bridge, 2).await.unwrap();
+    assert_eq!(first["sent"], 0);
+    assert_eq!(first["deferred"], 1);
+    assert_eq!(first["uncertain"], 0);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0);
+    {
+        let host = state.lock().unwrap();
+        assert_eq!(host.guard_acquires, 1);
+        assert_eq!(host.guard_releases, 1);
+        assert!(host.active_guards.is_empty());
+    }
+    let submission = rt.adapter.submissions.values().next().unwrap();
+    assert_eq!(submission.status, SubmissionStatus::Pending);
+    assert_eq!(submission.attempts, 0);
+    assert!(submission.dispatch_guard_id.is_none());
+    assert!(submission.dispatch_guard_phase.is_none());
+
+    drop(rt);
+    let mut rt = AdapterRuntime::open(config).unwrap();
+    let persisted = rt.adapter.submissions.values().next().unwrap();
+    assert_eq!(persisted.status, SubmissionStatus::Pending);
+    assert_eq!(persisted.attempts, 0);
+    assert!(persisted.dispatch_guard_id.is_none());
+
+    *bridge.submit_mode.lock().unwrap() = SubmitOutcome::Accepted {
+        receipt_id: "R-local-precondition".into(),
+        source_sha256: content_digest(EVEN_CONTENT),
+        run_id: Some(1),
+        version: Some(1),
+        total_points: Some(1.0),
+    };
+    let second = rt.reconcile_and_dispatch_tick(&bridge, 3).await.unwrap();
+    assert_eq!(second["sent"], 1);
+    assert_eq!(second["deferred"], 0);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        rt.adapter.submissions.values().next().unwrap().status,
+        SubmissionStatus::Reconciled
+    );
+    let host = state.lock().unwrap();
+    assert_eq!(host.guard_acquires, 2);
+    assert_eq!(host.guard_releases, 2);
+    assert!(host.active_guards.is_empty());
+}
+
+#[tokio::test]
+async fn local_precondition_release_failure_recovers_acquiring_on_restart_and_retries() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-local-release-fail",
+            "del-local-release-fail",
+            1,
+            EVEN_CONTENT,
+        )],
+        fail_guard_release: true,
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(
+        tmp.path().join("local-release-fail.db"),
+        &url,
+        "http://127.0.0.1:1",
+    );
+    let mut rt = AdapterRuntime::open(config.clone()).unwrap();
+    rt.ingest_deliveries_tick(1).await.unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "lease_or_stage_mismatch",
+        },
+        QueryStatusOutcome::NotFound,
+    );
+
+    let first = rt.reconcile_and_dispatch_tick(&bridge, 2).await.unwrap();
+    assert_eq!(first["sent"], 0);
+    assert_eq!(first["deferred"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    {
+        let host = state.lock().unwrap();
+        assert_eq!(host.guard_acquires, 1);
+        assert_eq!(host.guard_releases, 0);
+        assert_eq!(host.active_guards.len(), 1);
+    }
+    let submission = rt.adapter.submissions.values().next().unwrap();
+    assert_eq!(submission.status, SubmissionStatus::Dispatching);
+    assert_eq!(submission.attempts, 1);
+    assert_eq!(
+        submission.dispatch_guard_phase,
+        Some(DispatchGuardPhase::Acquiring)
+    );
+    assert!(submission.dispatch_guard_id.is_some());
+    assert_eq!(
+        submission.dispatch_prior_status,
+        Some(SubmissionStatus::Pending)
+    );
+    assert_eq!(submission.dispatch_prior_attempts, Some(0));
+
+    drop(rt);
+    let mut rt = AdapterRuntime::open(config).unwrap();
+    state.lock().unwrap().fail_guard_release = false;
+    let recovered = rt.reconcile_and_dispatch_tick(&bridge, 3).await.unwrap();
+    assert_eq!(recovered["sent"], 0);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    {
+        let host = state.lock().unwrap();
+        assert_eq!(host.guard_releases, 1);
+        assert!(host.active_guards.is_empty());
+    }
+    let submission = rt.adapter.submissions.values().next().unwrap();
+    assert_eq!(submission.status, SubmissionStatus::Pending);
+    assert_eq!(submission.attempts, 0);
+    assert!(submission.dispatch_guard_id.is_none());
+    assert!(submission.dispatch_guard_phase.is_none());
+
+    *bridge.submit_mode.lock().unwrap() = SubmitOutcome::Accepted {
+        receipt_id: "R-local-release-fail".into(),
+        source_sha256: content_digest(EVEN_CONTENT),
+        run_id: Some(1),
+        version: Some(1),
+        total_points: Some(1.0),
+    };
+    let retried = rt.reconcile_and_dispatch_tick(&bridge, 4).await.unwrap();
+    assert_eq!(retried["sent"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        rt.adapter.submissions.values().next().unwrap().status,
+        SubmissionStatus::Reconciled
+    );
+    let host = state.lock().unwrap();
+    assert_eq!(host.guard_acquires, 2);
     assert!(host.active_guards.is_empty());
 }
 

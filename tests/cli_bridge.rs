@@ -80,13 +80,12 @@ async fn cli_bridge_blocks_path_traversal_symlink_escape_and_cli_inside_state_di
     // Traversal task_id rejected for both submit and query_status (Unavailable, NEVER NotFound!).
     for evil in ["../outside", "L-a/../outside", "/etc", "not-a-gap"] {
         let target = make_target(evil, content, &sha);
-        assert!(matches!(
+        assert_eq!(
             bridge.submit(&target).await,
-            SubmitOutcome::ConfirmedAbsent {
-                http_status: 400,
-                ..
+            SubmitOutcome::LocalPreconditionFailed {
+                reason: "checkout_unmounted"
             }
-        ));
+        );
         assert_eq!(
             bridge.query_status(&target).await,
             QueryStatusOutcome::Unavailable
@@ -96,13 +95,12 @@ async fn cli_bridge_blocks_path_traversal_symlink_escape_and_cli_inside_state_di
     // Symlink inside state_dir escaping to outside_dir must also be rejected!
     symlink(&outside_dir, state_dir.join("L-symlink-escape")).unwrap();
     let sym_target = make_target("L-symlink-escape", content, &sha);
-    assert!(matches!(
+    assert_eq!(
         bridge.submit(&sym_target).await,
-        SubmitOutcome::ConfirmedAbsent {
-            http_status: 400,
-            ..
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "checkout_unmounted"
         }
-    ));
+    );
     assert_eq!(
         bridge.query_status(&sym_target).await,
         QueryStatusOutcome::Unavailable
@@ -191,13 +189,12 @@ esac
     // 1. Tampered delivery content vs source_sha256 is refused BEFORE invoking CLI.
     fs::write(&mode_file, "ok").unwrap();
     let bad_target = make_target("L-demo-gap", content, wrong_sha);
-    assert!(matches!(
+    assert_eq!(
         bridge.submit(&bad_target).await,
-        SubmitOutcome::ConfirmedAbsent {
-            http_status: 422,
-            ..
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "content_digest_mismatch"
         }
-    ));
+    );
 
     // 2. Valid submit stages `proof.lean` and computes SHA from disk; env is scrubbed.
     let target = make_target("L-demo-gap", content, &good_sha);
@@ -541,13 +538,12 @@ esac"#,
     let mut target_v3 = make_target("L-goldbach-stub", v3, &sha256_hex(v3.as_bytes()));
     target_v3.merge_version = 3;
     target_v3.binding = Some(("goldbach".into(), "team".into()));
-    assert!(matches!(
+    assert_eq!(
         bridge.submit(&target_v3).await,
-        SubmitOutcome::ConfirmedAbsent {
-            http_status: 409,
-            ..
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "lease_or_stage_mismatch"
         }
-    ));
+    );
     assert_eq!(fs::read_to_string(repo.join(rel)).unwrap(), user_wip);
 
     // 4. Crash recovery: if disk already has exact `v3` bytes uncommitted (simulated crash between
@@ -579,14 +575,11 @@ esac"#,
             ),
         )
         .unwrap();
-        assert!(
-            matches!(
-                bridge.submit(&target_v3).await,
-                SubmitOutcome::ConfirmedAbsent {
-                    http_status: 409,
-                    ..
-                }
-            ),
+        assert_eq!(
+            bridge.submit(&target_v3).await,
+            SubmitOutcome::LocalPreconditionFailed {
+                reason: "lease_or_stage_mismatch"
+            },
             "unsafe path {bad_rel} must be rejected"
         );
     }

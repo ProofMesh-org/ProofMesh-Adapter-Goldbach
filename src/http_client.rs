@@ -518,6 +518,10 @@ pub enum SubmitOutcome {
         http_status: u16,
         retry_after_ms: Option<u64>,
     },
+    /// A local precondition (checkout mount, lease, staging, or proof digest)
+    /// failed before any gateway call. Nothing was submitted; the runtime must
+    /// defer and retry instead of recording a gateway-confirmed absence.
+    LocalPreconditionFailed { reason: &'static str },
     /// Network timeout, non-zero CLI exit, or malformed response: MUST reconcile
     /// via `query_status` before any retry is permitted.
     OutcomeUnknown,
@@ -1064,6 +1068,7 @@ impl GoldbachCliBridge {
         let mut child = cmd
             .spawn()
             .map_err(|_| TransportError::Command("spawn failed"))?;
+        #[cfg(unix)]
         let pid = child.id();
         let stdout_pipe = child
             .stdout
@@ -1164,9 +1169,8 @@ impl GoldbachCliBridge {
 
     fn submit_blocking(&self, target: &DispatchTarget) -> SubmitOutcome {
         let Some(dir) = self.resolve_checkout_dir(&target.task_id) else {
-            return SubmitOutcome::ConfirmedAbsent {
-                http_status: 400,
-                retry_after_ms: None,
+            return SubmitOutcome::LocalPreconditionFailed {
+                reason: "checkout_unmounted",
             };
         };
         if let Some((problem, account)) = &target.binding {
@@ -1174,9 +1178,8 @@ impl GoldbachCliBridge {
                 if target.content.is_empty()
                     || sha256_hex(target.content.as_bytes()) != target.source_sha256
                 {
-                    return SubmitOutcome::ConfirmedAbsent {
-                        http_status: 422,
-                        retry_after_ms: None,
+                    return SubmitOutcome::LocalPreconditionFailed {
+                        reason: "content_digest_mismatch",
                     };
                 }
                 // Only the opt-in Planner gateway may claim. A missing mount,
@@ -1199,25 +1202,32 @@ impl GoldbachCliBridge {
                     return SubmitOutcome::OutcomeUnknown;
                 }
                 if !matches_lease(&dir, target) || !stage_task_file(&dir, target) {
-                    return SubmitOutcome::ConfirmedAbsent {
-                        http_status: 409,
-                        retry_after_ms: None,
+                    return SubmitOutcome::LocalPreconditionFailed {
+                        reason: "lease_or_stage_mismatch",
                     };
                 }
             }
         }
         if !matches_lease(&dir, target) {
-            return SubmitOutcome::ConfirmedAbsent {
-                http_status: 409,
-                retry_after_ms: None,
+            return SubmitOutcome::LocalPreconditionFailed {
+                reason: "lease_mismatch",
             };
         }
         let disk_sha = match verify_or_stage_checkout_proof(&dir, target) {
             Ok(sha) => sha,
-            Err(status) => {
-                return SubmitOutcome::ConfirmedAbsent {
-                    http_status: status,
-                    retry_after_ms: None,
+            Err(422) => {
+                return SubmitOutcome::LocalPreconditionFailed {
+                    reason: "content_digest_mismatch",
+                };
+            }
+            Err(409) => {
+                return SubmitOutcome::LocalPreconditionFailed {
+                    reason: "proof_verification_failed",
+                };
+            }
+            Err(_) => {
+                return SubmitOutcome::LocalPreconditionFailed {
+                    reason: "proof_stage_failed",
                 };
             }
         };
