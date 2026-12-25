@@ -88,6 +88,7 @@
 ### 传输上限、429 与重试边界
 - **HTTP 客户端通用上限**：连接超时 10s、单请求超时 30s、禁用重定向（`Policy::none()`）、禁用传输层自动重试（`retry::never()`，绝不盲目重发 POST）；所有响应先流式计数再解析 JSON，错误消息不回显响应体或凭据。
 - **`sync` 路径**：主站 HTTP 429 或 CLI stderr 429 提示会按 `Retry-After`（截断至 `[1, 3600]` 秒，默认 60s）写入 `sync_checkpoints` 并返回 `deferred`，到期后再试；单题详情读取的非 429 错误计入 `fetch_errors` 并继续扫描其余题目，而 Host `get_project`/`list_work`/`create_work` 或目录读取非 429 失败直接返回本轮错误。
+- **优先同步**每轮最多读取 32 条详情，按研究台轮流取题。检查点的 `priority_cursor` 保存各台上次尝试的题号和最近一次处理的研究台。全量刷新保留游标，重启后从下一条在列题号继续，到末尾后回到开头。旧检查点没有游标时从头开始。遇到 429 时保留此前的进度，限流的题目留待重试。其他读取失败的题目在轮转一周后重试。
 - **`reconcile` / `dispatch` 路径**：未知结果（网络超时、CLI 非零退出、输出解析异常、在 `Sending` 阶段崩溃）绝不自动重试，必须先经 `status --json` 对账；仅收到权威 `NotFound` 或明确 `ConfirmedAbsent` 时才允许按状态机退避重试。
 - **`settle` 路径**：`POST /api/internal/proofmesh/distributions` 遇 429 时设置 `rate_limited: true` 并中止本轮上报，**不增加 `report_attempts` 且不等待 `Retry-After`**（下次 `settle` 或 `daemon` 周期默认 15s 再试）；其它网络/HTTP 错误会递增 `report_attempts`（达到 `MAX_REPORT_ATTEMPTS = 10` 后标记 `report_stuck = true`）并继续处理后续批次；`POST $PROOFMESH_SETTLEMENT_SINK_URL` 遇错立即中止本轮推送并保留 `host_pushed_at` 为空，下轮按 `idempotency_key` 幂等补推。
 - **`daemon` 路径**：单个子 tick 返回错误仅记 stderr 日志并在下一个周期继续调度，不在原地重试，也不导致进程退出。

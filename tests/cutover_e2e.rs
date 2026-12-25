@@ -2158,6 +2158,9 @@ fn settlement_defensively_reverses_unreversed_ledger_before_resettle() {
         .any(|e| e.idempotency_key == "D1:R-def:settle:alice:g2" && (e.points - 4.0).abs() < 1e-9));
 }
 
+#[path = "cutover_e2e/priority_sync.rs"]
+mod priority_sync;
+
 #[tokio::test]
 async fn priority_sync_updates_cache_and_full_sync_preserves_first_seen_history() {
     let host_state = Arc::new(Mutex::new(MockHostState::default()));
