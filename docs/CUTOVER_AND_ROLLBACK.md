@@ -72,6 +72,7 @@
 - `GET /api/v4/projects/{project}/work?limit=50&after=...`：分页列出已有工单，保障导入幂等与拥塞/熔断扫描。
 - `POST /api/v4/projects/{project}/work`：按 `pm_domain::projects::NewWork` 契约创建经 `public_gap()` 规范化校验的 Goldbach 证明工单。
 - `GET /api/v4/projects/{project}/deliveries?limit=50&after=...` 返回包含旧版本的列表。只有项目一致、`is_current=true`、已复核接受的交付才可作为新候选。
+- `breaker` 统计同一项目、同一工单历次 `needs_revision` 中 `review_failure_class` 精确为 `STATEMENT_FALSE` 的交付。支持此字段的 Host 复核时可将 `note` 写成 `STATEMENT_FALSE` 或以 `STATEMENT_FALSE:` 开头并附说明。旧版 Host 缺少该字段时，退回原因按未知处理，不计入阈值，也不逐条读取详情。先升级 Host，再用合成交付验证第 10 次明确反例触发告警、普通退回不触发。默认 `PROOFMESH_BREAKER_AUTO_PAUSE=false`，只告警。
 - `GET /api/v4/projects/{project}/work/{work}` 提供当前工单和锁定的研究台清单。核对项目、工单、`work_version`、`delivery_id`、`ACCEPTED` 状态及配置的研究台和工单类型。适配器导入的根工单以 `spec.task_id == work_id` 绑定外部题目。缺少绑定的历史工单暂停发送，需人工核实来源。
 - `GET /api/v4/projects/{project}/deliveries/{delivery}` 提供指定版本的详情。核对交付标识、工单、版本、复核结果、证据等级和内容摘要。按原始正文 UTF-8 字节重算 SHA-256，结果须同时匹配交付摘要和本地提交意图。
 - `POST /api/v4/projects/{project}/work/{work}/dispatch-guard` 与 `POST /api/v4/projects/{project}/work/{work}/dispatch-guard/release`：v4 模式发送前原子锁定工单/交付代次并在结果落盘后幂等释放（详见第 5 节）。
