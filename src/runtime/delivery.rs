@@ -1,6 +1,7 @@
 //! Eligibility for a fresh gateway send, and identity checks for recovery.
 
 use super::{work_track_id, AdapterRuntime, RuntimeError};
+use crate::adapter::{DispatchGuardPhase, Submission};
 use crate::http_client::{DispatchTarget, TransportError};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -38,6 +39,54 @@ fn meets_verification_policy(work: &Value, detail: &Value) -> bool {
 }
 
 impl AdapterRuntime {
+    /// Only for failures known to precede the gateway submit. Preserve the
+    /// Acquiring checkpoint until the Host confirms release, so a crash or
+    /// lost response replays only release and restores the original budget.
+    pub(super) async fn rollback_unsent_dispatch(
+        &mut self,
+        mut before: Submission,
+        local_reason: Option<&'static str>,
+        ts: u64,
+    ) -> Result<(), RuntimeError> {
+        if let Some(reason) = local_reason {
+            before.last_error = Some(reason.into());
+            before.updated_at_ms = ts;
+            let current = self.adapter.submissions.get_mut(&before.key).unwrap();
+            if current.dispatch_guard_id.is_some() {
+                // Sending was recorded before calling the bridge. Its explicit
+                // local failure is the proof that no submit actually started.
+                current.dispatch_guard_phase = Some(DispatchGuardPhase::Acquiring);
+                current.last_error = before.last_error.clone();
+                self.adapter.persist(&self.writer, &self.config.db_path)?;
+            }
+        }
+        let current = &self.adapter.submissions[&before.key];
+        if let Some(id) = &current.dispatch_guard_id {
+            let work = current
+                .dispatch_guard_work_id
+                .as_deref()
+                .ok_or(RuntimeError::DispatchLock)?;
+            if current.dispatch_guard_phase != Some(DispatchGuardPhase::Acquiring)
+                || current.dispatch_guard_project_id.as_deref() != Some(&self.config.project_id)
+                || current.dispatch_guard_host_digest.as_deref()
+                    != Some(&self.guard_environment_digest())
+            {
+                return Err(RuntimeError::DispatchLock);
+            }
+            if self
+                .host
+                .release_dispatch_guard(&self.config.project_id, work, id)
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+        self.adapter.submissions.insert(before.key.clone(), before);
+        self.adapter.persist(&self.writer, &self.config.db_path)?;
+        Ok(())
+    }
+
     // GET delivery is historical. GET work identifies the current delivery
     // and binds it to the root gap created by sync_tick.
     pub(super) async fn current_gap_work(

@@ -771,6 +771,7 @@ impl AdapterRuntime {
             .map(|s| s.key.clone())
             .collect();
 
+        let mut preflight_reason_changed = false;
         for key in candidates {
             let Some(candidate) = self.build_dispatch_target(&key, TargetUse::Submit).await? else {
                 deferred += 1;
@@ -785,7 +786,16 @@ impl AdapterRuntime {
                 deferred += 1;
                 continue;
             }
-            if !bridge.checkout_ready(&target.task_id) {
+            if let Err(reason) = bridge.check_checkout(&target) {
+                let sub = self.adapter.submissions.get_mut(&key).unwrap();
+                if sub.next_retry_at_ms.is_none_or(|due| ts >= due)
+                    && sub.last_error.as_deref() != Some(reason)
+                {
+                    sub.last_error = Some(reason.into());
+                    sub.updated_at_ms = ts;
+                    self.adapter.updated_at_ms = ts;
+                    preflight_reason_changed = true;
+                }
                 deferred += 1;
                 continue;
             }
@@ -870,15 +880,7 @@ impl AdapterRuntime {
                 {
                     // A failed response can still mean the Host created the guard.
                     // Keep its durable ID unless idempotent release confirms cleanup.
-                    if self
-                        .host
-                        .release_dispatch_guard(&self.config.project_id, &target.task_id, &gid)
-                        .await
-                        .is_ok()
-                    {
-                        self.adapter.submissions.insert(key.clone(), before);
-                        self.adapter.persist(&self.writer, &self.config.db_path)?;
-                    }
+                    self.rollback_unsent_dispatch(before, None, ts).await?;
                     deferred += 1;
                     continue;
                 }
@@ -890,22 +892,7 @@ impl AdapterRuntime {
             let final_matches =
                 matches!(&final_checked, Ok(Some(current)) if current == &candidate);
             if !final_matches {
-                let release_result = if let Some(gid) = self
-                    .adapter
-                    .submissions
-                    .get(&key)
-                    .and_then(|sub| sub.dispatch_guard_id.clone())
-                {
-                    self.host
-                        .release_dispatch_guard(&self.config.project_id, &target.task_id, &gid)
-                        .await
-                } else {
-                    Ok(())
-                };
-                if release_result.is_ok() {
-                    self.adapter.submissions.insert(key.clone(), before);
-                    self.adapter.persist(&self.writer, &self.config.db_path)?;
-                }
+                self.rollback_unsent_dispatch(before, None, ts).await?;
                 final_checked?;
                 deferred += 1;
                 continue;
@@ -923,6 +910,11 @@ impl AdapterRuntime {
                 self.adapter.persist(&self.writer, &self.config.db_path)?;
             }
             match bridge.submit(&target).await {
+                SubmitOutcome::LocalPreconditionFailed { reason } => {
+                    self.rollback_unsent_dispatch(before, Some(reason), ts)
+                        .await?;
+                    deferred += 1;
+                }
                 SubmitOutcome::Accepted {
                     receipt_id,
                     source_sha256,
@@ -1013,6 +1005,11 @@ impl AdapterRuntime {
                     uncertain += 1;
                 }
             }
+        }
+
+        // Batch diagnostics for missing mounts. No dispatch or guard was started.
+        if preflight_reason_changed {
+            self.adapter.persist(&self.writer, &self.config.db_path)?;
         }
 
         // A synchronous receipt may have been safely committed without all

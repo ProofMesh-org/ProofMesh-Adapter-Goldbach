@@ -82,13 +82,12 @@ async fn cli_bridge_blocks_path_traversal_symlink_escape_and_cli_inside_state_di
     // Traversal task_id rejected for both submit and query_status (Unavailable, NEVER NotFound!).
     for evil in ["../outside", "L-a/../outside", "/etc", "not-a-gap"] {
         let target = make_target(evil, content, &sha);
-        assert!(matches!(
+        assert_eq!(
             bridge.submit(&target).await,
-            SubmitOutcome::ConfirmedAbsent {
-                http_status: 400,
-                ..
+            SubmitOutcome::LocalPreconditionFailed {
+                reason: "invalid_checkout",
             }
-        ));
+        );
         assert_eq!(
             bridge.query_status(&target).await,
             QueryStatusOutcome::Unavailable
@@ -98,32 +97,55 @@ async fn cli_bridge_blocks_path_traversal_symlink_escape_and_cli_inside_state_di
     // Symlink inside state_dir escaping to outside_dir must also be rejected!
     symlink(&outside_dir, state_dir.join("L-symlink-escape")).unwrap();
     let sym_target = make_target("L-symlink-escape", content, &sha);
-    assert!(matches!(
+    assert_eq!(
         bridge.submit(&sym_target).await,
-        SubmitOutcome::ConfirmedAbsent {
-            http_status: 400,
-            ..
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "invalid_checkout",
         }
-    ));
+    );
     assert_eq!(
         bridge.query_status(&sym_target).await,
         QueryStatusOutcome::Unavailable
     );
 
     // Missing (unmounted) checkout dir MUST return Unavailable on query_status (never NotFound),
-    // and retryable 503 on submit for a valid gap ID (unlike 400 for traversal/symlink).
+    // and a distinct local deferral on submit for a valid gap ID.
     let missing_target = make_target("L-unmounted-gap", content, &sha);
-    assert!(matches!(
+    assert_eq!(
         bridge.submit(&missing_target).await,
-        SubmitOutcome::ConfirmedAbsent {
-            http_status: 503,
-            retry_after_ms: Some(30_000),
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "checkout_unmounted",
         }
-    ));
+    );
     assert_eq!(
         bridge.query_status(&missing_target).await,
         QueryStatusOutcome::Unavailable
     );
+}
+
+#[tokio::test]
+async fn cli_that_cannot_start_is_distinct_from_a_failed_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    fs::create_dir_all(state.join("L-no-spawn")).unwrap();
+    let cli = write_fake_cli(tmp.path(), "offline-cli", "exit 1");
+    let bridge = GoldbachCliBridge::new(
+        cli.clone(),
+        state,
+        Url::parse("http://127.0.0.1:1").unwrap(),
+    )
+    .unwrap();
+    let content = "theorem local : True := trivial";
+    let target = make_target("L-no-spawn", content, &sha256_hex(content.as_bytes()));
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        bridge.submit(&target).await,
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "cli_spawn_failed"
+        }
+    );
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(bridge.submit(&target).await, SubmitOutcome::OutcomeUnknown);
 }
 
 #[tokio::test]
@@ -205,13 +227,12 @@ esac
     // 1. Tampered delivery content vs source_sha256 is refused BEFORE invoking CLI.
     fs::write(&mode_file, "ok").unwrap();
     let bad_target = make_target("L-demo-gap", content, wrong_sha);
-    assert!(matches!(
+    assert_eq!(
         bridge.submit(&bad_target).await,
-        SubmitOutcome::ConfirmedAbsent {
-            http_status: 422,
-            ..
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "content_digest_mismatch",
         }
-    ));
+    );
 
     // 2. Valid submit stages `proof.lean` and computes SHA from disk; env is scrubbed.
     let target = make_target("L-demo-gap", content, &good_sha);
@@ -583,20 +604,19 @@ esac"#,
     ));
     assert_eq!(fs::read_to_string(repo.join(rel)).unwrap(), v2);
 
-    // 3. Uncommitted dirty user edit with DIFFERENT content MUST fail with 409 and NOT overwrite!
+    // 3. Uncommitted dirty user edit with DIFFERENT content MUST defer locally and NOT overwrite!
     let user_wip = "theorem Goldbach.Stub : True := by -- local wip\n  sorry\n";
     fs::write(repo.join(rel), user_wip).unwrap();
     let v3 = "theorem Goldbach.Stub : True := by exact True.intro\n";
     let mut target_v3 = make_target("L-goldbach-stub", v3, &sha256_hex(v3.as_bytes()));
     target_v3.merge_version = 3;
     target_v3.binding = Some(("goldbach".into(), "team".into()));
-    assert!(matches!(
+    assert_eq!(
         bridge.submit(&target_v3).await,
-        SubmitOutcome::ConfirmedAbsent {
-            http_status: 409,
-            ..
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "proof_stage_failed",
         }
-    ));
+    );
     assert_eq!(fs::read_to_string(repo.join(rel)).unwrap(), user_wip);
 
     // 4. Crash recovery: if disk already has exact `v3` bytes uncommitted (simulated crash between
@@ -631,9 +651,8 @@ esac"#,
         assert!(
             matches!(
                 bridge.submit(&target_v3).await,
-                SubmitOutcome::ConfirmedAbsent {
-                    http_status: 409,
-                    ..
+                SubmitOutcome::LocalPreconditionFailed {
+                    reason: "proof_stage_failed",
                 }
             ),
             "unsafe path {bad_rel} must be rejected"
@@ -769,13 +788,12 @@ esac"#,
     // Empty account must never bypass matches_lease.
     let mut empty_acct = target.clone();
     empty_acct.binding = Some(("erdos".into(), String::new()));
-    assert!(matches!(
+    assert_eq!(
         bridge.submit(&empty_acct).await,
-        SubmitOutcome::ConfirmedAbsent {
-            http_status: 409,
-            ..
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "lease_mismatch",
         }
-    ));
+    );
     assert_eq!(
         bridge.query_status(&empty_acct).await,
         QueryStatusOutcome::Unavailable
@@ -828,13 +846,12 @@ esac"#,
     symlink(&outside_git, sym_repo.join(".git")).unwrap();
     let mut sym_target = make_target("L-erdos-symgit", v2, &sha256_hex(v2.as_bytes()));
     sym_target.binding = Some(("erdos".into(), "team".into()));
-    assert!(matches!(
+    assert_eq!(
         bridge.submit(&sym_target).await,
-        SubmitOutcome::ConfirmedAbsent {
-            http_status: 409,
-            ..
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "lease_mismatch",
         }
-    ));
+    );
     assert_eq!(
         bridge.query_status(&sym_target).await,
         QueryStatusOutcome::Unavailable
@@ -885,7 +902,7 @@ esac"#,
     ));
     assert_eq!(fs::read_to_string(repo.join(rel)).unwrap(), proof);
 
-    // Dirty uncommitted edit still fails closed with 409.
+    // Dirty uncommitted edits must block the submit without a gateway result.
     fs::write(
         repo.join(rel),
         "theorem V4Stub : True := by -- dirty\n  sorry\n",
@@ -894,11 +911,10 @@ esac"#,
     let v3 = "theorem V4Stub : True := True.intro\n";
     let mut dirty_target = make_target("L-v4-stub", v3, &sha256_hex(v3.as_bytes()));
     dirty_target.merge_version = 3;
-    assert!(matches!(
+    assert_eq!(
         bridge.submit(&dirty_target).await,
-        SubmitOutcome::ConfirmedAbsent {
-            http_status: 409,
-            ..
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "proof_stage_failed",
         }
-    ));
+    );
 }
