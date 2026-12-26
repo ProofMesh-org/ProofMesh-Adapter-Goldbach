@@ -88,12 +88,13 @@ fn content_digest(content: &str) -> String {
     format!("{:x}", Sha256::digest(content.as_bytes()))
 }
 
-// Match the asymmetric v4 responses. Only detail carries the body, and
-// only the list identifies whether this delivery is current.
+// Match the asymmetric v4 responses. Only detail carries the body and
+// review note. Only the list supplies is_current and review_failure_class.
 fn list_delivery(mut delivery: Value) -> Value {
     let fields = delivery.as_object_mut().unwrap();
     fields.remove("content");
     fields.remove("root");
+    fields.remove("review_note");
     delivery
 }
 
@@ -102,8 +103,28 @@ fn delivery_detail(mut delivery: Value) -> Value {
     fields.entry("lease_epoch").or_insert(json!(1));
     fields.entry("manifest_version").or_insert(json!("0.1.0"));
     fields.remove("is_current");
+    fields.remove("review_failure_class");
     fields.remove("root");
     delivery
+}
+
+fn revision_delivery(work: &str, version: u64, class: Option<&str>) -> Value {
+    json!({
+        "project_id": "goldbach",
+        "delivery_id": format!("del-{work}-{version}"),
+        "work_id": work,
+        "version": version,
+        "bench_id": "lean4",
+        "manifest_version": "0.1.0",
+        "kind": "theorem",
+        "author_id": "alice",
+        "review_status": "needs_revision",
+        "review_failure_class": class,
+        "evidence_level": "l1_draft",
+        "content_sha256": content_digest("draft"),
+        "is_current": false,
+        "verification_status": "unverified"
+    })
 }
 
 fn accepted_delivery(
@@ -1870,29 +1891,8 @@ async fn congestion_and_breaker_persist_snapshots_to_sqlite() {
                 "verification_status": "unverified"
             }),
         ],
-        deliveries: (0..10)
-            .map(|idx| {
-                json!({
-                    "project_id": "goldbach",
-                    "delivery_id": format!("del-bad-{idx}"),
-                    "work_id": "L-poison-host",
-                    "version": idx + 1,
-                    "bench_id": "lean4",
-                    "manifest_version": "0.1.0",
-                    "kind": "theorem",
-                    "author_id": "alice",
-                    "review_status": "needs_revision",
-                    "evidence_level": "l1_draft",
-                    "content_sha256": content_digest("draft"),
-                    "is_current": false,
-                    "verification_status": if idx % 2 == 0 { "failed" } else { "unverified" },
-                    "review_note": if idx % 2 == 0 {
-                        "verifier rejected"
-                    } else {
-                        "STATEMENT_FALSE: counterexample found"
-                    }
-                })
-            })
+        deliveries: (1..=10)
+            .map(|v| revision_delivery("L-poison-host", v, Some("STATEMENT_FALSE")))
             .collect(),
         ..Default::default()
     }));
@@ -4504,50 +4504,63 @@ async fn settle_tick_counts_non_429_transport_errors_and_marks_stuck_after_max_a
 }
 
 #[tokio::test]
+async fn breaker_alerts_only_on_tenth_confirmed_revision_without_auto_pause() {
+    let gap = "L-audit";
+    let mut deliveries: Vec<_> = (1..=9)
+        .map(|v| revision_delivery(gap, v, Some("STATEMENT_FALSE")))
+        .collect();
+    deliveries.extend((10..=19).map(|v| revision_delivery(gap, v, None)));
+    deliveries.push(revision_delivery(gap, 20, Some("NOT_STATEMENT_FALSE")));
+    // A legacy list has no classification, even if detail carries a note.
+    let mut legacy = revision_delivery(gap, 21, None);
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("review_failure_class");
+    legacy["review_note"] = json!("STATEMENT_FALSE");
+    deliveries.push(legacy);
+    let mut other = revision_delivery(gap, 22, Some("STATEMENT_FALSE"));
+    other["project_id"] = json!("other");
+    deliveries.push(other);
+    let mut accepted = revision_delivery(gap, 23, Some("STATEMENT_FALSE"));
+    accepted["review_status"] = json!("accepted");
+    deliveries.push(accepted);
+    let host = Arc::new(Mutex::new(MockHostState {
+        deliveries,
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(host.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().join("breaker.db"), &url, "http://127.0.0.1:1");
+    config.breaker_auto_pause = false;
+    let rt = AdapterRuntime::open(config).unwrap();
+    let first = rt.breaker_tick_from_host(100.0).await.unwrap();
+    assert!(first.alerts.is_empty());
+    assert!(first.snapshot.records.is_empty());
+
+    let mut tenth = revision_delivery(gap, 24, Some("STATEMENT_FALSE"));
+    tenth["verification_status"] = json!("verified");
+    host.lock().unwrap().deliveries.push(tenth);
+    let tripped = rt.breaker_tick_from_host(200.0).await.unwrap();
+    assert_eq!(tripped.alerts, [gap]);
+    assert!(tripped.paused_now.is_empty());
+    assert_eq!(tripped.snapshot.records[0].false_count, 10);
+    assert!(!tripped.snapshot.trip_state[gap].paused_by_breaker);
+    assert!(rt
+        .breaker_tick_from_host(300.0)
+        .await
+        .unwrap()
+        .alerts
+        .is_empty());
+}
+
+#[tokio::test]
 async fn breaker_filters_statement_false_tracks_lease_epoch_and_defers_paused_dispatch() {
-    let mut deliveries: Vec<Value> = (0..10)
-        .map(|idx| {
-            json!({
-                "project_id": "goldbach",
-                "delivery_id": format!("del-false-{idx}"),
-                "work_id": "L-paused-gap",
-                "version": idx + 1,
-                "bench_id": "lean4",
-                "manifest_version": "0.1.0",
-                "kind": "theorem",
-                "author_id": "alice",
-                "review_status": "needs_revision",
-                "evidence_level": "l1_draft",
-                "content_sha256": content_digest("bad"),
-                "is_current": false,
-                "verification_status": if idx < 5 { "failed" } else { "unverified" },
-                "review_note": if idx < 5 {
-                    "lean check failed"
-                } else {
-                    "STATEMENT_FALSE: refutation"
-                }
-            })
-        })
+    let mut deliveries: Vec<Value> = (1..=10)
+        .map(|v| revision_delivery("L-paused-gap", v, Some("STATEMENT_FALSE")))
         .collect();
     // Benign style revisions MUST NOT count toward false_count.
-    for idx in 0..12 {
-        deliveries.push(json!({
-            "project_id": "goldbach",
-            "delivery_id": format!("del-benign-{idx}"),
-            "work_id": "L-benign-gap",
-            "version": idx + 1,
-            "bench_id": "lean4",
-            "manifest_version": "0.1.0",
-            "kind": "theorem",
-            "author_id": "bob",
-            "review_status": "needs_revision",
-            "evidence_level": "l1_draft",
-            "content_sha256": content_digest("style"),
-            "is_current": false,
-            "verification_status": "unverified",
-            "review_note": "please clean up lemma formatting"
-        }));
-    }
+    deliveries.extend((1..=12).map(|v| revision_delivery("L-benign-gap", v, None)));
 
     let host_state = Arc::new(Mutex::new(MockHostState {
         works: vec![

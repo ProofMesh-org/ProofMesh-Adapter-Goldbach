@@ -521,12 +521,12 @@ impl AdapterRuntime {
                     continue;
                 }
                 all_works.insert(work_id.to_string());
-                let is_statement_false = item["review_status"].as_str() == Some("needs_revision")
-                    && (item["verification_status"].as_str() == Some("failed")
-                        || item["review_note"]
-                            .as_str()
-                            .is_some_and(|note| note.contains(task_breaker::FALSE_CLASS)));
-                if is_statement_false {
+                // Historical revisions count. Older Hosts omit the class, so
+                // their revisions have no confirmed reason on this list.
+                if item["project_id"].as_str() == Some(self.config.project_id.as_str())
+                    && item["review_status"] == "needs_revision"
+                    && item["review_failure_class"] == task_breaker::FALSE_CLASS
+                {
                     *false_counts_by_work.entry(work_id.to_string()).or_default() += 1;
                 }
             }
