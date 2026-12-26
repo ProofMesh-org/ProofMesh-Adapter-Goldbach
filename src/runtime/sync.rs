@@ -337,7 +337,7 @@ impl AdapterRuntime {
 
     async fn run_priority_sync(
         &mut self,
-        checkpoint: SyncCheckpoint,
+        mut checkpoint: SyncCheckpoint,
         now: f64,
     ) -> Result<Value, RuntimeError> {
         let _ = self.sync_roster_from_host().await?;
@@ -347,7 +347,13 @@ impl AdapterRuntime {
         let mut retirements = 0u64;
         let mut fetch_errors = 0u64;
         let mut updated_batch = Vec::new();
-        let problems = self.config.problems();
+        let mut problems = self.config.problems();
+        let cursor = &checkpoint.progress.priority_cursor;
+        if let Some(last) = cursor.last_desk.as_deref() {
+            if let Some(index) = problems.iter().position(|&desk| desk == last) {
+                problems.rotate_left(index + 1);
+            }
+        }
         let mut groups: Vec<_> = problems
             .iter()
             .map(|slug| {
@@ -355,7 +361,12 @@ impl AdapterRuntime {
                     .iter()
                     .filter(|(_, g)| g.listed && g.problem == **slug)
                     .collect();
-                rows.sort_by(|a, b| a.1.updated_at.total_cmp(&b.1.updated_at));
+                // BTreeMap iteration gives task-id order. Resume at the next
+                // listed id even when the previous task has since disappeared.
+                if let Some(after) = cursor.after.get(*slug) {
+                    let start = rows.partition_point(|(id, _)| *id <= after);
+                    rows.rotate_left(start);
+                }
                 rows.into_iter()
             })
             .collect();
@@ -413,11 +424,11 @@ impl AdapterRuntime {
                     }
                     let until = now + retry_after_secs;
                     if let Some(next) = checkpoint.progress.advance(Update::RateLimited { until }) {
-                        let _ = self.store.save_sync_checkpoint_cas(
+                        self.store.save_sync_checkpoint_cas(
                             Source::Host,
                             checkpoint.version,
                             &next,
-                        );
+                        )?;
                     }
                     return Ok(json!({"state": "deferred", "retry_after": until}));
                 }
@@ -431,6 +442,11 @@ impl AdapterRuntime {
                     }
                 }
             }
+            // A failed task gets another turn on wraparound. A 429 returns
+            // above, leaving the rate-limited task next in line.
+            let cursor = &mut checkpoint.progress.priority_cursor;
+            cursor.after.insert(entry.problem.clone(), task_id.clone());
+            cursor.last_desk = Some(entry.problem.clone());
         }
         if fetch_errors > 5 {
             eprintln!(

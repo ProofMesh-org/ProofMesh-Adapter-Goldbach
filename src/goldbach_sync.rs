@@ -1,6 +1,7 @@
 //! Progress for the adapter's v4 Goldbach catalogue scheduler.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
@@ -23,6 +24,14 @@ pub enum Decision {
     Idle,
 }
 
+/// Resume after the last attempted task in each desk, independently of
+/// catalogue refresh timestamps. Rotate the starting desk across batches too.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PriorityCursor {
+    pub after: BTreeMap<String, String>,
+    pub last_desk: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Progress {
     pub schema_version: u8,
@@ -32,6 +41,8 @@ pub struct Progress {
     pub full_sync_runs: u64,
     pub priority_sync_runs: u64,
     pub priority_checks: u64,
+    #[serde(default)]
+    pub priority_cursor: PriorityCursor,
     pub grace_period_pauses: u64,
     pub fast_retirements: u64,
     pub rate_limit_deferrals: u64,
@@ -74,6 +85,8 @@ impl Progress {
             full_sync_runs: count("full_sync_runs"),
             priority_sync_runs: count("priority_sync_runs"),
             priority_checks: count("priority_checks"),
+            priority_cursor: serde_json::from_value(raw["priority_cursor"].clone())
+                .unwrap_or_default(),
             grace_period_pauses: count("grace_period_pauses"),
             fast_retirements: count("fast_retirements"),
             rate_limit_deferrals: count("rate_limit_deferrals"),
