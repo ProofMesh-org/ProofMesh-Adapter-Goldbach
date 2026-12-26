@@ -16,7 +16,9 @@ use axum::{
     Json, Router,
 };
 use pm_goldbach_adapter::{
-    adapter::{Adapter, DispatchGuardPhase, GatewayFact, ProjectGrant, SubmissionStatus},
+    adapter::{
+        Adapter, AdapterError, DispatchGuardPhase, GatewayFact, ProjectGrant, SubmissionStatus,
+    },
     config::RuntimeConfig,
     cutover_store::StoreError,
     goldbach_report::{
@@ -50,6 +52,7 @@ const MID_CONTENT: &str = "theorem mid : True := True.intro";
 
 #[derive(Default)]
 struct MockHostState {
+    requests: usize,
     works: Vec<Value>,
     deliveries: Vec<Value>,
     work_overrides: HashMap<String, Value>,
@@ -275,6 +278,7 @@ async fn retry_after_caps_overflowing_host_header() {
 }
 
 fn check_host_bearer(headers: &HeaderMap, state: &mut MockHostState) -> bool {
+    state.requests += 1;
     let ok = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -901,6 +905,7 @@ fn mock_goldbach_router(state: Arc<Mutex<MockGoldbachState>>) -> Router {
 struct MockGatewayBridge {
     submit_mode: Mutex<SubmitOutcome>,
     query_mode: Mutex<QueryStatusOutcome>,
+    catalogue_calls: AtomicUsize,
     submit_calls: AtomicUsize,
     query_calls: AtomicUsize,
 }
@@ -910,6 +915,7 @@ impl MockGatewayBridge {
         Self {
             submit_mode: Mutex::new(submit_mode),
             query_mode: Mutex::new(query_mode),
+            catalogue_calls: AtomicUsize::new(0),
             submit_calls: AtomicUsize::new(0),
             query_calls: AtomicUsize::new(0),
         }
@@ -922,6 +928,7 @@ impl GatewayBridge for MockGatewayBridge {
         problem: &'a str,
     ) -> BoxFuture<'a, Result<CatalogueBundle, TransportError>> {
         Box::pin(async move {
+            self.catalogue_calls.fetch_add(1, Ordering::SeqCst);
             let rev = "0123456789abcdef0123456789abcdef01234567";
             let row = json!({
                 "id": if problem=="erdos" {"L-erdos-test"} else {"L-even-prime"},
@@ -2691,6 +2698,97 @@ async fn uncertain_gateway_outcome_keeps_guard_until_authoritative_query() {
         .is_none());
 }
 
+#[track_caller]
+fn assert_fenced<T>(result: Result<T, RuntimeError>) {
+    assert!(matches!(
+        result,
+        Err(RuntimeError::Adapter(AdapterError::Fenced))
+    ));
+}
+
+#[tokio::test]
+async fn writer_takeover_fences_all_ticks_and_stops_the_old_daemon() {
+    let host = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-pending",
+            "del-1",
+            1,
+            EVEN_CONTENT,
+        )],
+        roster: vec![
+            json!({"member_id": "alice", "github_id": 101, "login": "alice-gh"}),
+            json!({"member_id": "bob", "github_id": 102, "login": "bob-gh"}),
+        ],
+        ..Default::default()
+    }));
+    let site = Arc::new(Mutex::new(MockGoldbachState {
+        verdict_status: "posted".into(),
+        awards: vec![(101, 3), (102, 2)],
+        ..Default::default()
+    }));
+    let (host_url, _h) = spawn_router(mock_host_router(host.clone())).await;
+    let (site_url, _s) = spawn_router(mock_goldbach_router(site.clone())).await;
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::Accepted {
+            receipt_id: "R-takeover".into(),
+            source_sha256: content_digest(EVEN_CONTENT),
+            run_id: Some(7),
+            version: Some(1),
+            total_points: Some(5.0),
+        },
+        QueryStatusOutcome::NotFound,
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().join("takeover.db"), &host_url, &site_url);
+    let mut old = AdapterRuntime::open(config.clone()).unwrap();
+    assert_eq!(old.ingest_deliveries_tick(1).await.unwrap()["ingested"], 1);
+
+    // Keep the writer ID unchanged to verify that the epoch alone fences the old process.
+    config.writer_epoch += 1;
+    let mut current = AdapterRuntime::open(config).unwrap();
+    let requests = host.lock().unwrap().requests;
+    assert_fenced(old.ingest_deliveries_tick(2).await);
+    assert_fenced(old.sync_tick(&bridge, 1000.0).await);
+    assert_fenced(old.reconcile_and_dispatch_tick(&bridge, 2).await);
+    assert_fenced(old.congestion_tick(1000.0).await);
+    assert_fenced(old.breaker_tick_from_host(1000.0).await);
+    assert_fenced(old.breaker_tick(&[], 1000.0));
+    assert_fenced(
+        tokio::time::timeout(std::time::Duration::from_secs(5), old.run_daemon(&bridge))
+            .await
+            .expect("a fenced daemon must exit on its first tick"),
+    );
+    assert_eq!(host.lock().unwrap().requests, requests);
+    assert_eq!(bridge.catalogue_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0);
+
+    // Only the successor may import work and dispatch the inherited pending delivery.
+    assert_eq!(
+        current.sync_tick(&bridge, 1000.0).await.unwrap()["imported"],
+        1
+    );
+    let sent = current
+        .reconcile_and_dispatch_tick(&bridge, 3)
+        .await
+        .unwrap();
+    assert_eq!(sent["sent"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    let requests = host.lock().unwrap().requests;
+    assert_fenced(old.settle_tick(&[], 1100.0).await);
+    assert_fenced(old.settle_tick(&[("D1", "R-takeover")], 1100.0).await);
+    assert_eq!(host.lock().unwrap().requests, requests);
+    assert_eq!(site.lock().unwrap().distribution_calls, 0);
+    assert!(current.store.list_ledger_events().unwrap().is_empty());
+
+    let settled = current.settle_tick(&[], 1100.0).await.unwrap();
+    assert_eq!(settled["applied"], 1);
+    assert_eq!(settled["host_events_pushed"], 2);
+    assert_eq!(site.lock().unwrap().distribution_calls, 1);
+    assert_eq!(host.lock().unwrap().settlement_events.len(), 2);
+}
+
 #[tokio::test]
 async fn second_runtime_reloads_after_database_dispatch_lock() {
     let state = Arc::new(Mutex::new(MockHostState {
@@ -3693,6 +3791,16 @@ async fn status_readonly_works_under_lock_and_uninitialized_db_while_ticks_seria
     assert_eq!(live_status["submissions"], 1);
 
     // Every mutating/network tick fails fast with DispatchLock when another process holds it.
+    let mut successor = config.clone();
+    successor.writer_epoch += 1;
+    assert!(matches!(
+        AdapterRuntime::open(successor),
+        Err(RuntimeError::DispatchLock)
+    ));
+    assert!(matches!(
+        second.breaker_tick(&[], 100.0),
+        Err(RuntimeError::DispatchLock)
+    ));
     let dummy_bridge = MockGatewayBridge::new(
         SubmitOutcome::OutcomeUnknown,
         QueryStatusOutcome::Unavailable,
@@ -4543,8 +4651,14 @@ async fn parked_settle_tick_drains_unpushed_ledger_to_host_settlements() {
     let mut cfg = test_config(db_path, &host_url, &site_url);
     cfg.report_secret = None;
     cfg.report_signer_uid = None;
+    let mut old = AdapterRuntime::open(cfg.clone()).unwrap();
+    cfg.writer_id = "adapter-2".into();
+    cfg.writer_epoch += 1;
     let mut rt = AdapterRuntime::open(cfg).unwrap();
 
+    assert_fenced(old.settle_tick(&[], 100.0).await);
+    assert_eq!(host_state.lock().unwrap().requests, 0);
+    assert_eq!(store.unpushed_ledger_events().unwrap().len(), 2);
     let out = rt.settle_tick(&[], 100.0).await.unwrap();
     assert_eq!(out["state"], "parked");
     assert_eq!(out["host_events_pushed"], 2);
@@ -4871,6 +4985,296 @@ async fn breaker_filters_statement_false_tracks_lease_epoch_and_defers_paused_di
         .find(|s| s.delivery_id == "del-healthy-ok")
         .unwrap();
     assert_eq!(healthy_sub.status, SubmissionStatus::Reconciled);
+}
+
+#[tokio::test]
+async fn roster_approval_recovers_missing_shares_once_and_keeps_reversal_attribution() {
+    let host = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-gap",
+            "del-gap",
+            1,
+            EVEN_CONTENT,
+        )],
+        fail_roster: true,
+        ..Default::default()
+    }));
+    let site = Arc::new(Mutex::new(MockGoldbachState {
+        verdict_status: "pending".into(),
+        awards: vec![(101, 2_500_000), (102, 2_500_000)],
+        ..Default::default()
+    }));
+    let (host_url, _h) = spawn_router(mock_host_router(host.clone())).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(site.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path().join("approve.db"), &host_url, &site_url);
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::Accepted {
+            receipt_id: "R-gap".into(),
+            source_sha256: content_digest(EVEN_CONTENT),
+            run_id: Some(7),
+            version: Some(1),
+            total_points: Some(5.0),
+        },
+        QueryStatusOutcome::Unavailable,
+    );
+    rt.ingest_deliveries_tick(1_000).await.unwrap();
+    rt.reconcile_and_dispatch_tick(&bridge, 2_000)
+        .await
+        .unwrap();
+    let read = |runtime: &AdapterRuntime| {
+        runtime
+            .store
+            .load_staged_pass("D1", "R-gap")
+            .unwrap()
+            .unwrap()
+    };
+    let captured = read(&rt);
+    assert!(captured.needs_roster_approval());
+    assert!(!captured.reportable());
+    assert_eq!(
+        rt.settle_tick(&[], 3.0).await.unwrap()["pending_roster_approvals"],
+        1
+    );
+    drop(rt);
+
+    // A new member joins before the first successful roster refresh.
+    {
+        let mut state = host.lock().unwrap();
+        state.fail_roster = false;
+        state.roster = vec![
+            json!({"member_id":"alice","github_id":101,"login":"a"}),
+            json!({"member_id":"bob","github_id":102,"login":"b"}),
+            json!({"member_id":"new","github_id":103,"login":"c"}),
+        ];
+    }
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    let batch = [("D1", "R-gap")];
+    for recheck in [&[][..], &batch[..]] {
+        let summary = rt.settle_tick(recheck, 4.0).await.unwrap();
+        assert_eq!(summary["pending_roster_approvals"], 1);
+        assert_eq!(summary["missing_roster_skips"], 1);
+    }
+    let status = AdapterRuntime::status_readonly(&cfg).unwrap();
+    assert_eq!(status["pending_roster_approvals"], 1);
+    assert_eq!(
+        status["pending_roster_batches"],
+        json!([{"desk":"D1","receipt_key":"R-gap","captured_at":captured.captured_at}])
+    );
+    let approved = [("alice".to_owned(), 101), ("bob".to_owned(), 102)];
+    // Cached data cannot authorize a freeze during another outage.
+    host.lock().unwrap().fail_roster = true;
+    assert!(matches!(
+        rt.approve_roster("D1", "R-gap", &approved, 5.0).await,
+        Err(RuntimeError::Transport(_))
+    ));
+    host.lock().unwrap().fail_roster = false;
+    for wrong in [
+        vec![],
+        vec![("bob".into(), 101)],
+        vec![("alice".into(), 101), ("alice".into(), 101)],
+        vec![("alice".into(), 101), ("missing".into(), 104)],
+    ] {
+        assert!(rt.approve_roster("D1", "R-gap", &wrong, 5.0).await.is_err());
+    }
+    // A failed local commit must leave neither a partial split nor a request.
+    let db = rusqlite::Connection::open(&cfg.db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_approval BEFORE UPDATE ON staged_passes
+        BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
+    )
+    .unwrap();
+    assert!(matches!(
+        rt.approve_roster("D1", "R-gap", &approved, 6.0).await,
+        Err(RuntimeError::Store(StoreError::Sqlite(_)))
+    ));
+    db.execute_batch("DROP TRIGGER reject_approval").unwrap();
+    drop(db);
+    assert_eq!(read(&rt), captured);
+
+    // Exercise the operator command with only local mock endpoints and a fresh process.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pm-goldbach-adapter"));
+    cmd.env_clear()
+        .env("PROOFMESH_BASE_URL", host_url)
+        .env("PROOFMESH_TOKEN", HOST_TOKEN)
+        .env("GOLDBACH_SITE", site_url)
+        .env("PROOFMESH_ADAPTER_DB_PATH", &cfg.db_path)
+        .env("PROOFMESH_GOLDBACH_DESK", "D1")
+        .env("PROOFMESH_WRITER_ID", &cfg.writer_id)
+        .args(["approve-roster", "D1:R-gap", "alice:101", "bob:102"]);
+    let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["state"],
+        "frozen"
+    );
+    let frozen = read(&rt);
+    assert_eq!(frozen.row_version, captured.row_version + 1);
+    assert_eq!(
+        frozen.ratio_vector,
+        BTreeMap::from([("alice".into(), 0.5), ("bob".into(), 0.5)])
+    );
+    assert_eq!(
+        frozen.frozen_uid_members,
+        Some(vec![(101, "alice".into()), (102, "bob".into())])
+    );
+    assert_eq!(frozen.report_attempts, 0);
+    assert_eq!(site.lock().unwrap().distribution_calls, 0);
+    assert!(rt
+        .approve_roster("D1", "R-gap", &[("new".into(), 103)], 7.0)
+        .await
+        .is_err());
+    assert_eq!(read(&rt), frozen);
+    drop(rt);
+
+    // Restart before the first send. UID 101 now maps to someone else on Host.
+    host.lock().unwrap().roster = vec![json!({"member_id":"new","github_id":101,"login":"c"})];
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    assert_eq!(rt.status_summary().unwrap()["pending_roster_approvals"], 0);
+    assert_eq!(rt.settle_tick(&[], 8.0).await.unwrap()["pending"], 1);
+    drop(rt);
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    site.lock().unwrap().verdict_status = "posted".into();
+    assert_eq!(rt.settle_tick(&[], 9.0).await.unwrap()["applied"], 1);
+    assert!(read(&rt).confirmed);
+    rt.settle_tick(&batch, 10.0).await.unwrap();
+    assert_eq!(rt.store.list_ledger_events().unwrap().len(), 2);
+    site.lock().unwrap().verdict_status = "reversed".into();
+    assert_eq!(rt.settle_tick(&batch, 11.0).await.unwrap()["reversed"], 1);
+    let events = rt.store.list_ledger_events().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(host.lock().unwrap().settlement_events.len(), 4);
+    assert_eq!(
+        rt.store.member_balances().unwrap(),
+        BTreeMap::from([("alice".into(), 0.0), ("bob".into(), 0.0)])
+    );
+    let body: Value = serde_json::from_str(frozen.frozen_request_body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body["members"],
+        json!([
+            {"uid":101,"login":"a","weight":2_500_000},
+            {"uid":102,"login":"b","weight":2_500_000}
+        ])
+    );
+    assert_eq!(site.lock().unwrap().distribution_bodies, vec![body; 4]);
+}
+
+#[tokio::test]
+async fn roster_approval_ignores_later_balances_and_rejects_protected_rows() {
+    let host = Arc::new(Mutex::new(MockHostState {
+        roster: vec![
+            json!({"member_id":"original","github_id":101,"login":"a"}),
+            json!({"member_id":"later","github_id":102,"login":"b"}),
+        ],
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(host.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path().join("pending.db"), &url, "http://127.0.0.1:1");
+    let rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    let pass = StagedProblemPass {
+        receipt_key: "R".into(),
+        task_id: "L".into(),
+        desk: Some("D1".into()),
+        gap: Some("L".into()),
+        captured_at: 1.0,
+        run_id: Some(7),
+        version: Some(1),
+        total_points: Some(5.0),
+        ..Default::default()
+    };
+    let members = [("original".to_owned(), 101)];
+    rt.store.stage_pass(&pass, 1.0).unwrap();
+    let other = StagedProblemPass {
+        desk: Some("D2".into()),
+        ..pass.clone()
+    };
+    rt.store.stage_pass(&other, 1.0).unwrap();
+    for key in [
+        "nonempty",
+        "confirmed",
+        "reported",
+        "attempted",
+        "stuck",
+        "body",
+        "mapping",
+        "metadata",
+    ] {
+        let mut pinned = StagedProblemPass {
+            receipt_key: key.into(),
+            ..pass.clone()
+        };
+        match key {
+            "nonempty" => pinned.ratio_vector = BTreeMap::from([("later".into(), 1.0)]),
+            "confirmed" => pinned.confirmed = true,
+            "reported" => pinned.reported = true,
+            "attempted" => pinned.report_attempts = 1,
+            "stuck" => pinned.report_stuck = true,
+            "body" => pinned.frozen_request_body = Some(r#"{"members":[{"uid":102}]}"#.into()),
+            "mapping" => pinned.frozen_uid_members = Some(vec![(102, "later".into())]),
+            "metadata" => pinned.total_points = None,
+            _ => unreachable!(),
+        }
+        rt.store.stage_pass(&pinned, 2.0).unwrap();
+        assert!(rt.approve_roster("D1", key, &members, 3.0).await.is_err());
+        assert_eq!(
+            rt.store.load_staged_pass("D1", key).unwrap(),
+            Some(pinned),
+            "{key}"
+        );
+    }
+    apply_report_result(
+        &rt.store,
+        "D1",
+        "nonempty",
+        &ReportOutcome::Posted {
+            awards: vec![(102, 3)],
+        },
+        &BTreeMap::from([("later".into(), (102, "b".into()))]),
+        4.0,
+    )
+    .unwrap();
+    assert_eq!(rt.store.member_balances().unwrap()["later"], 3.0);
+    host.lock()
+        .unwrap()
+        .roster
+        .push(json!({"member_id":"alias","github_id":101,"login":"a"}));
+    assert!(rt.approve_roster("D1", "R", &members, 5.0).await.is_err());
+    host.lock().unwrap().roster.pop();
+    rt.approve_roster("D1", "R", &members, 6.0).await.unwrap();
+    assert_eq!(
+        rt.store
+            .load_staged_pass("D1", "R")
+            .unwrap()
+            .unwrap()
+            .ratio_vector,
+        BTreeMap::from([("original".into(), 1.0)])
+    );
+    assert_eq!(
+        rt.store.load_staged_pass("D2", "R").unwrap(),
+        Some(other.clone())
+    );
+
+    let _successor = AdapterRuntime::open(RuntimeConfig {
+        writer_epoch: 2,
+        ..cfg
+    })
+    .unwrap();
+    assert!(matches!(
+        rt.approve_roster("D2", "R", &members, 7.0).await,
+        Err(RuntimeError::Adapter(
+            pm_goldbach_adapter::adapter::AdapterError::Fenced
+        ))
+    ));
+    assert_eq!(rt.store.load_staged_pass("D2", "R").unwrap(), Some(other));
 }
 
 #[tokio::test]

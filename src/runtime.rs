@@ -19,7 +19,7 @@ use crate::http_client::{
     DispatchGuardRequest, DispatchTarget, GatewayBridge, GoldbachSiteClient, ProofMeshHostClient,
     QueryStatusOutcome, SubmitOutcome, TransportError,
 };
-use crate::problem_pass::{ratio_vector, StagedProblemPass};
+use crate::problem_pass::{equal_shares, ratio_vector, StagedProblemPass};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -212,17 +212,24 @@ impl AdapterRuntime {
         })
     }
 
-    /// Poll `/api/v4/projects/{project}/deliveries`, ingest accepted root
-    /// deliveries into `Adapter` using per-work tracks and stable SQLite-assigned
-    /// event positions (idempotent & atomic across ticks), and perform
-    /// recheck both the historical delivery and the work's current revision.
-    pub async fn ingest_deliveries_tick(&mut self, now: u64) -> Result<Value, RuntimeError> {
-        let _lock =
+    /// Check ownership under the same lock used for takeover in `open`.
+    /// Keep the returned guard across all I/O, including awaits.
+    fn lock_tick(&self) -> Result<(DispatchLock, Adapter), RuntimeError> {
+        let lock =
             DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
         let fresh = Adapter::load(&self.config.db_path)?;
         if fresh.writer != self.writer {
             return Err(RuntimeError::Adapter(AdapterError::Fenced));
         }
+        Ok((lock, fresh))
+    }
+
+    /// Poll `/api/v4/projects/{project}/deliveries`, ingest accepted root
+    /// deliveries into `Adapter` using per-work tracks and stable SQLite-assigned
+    /// event positions (idempotent & atomic across ticks), and perform
+    /// recheck both the historical delivery and the work's current revision.
+    pub async fn ingest_deliveries_tick(&mut self, now: u64) -> Result<Value, RuntimeError> {
+        let (_lock, fresh) = self.lock_tick()?;
         if fresh.checkpoint_revision() != self.adapter.checkpoint_revision() {
             self.adapter = fresh;
         }
@@ -499,11 +506,7 @@ impl AdapterRuntime {
         bridge: &dyn GatewayBridge,
         now: u64,
     ) -> Result<Value, RuntimeError> {
-        let _dispatch_lock =
-            DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
-        // A second process may have waited here with a stale in-memory Adapter.
-        // Reload after acquiring the lock before any recovery or new send.
-        let mut fresh = Adapter::load(&self.config.db_path)?;
+        let (_dispatch_lock, mut fresh) = self.lock_tick()?;
         // Public adapter operations may have staged a newer local authorization
         // or recovery change since the last explicit persist. Preserve those
         // caller-owned changes while still discarding a waiting process's stale
@@ -511,9 +514,9 @@ impl AdapterRuntime {
         if self.adapter.checkpoint_revision() == fresh.checkpoint_revision() {
             self.adapter.persist(&self.writer, &self.config.db_path)?;
             fresh = Adapter::load(&self.config.db_path)?;
-        }
-        if fresh.writer != self.writer {
-            return Err(RuntimeError::Adapter(AdapterError::Fenced));
+            if fresh.writer != self.writer {
+                return Err(RuntimeError::Adapter(AdapterError::Fenced));
+            }
         }
         self.adapter = fresh;
         let ts = now.max(self.adapter.updated_at_ms);
@@ -1144,13 +1147,9 @@ impl AdapterRuntime {
         now: f64,
     ) -> Result<(), RuntimeError> {
         let balances = self.store.member_balances()?;
-        let roster = self.store.load_roster()?;
         let mut ratios = ratio_vector(&balances);
-        if ratios.is_empty() && !roster.is_empty() {
-            let equal = 1.0 / roster.len() as f64;
-            for member_id in roster.keys() {
-                ratios.insert(member_id.clone(), equal);
-            }
+        if ratios.is_empty() {
+            ratios = equal_shares(&self.store.load_roster()?);
         }
         let pass = StagedProblemPass {
             receipt_key: receipt_key.to_string(),
@@ -1164,20 +1163,11 @@ impl AdapterRuntime {
             ),
             ratio_vector: ratios,
             captured_at: now,
-            confirmed: false,
-            confirmed_points: 0.,
-            confirmed_verdict: None,
-            confirmed_awards: None,
             gap: Some(target.task_id.clone()),
             run_id,
             version,
             total_points,
-            reported: false,
-            report_attempts: 0,
-            report_stuck: false,
-            frozen_request_body: None,
-            frozen_uid_members: None,
-            row_version: 1,
+            ..Default::default()
         };
         let (desk, data_json) = CutoverStore::prepare_staged_pass_row(&pass)?;
         let desk = desk.to_string();
@@ -1221,6 +1211,8 @@ impl AdapterRuntime {
                 "sync_checkpoint": sync,
                 "roster_members": 0,
                 "staged_passes": 0,
+                "pending_roster_approvals": 0,
+                "pending_roster_batches": [],
                 "unreportable_passes": 0,
                 "ledger_events": 0,
                 "unpushed_ledger_events": 0,
@@ -1242,6 +1234,11 @@ impl AdapterRuntime {
         let sync = store.load_sync_checkpoint(Source::Host)?;
         let roster = store.load_roster()?;
         let passes = store.list_staged_passes()?;
+        let pending_roster_batches: Vec<_> = passes
+            .iter()
+            .filter(|p| p.needs_roster_approval())
+            .map(|p| json!({"desk": p.desk, "receipt_key": p.receipt_key, "captured_at": p.captured_at}))
+            .collect();
         let unreportable_passes = passes
             .iter()
             .filter(|p| !p.confirmed && !p.reported && !p.report_stuck && !p.reportable())
@@ -1264,6 +1261,8 @@ impl AdapterRuntime {
             "sync_checkpoint": sync,
             "roster_members": roster.len(),
             "staged_passes": passes.len(),
+            "pending_roster_approvals": pending_roster_batches.len(),
+            "pending_roster_batches": pending_roster_batches,
             "unreportable_passes": unreportable_passes,
             "ledger_events": events.len(),
             "unpushed_ledger_events": unpushed,
@@ -1277,8 +1276,17 @@ impl AdapterRuntime {
         Self::build_status_summary(&self.config, &self.writer, &self.adapter, &self.store)
     }
 
-    /// Resilient daemon loop with graceful `SIGINT` / `SIGTERM` shutdown.
+    /// Retry transient failures, but stop immediately on loss of ownership.
     pub async fn run_daemon(&mut self, bridge: &dyn GatewayBridge) -> Result<(), RuntimeError> {
+        fn check<T>(stage: &str, result: Result<T, RuntimeError>) -> Result<(), RuntimeError> {
+            match result {
+                Err(err @ RuntimeError::Adapter(AdapterError::Fenced)) => return Err(err),
+                Err(err) => eprintln!("{stage} tick failed (will retry): {err}"),
+                Ok(_) => {}
+            }
+            Ok(())
+        }
+
         let mut ticker =
             tokio::time::interval(Duration::from_secs(self.config.daemon_interval_secs));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1294,24 +1302,12 @@ impl AdapterRuntime {
                 _ = ticker.tick() => {
                     let s = now_secs();
                     let ms = now_ms();
-                    if let Err(err) = self.sync_tick(bridge, s).await {
-                        eprintln!("sync tick failed (will retry): {err}");
-                    }
-                    if let Err(err) = self.ingest_deliveries_tick(ms).await {
-                        eprintln!("ingest tick failed (will retry): {err}");
-                    }
-                    if let Err(err) = self.reconcile_and_dispatch_tick(bridge, ms).await {
-                        eprintln!("dispatch tick failed (will retry): {err}");
-                    }
-                    if let Err(err) = self.settle_tick(&[], s).await {
-                        eprintln!("settle tick failed (will retry): {err}");
-                    }
-                    if let Err(err) = self.congestion_tick(s).await {
-                        eprintln!("congestion tick failed (will retry): {err}");
-                    }
-                    if let Err(err) = self.breaker_tick_from_host(s).await {
-                        eprintln!("breaker tick failed (will retry): {err}");
-                    }
+                    check("sync", self.sync_tick(bridge, s).await)?;
+                    check("ingest", self.ingest_deliveries_tick(ms).await)?;
+                    check("dispatch", self.reconcile_and_dispatch_tick(bridge, ms).await)?;
+                    check("settle", self.settle_tick(&[], s).await)?;
+                    check("congestion", self.congestion_tick(s).await)?;
+                    check("breaker", self.breaker_tick_from_host(s).await)?;
                 }
             }
         }

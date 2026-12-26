@@ -18,8 +18,7 @@ impl AdapterRuntime {
         bridge: &dyn GatewayBridge,
         now: f64,
     ) -> Result<Value, RuntimeError> {
-        let _lock = super::DispatchLock::acquire(&self.config.db_path)
-            .map_err(|_| RuntimeError::DispatchLock)?;
+        let (_lock, _) = self.lock_tick()?;
         let checkpoint = self.store.load_sync_checkpoint(Source::Host)?;
         let decision = checkpoint.progress.due(
             now,

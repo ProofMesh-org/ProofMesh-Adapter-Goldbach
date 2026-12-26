@@ -63,8 +63,17 @@
 | `ingest` / `congestion` / `breaker` | 只读 `GET`（Host；题目校验时含主站 `GET`） | 写入本地 SQLite（`ingest` 持 `.dispatch-lock`） | 无 |
 | `sync` | 受控 CLI `catalogue-status` + 主站 `GET` + Host `GET`/`POST` | 更新本地 SQLite 目录缓存与同步检查点 | `POST /api/v4/projects/{project}/work` |
 | `reconcile` / `dispatch`（同一实现） | Host `GET`/`POST` + 受控 CLI `status`/`submit` + 主站 `GET` | 写入本地 SQLite（持 `.dispatch-lock`）及按模式暂存每题 checkout 文件 | Host `POST .../dispatch-guard` & `.../release` + CLI `submit` |
+| `approve-roster` | Host 名册 `GET` | 持写锁冻结指定回执的均分份额、分配请求和 UID 映射 | 无 |
 | `settle` | 主站签名 `POST` + 可选 Host 同源 `POST` | 更新本地 SQLite `staged_passes` 与 append-only `score_ledger_events` | `POST /api/internal/proofmesh/distributions` + 可选 `POST $PROOFMESH_SETTLEMENT_SINK_URL` |
 | `once` / `daemon` | 依次执行 `sync` → `ingest` → `reconcile` → `settle` → `congestion` → `breaker` | 同上 | 同上（`daemon` 按 `PROOFMESH_ADAPTER_DAEMON_INTERVAL_SECS` 循环，默认 15s） |
+
+### 空份额回执补录
+
+捕获回执时若既无正余额也无名册，`status` 的 `pending_roster_approvals` 会计入该批次。已有数据库中的空份额回执也能识别。正常结算和 `settle --recheck` 都会跳过待补记录，不消耗尝试次数。缺少运行号、版本或分值的回执要先通过 `reconcile` 恢复元数据。
+
+1. 在 `status` 的 `pending_roster_batches` 中查看研究台、回执和捕获时间，核对历史记录。确认当时应按名册均分，并核准**全部**历史成员及其 GitHub 数字 UID。若无法确认完整名单，请保留待补状态。
+2. 以合成批次为例，执行 `pm-goldbach-adapter approve-roster D1:R-demo alice:101 bob:102`。命令只用实时 Host 名册核对指定绑定及获取登录名。请求失败、绑定不符或重复时不冻结。不会纳入未指定的成员，也不会使用后来入账的余额。
+3. 返回 `state=frozen` 时，份额、分配请求和 UID 映射已一次性写入本地，尚未发送。重复授权会被拒绝。下次 `settle` 或守护进程结算时发送该请求，重启、重试和冲销均沿用冻结内容。若命令异常退出，先检查 `status` 及该批次的冻结状态。
 
 ### 已存在的 ProofMesh Host 契约（零主库直连）
 - `GET /api/v4/projects/{project}`：检查项目存在性与可见性。

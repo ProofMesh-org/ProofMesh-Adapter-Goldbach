@@ -1,6 +1,7 @@
 {
   "cli": {
     "advertised": [
+      "approve-roster",
       "breaker",
       "congestion",
       "daemon",
@@ -15,6 +16,7 @@
       "sync"
     ],
     "dispatched": [
+      "approve-roster",
       "breaker",
       "congestion",
       "daemon",

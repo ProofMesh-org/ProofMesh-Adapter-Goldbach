@@ -4,7 +4,9 @@
 //! is captured together with the frozen ratio vector at capture time. Split weights
 //! are never recomputed from a later roster.
 
-use crate::goldbach_report::Roster;
+use crate::goldbach_report::{
+    build_distribution_payload, BatchIdentity, DistributionPayload, Roster,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,12 +88,28 @@ impl Default for StagedProblemPass {
 }
 
 impl StagedProblemPass {
+    /// Derived from persisted fields so pre-existing receipts need no migration.
+    /// Any evidence of a prior send, freeze or settlement rules out backfill.
+    pub fn needs_roster_approval(&self) -> bool {
+        self.ratio_vector.is_empty()
+            && self.frozen_request_body.is_none()
+            && self.frozen_uid_members.is_none()
+            && self.report_attempts == 0
+            && !self.reported
+            && !self.report_stuck
+            && !self.confirmed
+            && self.confirmed_verdict.is_none()
+            && self.confirmed_awards.is_none()
+            && self.confirmed_points == 0.0
+    }
+
     /// True when the pass has all required distributions contract fields and is eligible
     /// for outbound reporting to `/api/internal/proofmesh/distributions`.
     pub fn reportable(&self) -> bool {
         !self.confirmed
             && !self.reported
             && !self.report_stuck
+            && (!self.ratio_vector.is_empty() || self.frozen_request_body.is_some())
             && self
                 .desk
                 .as_deref()
@@ -104,6 +122,30 @@ impl StagedProblemPass {
                 .total_points
                 .is_some_and(|pts| pts.is_finite() && pts > 0.0)
     }
+
+    pub(crate) fn distribution_payload(&self, roster: &Roster) -> Option<DistributionPayload> {
+        let identity = BatchIdentity {
+            desk: self.desk.clone()?,
+            gap: self.gap.clone()?,
+            submission_id: self.receipt_key.clone(),
+            run_id: self.run_id?,
+            version: self.version?,
+        };
+        Some(build_distribution_payload(
+            &identity,
+            self.total_points?,
+            &self.ratio_vector,
+            roster,
+        ))
+    }
+}
+
+/// Equal shares for a capture-time roster or an explicitly approved snapshot.
+pub(crate) fn equal_shares(roster: &Roster) -> BTreeMap<String, f64> {
+    roster
+        .keys()
+        .map(|member| (member.clone(), 1.0 / roster.len() as f64))
+        .collect()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
