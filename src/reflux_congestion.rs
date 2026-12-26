@@ -76,14 +76,17 @@ pub struct TaskCongestionInput {
     pub received: bool,
 }
 
+pub(crate) fn is_completed(status: &str) -> bool {
+    COMPLETED_STATUSES.contains(&status)
+}
+
 impl TaskCongestionInput {
     pub fn is_congested_condition(&self) -> bool {
         if self.task_status == "ARCHIVED" {
             return false;
         }
-        let completed = COMPLETED_STATUSES.contains(&self.task_status.as_str());
         let all_verified = self.leaves_total > 0 && self.leaves_verified == self.leaves_total;
-        if !completed {
+        if !is_completed(&self.task_status) {
             return all_verified;
         }
         self.is_goldbach_gap && !self.received
@@ -120,13 +123,12 @@ pub fn congestion_record(
     input: &TaskCongestionInput,
     stalled_seconds: f64,
 ) -> CongestionRecord {
-    let completed = COMPLETED_STATUSES.contains(&input.task_status.as_str());
     let ratio = if input.leaves_total > 0 {
         input.leaves_verified as f64 / input.leaves_total as f64
     } else {
         0.
     };
-    let (stage, recommended_action) = if completed && !input.received {
+    let (stage, recommended_action) = if is_completed(&input.task_status) && !input.received {
         (
             CongestionStage::AwaitingPushback,
             if input.pushback_started {

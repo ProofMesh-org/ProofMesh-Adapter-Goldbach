@@ -63,11 +63,72 @@ fn unconfirmed_staged_receipts(
     Ok(out)
 }
 
-fn reader(path: &Path) -> Result<Connection, AdapterError> {
+fn read_only(path: &Path) -> Result<Connection, AdapterError> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    Ok(db)
+}
+
+fn reader(path: &Path) -> Result<Connection, AdapterError> {
+    let db = read_only(path)?;
     db.execute_batch("BEGIN")?;
     Ok(db)
+}
+
+fn check_revision(db: &Connection, expected: i64) -> Result<(), AdapterError> {
+    let revision: i64 = db.query_row("SELECT revision FROM checkpoint WHERE id=1", [], |row| {
+        row.get(0)
+    })?;
+    if revision != expected {
+        return Err(AdapterError::Fenced);
+    }
+    Ok(())
+}
+
+/// Reuse the connection, never a read transaction, across Host pages.
+pub(crate) struct WorkReceiptReader(Option<(Connection, i64)>);
+
+impl WorkReceiptReader {
+    pub(crate) fn page(&mut self, ids: &WorkIds<&str>) -> Result<WorkIds<String>, AdapterError> {
+        let mut received = WorkIds::default();
+        let Some((db, revision)) = &mut self.0 else {
+            return Ok(received);
+        };
+        if ids.tracks.is_empty() {
+            // Even a page of OPEN work must notice a changed checkpoint after HTTP.
+            check_revision(db, *revision)?;
+            return Ok(received);
+        }
+        // Bind the two sets as JSON arrays to avoid a parameter limit on oversized pages.
+        let tracks = serde_json::to_string(&ids.tracks).map_err(invalid)?;
+        let deliveries = serde_json::to_string(&ids.deliveries).map_err(invalid)?;
+        let tx = db.transaction()?;
+        check_revision(&tx, *revision)?;
+        for (table, filter) in [
+            ("reconciled_receipts", ""),
+            ("submissions_archive", "status='RECONCILED' AND"),
+        ] {
+            if !table_exists(&tx, table)? {
+                continue;
+            }
+            // Only return requested keys. An old track may have many deliveries.
+            for (column, keys, hits) in [
+                ("project_id", &tracks, &mut received.tracks),
+                ("delivery_id", &deliveries, &mut received.deliveries),
+            ] {
+                let mut stmt = tx.prepare_cached(&format!(
+                    "SELECT DISTINCT {column} FROM {table} WHERE {filter}
+                     {column} IN (SELECT value FROM json_each(?1))"
+                ))?;
+                let mut rows = stmt.query([keys])?;
+                while let Some(row) = rows.next()? {
+                    hits.insert(row.get(0)?);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(received)
+    }
 }
 
 pub(super) struct Ledger(Option<Connection>);
@@ -77,13 +138,7 @@ impl Ledger {
             return Ok(Self(None));
         };
         let db = reader(&saved.path)?;
-        let revision: i64 =
-            db.query_row("SELECT revision FROM checkpoint WHERE id=1", [], |row| {
-                row.get(0)
-            })?;
-        if revision != saved.revision {
-            return Err(AdapterError::Fenced);
-        }
+        check_revision(&db, saved.revision)?;
         Ok(Self(Some(db)))
     }
     pub(super) fn receipt(&self, id: &str) -> Result<Option<SeenEvent>, AdapterError> {
@@ -103,42 +158,6 @@ impl Ledger {
             [position.to_string()],
             |row| row.get(0),
         )?)
-    }
-    pub(super) fn is_work_reconciled(
-        &self,
-        track_id: &str,
-        delivery_id: Option<&str>,
-        work_id: &str,
-    ) -> Result<bool, AdapterError> {
-        let Some(db) = &self.0 else {
-            return Ok(false);
-        };
-        if table_exists(db, "reconciled_receipts")? {
-            let found: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM reconciled_receipts
-                 WHERE project_id=?1 OR delivery_id=?2
-                    OR (?3 IS NOT NULL AND delivery_id=?3))",
-                params![track_id, work_id, delivery_id],
-                |row| row.get(0),
-            )?;
-            if found {
-                return Ok(true);
-            }
-        }
-        if table_exists(db, "submissions_archive")? {
-            let found: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM submissions_archive
-                 WHERE status='RECONCILED'
-                   AND (project_id=?1 OR delivery_id=?2
-                        OR (?3 IS NOT NULL AND delivery_id=?3)))",
-                params![track_id, work_id, delivery_id],
-                |row| row.get(0),
-            )?;
-            if found {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
     pub(super) fn submission_authorization_version(
         &self,
@@ -238,6 +257,13 @@ impl Ledger {
 }
 
 impl Adapter {
+    pub(crate) fn work_receipt_reader(&self) -> Result<WorkReceiptReader, AdapterError> {
+        Ok(WorkReceiptReader(match &self.store {
+            Some(saved) => Some((read_only(&saved.path)?, saved.revision)),
+            None => None,
+        }))
+    }
+
     pub(crate) fn checkpoint_revision(&self) -> i64 {
         self.store.as_ref().map_or(0, |saved| saved.revision)
     }
@@ -304,7 +330,9 @@ impl Adapter {
             source_sha256 TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_reconciled_receipts_project
-            ON reconciled_receipts(project_id);",
+            ON reconciled_receipts(project_id);
+        CREATE INDEX IF NOT EXISTS idx_reconciled_receipts_delivery
+            ON reconciled_receipts(delivery_id);",
         )?;
         let current: Option<(i64, Vec<u8>)> = tx
             .query_row(

@@ -408,6 +408,21 @@ impl fmt::Display for AdapterError {
 
 impl std::error::Error for AdapterError {}
 
+/// A track only matches a project ID. A work ID can also be a delivery ID.
+#[derive(Default)]
+pub(crate) struct WorkIds<T> {
+    pub(crate) tracks: BTreeSet<T>,
+    pub(crate) deliveries: BTreeSet<T>,
+}
+
+impl<T: Ord + std::borrow::Borrow<str>> WorkIds<T> {
+    pub(crate) fn matches(&self, track: &str, delivery: Option<&str>, work: &str) -> bool {
+        self.tracks.contains(track)
+            || self.deliveries.contains(work)
+            || delivery.is_some_and(|id| self.deliveries.contains(id))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Adapter {
     schema_version: u32,
@@ -523,25 +538,21 @@ impl Adapter {
         Ok(ids)
     }
 
-    /// True if the work item (by track, delivery, or work ID) has already
-    /// reached `Reconciled` in memory or in SQLite `reconciled_receipts` /
-    /// `submissions_archive`.
-    pub(crate) fn is_work_reconciled(
-        &self,
-        track_id: &str,
-        delivery_id: Option<&str>,
-        work_id: &str,
-    ) -> Result<bool, AdapterError> {
-        if self.submissions.values().any(|s| {
-            s.status == SubmissionStatus::Reconciled
-                && (s.project_id == track_id
-                    || delivery_id.is_some_and(|did| s.delivery_id == did)
-                    || s.delivery_id == work_id)
-        }) {
-            return Ok(true);
+    /// Index the current checkpoint once per scan, borrowing active submission IDs.
+    pub(crate) fn pushback_ids(&self) -> (WorkIds<&str>, WorkIds<&str>) {
+        let mut started = WorkIds::default();
+        let mut received = WorkIds::default();
+        for sub in self.submissions.values() {
+            if sub.attempts > 0 {
+                started.tracks.insert(sub.project_id.as_str());
+                started.deliveries.insert(sub.delivery_id.as_str());
+            }
+            if sub.status == SubmissionStatus::Reconciled {
+                received.tracks.insert(sub.project_id.as_str());
+                received.deliveries.insert(sub.delivery_id.as_str());
+            }
         }
-        let ledger = store::Ledger::open(self.store.as_ref())?;
-        ledger.is_work_reconciled(track_id, delivery_id, work_id)
+        (started, received)
     }
 
     /// Resolve the original `authorization_version` for `key` across both
