@@ -37,6 +37,35 @@ fn matches_target(db: &Connection, config: &RuntimeConfig) -> Result<bool, Store
 }
 
 impl CutoverStore {
+    /// A matching desk and task alone cannot distinguish successive submissions.
+    /// Require the pre-existing owner and the original staged task on replay.
+    pub(crate) fn owns_staged_pass(
+        tx: &rusqlite::Transaction<'_>,
+        desk: &str,
+        receipt: &str,
+        target: &crate::http_client::DispatchTarget,
+    ) -> rusqlite::Result<bool> {
+        tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM staged_passes s JOIN reconciled_receipts r
+                  ON s.desk=r.desk AND s.receipt_key=r.receipt_id
+                WHERE s.desk=?1 AND s.receipt_key=?2 AND s.task_id=?3
+                  AND r.submission_key=?4 AND r.delivery_id=?5
+                  AND r.merge_version=?6 AND r.source_sha256=?7
+            )",
+            params![
+                desk,
+                receipt,
+                target.task_id,
+                target.submission_key,
+                target.delivery_id,
+                target.merge_version,
+                target.source_sha256
+            ],
+            |row| row.get(0),
+        )
+    }
+
     pub(crate) fn bind_settlement_target(
         &self,
         config: &RuntimeConfig,
@@ -49,7 +78,8 @@ impl CutoverStore {
             id INTEGER PRIMARY KEY CHECK(id=1), origin TEXT NOT NULL, project_id TEXT NOT NULL
         );",
         )?;
-        if !matches_target(&tx, config)? {
+        let bound = matches_target(&tx, config)?;
+        if !bound {
             let history: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM score_ledger_events) OR EXISTS(SELECT 1 FROM staged_passes)",
                 [], |r| r.get(0),
@@ -64,7 +94,10 @@ impl CutoverStore {
                 params![config.host_origin(), config.project_id],
             )?;
         }
-        crate::adapter::migrate_receipts(&tx, Some(&config.project_id))?;
+        // Explicit binding can also repair a previously bound legacy store.
+        let backfill = (!bound || legacy).then_some(config.project_id.as_str());
+        crate::adapter::migrate_receipts(&tx, backfill)
+            .map_err(|err| StoreError::Decode(format!("receipt migration failed: {err}")))?;
         tx.commit()?;
         Ok(())
     }

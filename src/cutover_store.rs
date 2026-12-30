@@ -535,8 +535,8 @@ impl CutoverStore {
         now: f64,
     ) -> Result<bool, rusqlite::Error> {
         let inserted = tx.execute(
-            "INSERT OR IGNORE INTO staged_passes(desk, receipt_key, task_id, data_json, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO staged_passes(desk, receipt_key, task_id, data_json, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(desk, receipt_key) DO NOTHING",
             params![desk, receipt_key, task_id, data_json, now],
         )?;
         Ok(inserted == 1)

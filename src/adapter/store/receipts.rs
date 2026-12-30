@@ -14,7 +14,7 @@ fn has_desk(db: &Connection, table: &str) -> rusqlite::Result<bool> {
 pub(crate) fn migrate_receipts(
     tx: &Transaction<'_>,
     project: Option<&str>,
-) -> rusqlite::Result<()> {
+) -> Result<(), AdapterError> {
     let old_receipts =
         table_exists(tx, "reconciled_receipts")? && !has_desk(tx, "reconciled_receipts")?;
     let old_archive =
@@ -62,9 +62,17 @@ pub(crate) fn migrate_receipts(
         )?;
     }
 
-    // Never infer a past desk from today's configuration or catalogue. Only
-    // a unique staged receipt with the same work track can resolve ownership.
-    if let Some(project) = project.filter(|_| old_receipts || old_archive) {
+    if let Some(project) = project {
+        // The earliest SQLite checkpoints predate both owner tables. Seed
+        // their reconciled submissions before resolving desks, in the same
+        // transaction as the binding. Leave unresolved IDs globally reserved.
+        if table_exists(tx, "checkpoint")? {
+            let (_, checkpoint) = Adapter::read_checkpoint(tx)?;
+            save_owners(tx, &checkpoint)?;
+        }
+
+        // Only a unique staged receipt with the same work track can resolve
+        // ownership. Neither the current catalogue nor the default desk can.
         let mut stmt = tx.prepare(
             "SELECT receipt_key, desk, task_id FROM staged_passes
              GROUP BY receipt_key HAVING count(*)=1",
@@ -75,13 +83,11 @@ pub(crate) fn migrate_receipts(
             let desk: String = row.get(1)?;
             let task: String = row.get(2)?;
             let track = crate::runtime::work_track_id(project, &task);
-            if old_receipts {
-                tx.execute(
-                    "UPDATE reconciled_receipts SET desk=?1
-                    WHERE desk='' AND receipt_id=?2 AND project_id=?3",
-                    params![desk, receipt, track],
-                )?;
-            }
+            tx.execute(
+                "UPDATE reconciled_receipts SET desk=?1
+                 WHERE desk='' AND receipt_id=?2 AND project_id=?3",
+                params![desk, receipt, track],
+            )?;
             if old_archive {
                 tx.execute(
                     "UPDATE submissions_archive SET desk=?1

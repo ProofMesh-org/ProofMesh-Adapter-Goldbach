@@ -256,7 +256,7 @@ impl Adapter {
         extra_writes: F,
     ) -> Result<(), AdapterError>
     where
-        F: FnOnce(&rusqlite::Transaction<'_>) -> Result<(), rusqlite::Error>,
+        F: FnOnce(&rusqlite::Transaction<'_>) -> Result<(), AdapterError>,
     {
         self.ensure_writer(actor)?;
         let expected = if let Some(saved) = &self.store {
@@ -327,8 +327,10 @@ impl Adapter {
                 ])?;
             }
         }
-        receipts::save_owners(&tx, self)?;
+        // A duplicate staged pass must be checked against ownership that
+        // predates this receipt. Never let a new owner prove its own claim.
         extra_writes(&tx)?;
+        receipts::save_owners(&tx, self)?;
         let unconfirmed_receipts = unconfirmed_staged_receipts(&tx)?;
 
         // The CLI can still serialize a standalone replay including its pending events.
@@ -434,25 +436,30 @@ impl Adapter {
         Ok(())
     }
 
+    fn read_checkpoint(db: &Connection) -> Result<(i64, Self), AdapterError> {
+        let (revision, data): (i64, Vec<u8>) = db.query_row(
+            "SELECT revision,data FROM checkpoint WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if revision < 1 {
+            return Err(invalid("invalid checkpoint revision"));
+        }
+        if data.len() > MAX_CHECKPOINT_BYTES {
+            return Err(invalid("checkpoint exceeds size limit"));
+        }
+        let mut state: Self = serde_json::from_slice(&data).map_err(invalid)?;
+        receipts::restore_desks(db, &mut state)?;
+        Ok((revision, state))
+    }
+
     pub fn load(path: &Path) -> Result<Self, AdapterError> {
         let mut file = std::fs::File::open(path).map_err(invalid)?;
         let mut header = [0; 16];
         file.read_exact(&mut header).map_err(invalid)?;
         let state: Self = if &header == b"SQLite format 3\0" {
             let db = reader(path)?;
-            let (revision, data): (i64, Vec<u8>) = db.query_row(
-                "SELECT revision,data FROM checkpoint WHERE id=1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if revision < 1 {
-                return Err(invalid("invalid checkpoint revision"));
-            }
-            if data.len() > MAX_CHECKPOINT_BYTES {
-                return Err(invalid("checkpoint exceeds size limit"));
-            }
-            let mut state: Self = serde_json::from_slice(&data).map_err(invalid)?;
-            receipts::restore_desks(&db, &mut state)?;
+            let (revision, mut state) = Self::read_checkpoint(&db)?;
             state.store = Some(Checkpoint {
                 path: std::fs::canonicalize(path).map_err(invalid)?,
                 revision,

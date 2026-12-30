@@ -489,7 +489,8 @@ impl AdapterRuntime {
         // event positions with `EventIdConflict`.
         self.adapter
             .persist_with(&self.writer, &self.config.db_path, |tx| {
-                CutoverStore::record_event_positions_in_tx(tx, &newly_assigned)
+                CutoverStore::record_event_positions_in_tx(tx, &newly_assigned)?;
+                Ok(())
             })?;
         Ok(json!({
             "ingested": ingested,
@@ -1157,15 +1158,20 @@ impl AdapterRuntime {
         let desk = desk.to_string();
         self.adapter
             .persist_with(&self.writer, &self.config.db_path, |tx| {
-                CutoverStore::insert_staged_pass_row(
+                let inserted = CutoverStore::insert_staged_pass_row(
                     tx,
                     &desk,
                     &pass.receipt_key,
                     &pass.task_id,
                     &data_json,
                     now,
-                )
-                .map(|_| ())
+                )?;
+                if !inserted
+                    && !CutoverStore::owns_staged_pass(tx, &desk, &pass.receipt_key, target)?
+                {
+                    return Err(AdapterError::ReceiptConflict(target.submission_key.clone()));
+                }
+                Ok(())
             })?;
         Ok(())
     }
