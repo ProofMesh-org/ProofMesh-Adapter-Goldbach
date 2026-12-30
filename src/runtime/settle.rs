@@ -13,6 +13,30 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl AdapterRuntime {
+    /// One-time, local-only upgrade. Require independent confirmation of both
+    /// values and never allow an existing binding to be replaced.
+    pub fn bind_legacy_settlements(
+        config: &crate::config::RuntimeConfig,
+        origin: &str,
+        project: &str,
+    ) -> Result<(), RuntimeError> {
+        config.validate()?;
+        if origin != config.host_origin()
+            || project != config.project_id
+            || !config.db_path.is_file()
+        {
+            return Err(StoreError::Query(
+                "expected existing database and exact configured Host origin and project".into(),
+            )
+            .into());
+        }
+        let _lock =
+            DispatchLock::acquire(&config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
+        crate::cutover_store::CutoverStore::open(&config.db_path)?
+            .bind_settlement_target(config, true)?;
+        Ok(())
+    }
+
     /// Fetch the project's linked-GitHub member roster from ProofMesh Host
     /// `GET /api/v4/projects/{project}/roster` and persist it into local SQLite
     /// `cluster_roster` when non-empty. Never wipes an existing local roster on
@@ -342,12 +366,9 @@ impl AdapterRuntime {
                     self.store.mark_ledger_event_pushed(&event.event_id, now)?;
                     pushed += 1;
                 }
-                Err(TransportError::HttpStatus {
-                    status: status @ (400 | 409 | 422),
-                    ..
-                }) => {
+                Err(err) if err.rejects_single_event() => {
                     eprintln!(
-                        "goldbach-adapter settlement sink rejected event {} with HTTP {status}",
+                        "goldbach-adapter settlement sink rejected event {}: {err}",
                         event.event_id
                     );
                     push_errors += 1;

@@ -169,12 +169,12 @@ async fn congestion_preserves_matches_timers_and_actions_across_fresh_checkpoint
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
         "INSERT INTO reconciled_receipts VALUES
-          ('r1','s1','goldbach:L-tracked','unrelated',1,'digest'),
-          ('r2','s2','other','d-saved',1,'digest'),
-          ('r3','s3','goldbach:L-open','d-open',1,'digest');
+          ('D1','r1','s1','goldbach:L-tracked','unrelated',1,'digest'),
+          ('D1','r2','s2','other','d-saved',1,'digest'),
+          ('D1','r3','s3','goldbach:L-open','d-open',1,'digest');
          INSERT INTO submissions_archive VALUES
-          ('s4','other','L-archived',1,'RECONCILED',NULL,'digest',X'00',1),
-          ('s5','goldbach:L-failed','d-failed',1,'FAILED_TERMINAL',NULL,'digest',X'00',1);",
+          ('s4','other','L-archived',1,'RECONCILED',NULL,'digest',X'00',1,'D1'),
+          ('s5','goldbach:L-failed','d-failed',1,'FAILED_TERMINAL',NULL,'digest',X'00',1,'D1');",
     )
     .unwrap();
     let first = rt.congestion_tick(100.).await.unwrap();

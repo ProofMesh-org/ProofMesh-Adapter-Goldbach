@@ -139,6 +139,10 @@ pub(crate) fn is_v4_project_path(url: &Url) -> bool {
 }
 
 impl RuntimeConfig {
+    pub(crate) fn host_origin(&self) -> String {
+        self.proofmesh_base_url.origin().ascii_serialization()
+    }
+
     pub(crate) fn validate_settlement_target(&self) -> Result<(), ConfigError> {
         if let Some(token) = &self.settlement_token {
             if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {

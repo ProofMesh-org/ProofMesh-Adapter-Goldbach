@@ -27,6 +27,15 @@ fn require_cli_bridge(config: &RuntimeConfig) -> Result<GoldbachCliBridge, Strin
 
 fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
     let config = RuntimeConfig::from_env().map_err(|e| e.to_string())?;
+    if command == "settle" && extra_args.first().is_some_and(|s| s == "--bind-legacy") {
+        let [_, origin, project] = extra_args else {
+            return Err("expected settle --bind-legacy <origin> <project>".into());
+        };
+        AdapterRuntime::bind_legacy_settlements(&config, origin, project)
+            .map_err(|e| e.to_string())?;
+        println!("{}", serde_json::json!({"state": "bound"}));
+        return Ok(());
+    }
     if command == "status" {
         let summary = AdapterRuntime::status_readonly(&config).map_err(|e| e.to_string())?;
         println!(
@@ -270,7 +279,7 @@ fn main() -> ExitCode {
         },
         Some("--help" | "-h") => {
             println!(
-                "Usage: pm-goldbach-adapter [preview|replay|status|sync|ingest|dispatch|reconcile|approve-roster desk:receipt member_id:uid...|settle [--recheck desk:receipt]|congestion|breaker|once|daemon]"
+                "Usage: pm-goldbach-adapter [preview|replay|status|sync|ingest|dispatch|reconcile|approve-roster desk:receipt member_id:uid...|settle [--recheck desk:receipt|--bind-legacy origin project]|congestion|breaker|once|daemon]"
             );
             ExitCode::SUCCESS
         }

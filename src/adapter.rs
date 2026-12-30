@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 mod facts;
 mod store;
+pub(crate) use store::migrate_receipts;
 
 const STATE_SCHEMA: u32 = 1;
 
@@ -158,6 +159,9 @@ impl SubmissionStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfficialReceipt {
+    /// Empty only for offline replay or legacy records with no unambiguous desk.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub desk: String,
     pub receipt_id: String,
     pub source_sha256: String,
     pub observed_at_ms: u64,
@@ -527,14 +531,25 @@ impl Adapter {
         project_id: &str,
         exclude_key: &str,
     ) -> Result<BTreeSet<String>, AdapterError> {
+        self.prior_receipts_on_desk(project_id, exclude_key, "")
+    }
+
+    pub(crate) fn prior_receipts_on_desk(
+        &self,
+        project_id: &str,
+        exclude_key: &str,
+        desk: &str,
+    ) -> Result<BTreeSet<String>, AdapterError> {
         let mut ids: BTreeSet<String> = self
             .submissions
             .values()
             .filter(|s| s.project_id == project_id && s.key != exclude_key)
-            .filter_map(|s| s.official_receipt.as_ref().map(|r| r.receipt_id.clone()))
+            .filter_map(|s| s.official_receipt.as_ref())
+            .filter(|r| r.matches_desk(desk))
+            .map(|r| r.receipt_id.clone())
             .collect();
         let ledger = store::Ledger::open(self.store.as_ref())?;
-        ids.extend(ledger.receipt_ids_for_project(project_id, exclude_key)?);
+        ids.extend(ledger.receipt_ids_for_project(project_id, exclude_key, desk)?);
         Ok(ids)
     }
 

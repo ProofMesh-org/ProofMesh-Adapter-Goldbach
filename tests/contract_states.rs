@@ -736,6 +736,7 @@ fn adapter_with_status(status: SubmissionStatus) -> (Adapter, Writer, String, St
             false,
             None,
             Some(OfficialReceipt {
+                desk: String::new(),
                 receipt_id: "R-same".into(),
                 source_sha256: source_sha256.clone(),
                 observed_at_ms: 5,

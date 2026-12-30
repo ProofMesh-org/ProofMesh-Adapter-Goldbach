@@ -166,6 +166,7 @@ impl AdapterRuntime {
             DispatchLock::acquire(&config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
         let writer = Writer::new(config.writer_id.clone(), config.writer_epoch)?;
         let store = CutoverStore::open(&config.db_path)?;
+        store.bind_settlement_target(&config, false)?;
         let adapter = match Adapter::load(&config.db_path) {
             Ok(mut loaded) => {
                 if loaded.writer != writer {
@@ -219,6 +220,7 @@ impl AdapterRuntime {
         if fresh.writer != self.writer {
             return Err(RuntimeError::Adapter(AdapterError::Fenced));
         }
+        self.store.verify_settlement_target(&self.config)?;
         Ok((lock, fresh))
     }
 
@@ -673,25 +675,14 @@ impl AdapterRuntime {
                         continue;
                     }
                     let prior = self.adapter.clone();
-                    let committed = (|| -> Result<(), RuntimeError> {
-                        self.adapter.record_fact_with_production_jitter(
-                            &self.writer,
-                            GatewayFact::Receipt {
-                                key: key.clone(),
-                                receipt_id: receipt_id.clone(),
-                                source_sha256,
-                            },
-                            ts,
-                        )?;
-                        self.persist_reconciled_with_staged_pass(
-                            &target,
-                            &receipt_id,
-                            run_id,
-                            version,
-                            total_points,
-                            ts as f64 / 1000.0,
-                        )
-                    })();
+                    let committed = self.persist_reconciled_with_staged_pass(
+                        &target,
+                        (receipt_id, source_sha256),
+                        run_id,
+                        version,
+                        total_points,
+                        ts,
+                    );
                     if let Err(error) = committed {
                         self.adapter = prior;
                         return Err(error);
@@ -924,27 +915,15 @@ impl AdapterRuntime {
                     total_points,
                 } => {
                     let prior = self.adapter.clone();
-                    let committed = (|| -> Result<(), RuntimeError> {
-                        self.adapter.record_fact_with_production_jitter(
-                            &self.writer,
-                            GatewayFact::Receipt {
-                                key: key.clone(),
-                                receipt_id: receipt_id.clone(),
-                                source_sha256,
-                            },
-                            ts,
-                        )?;
-                        self.persist_reconciled_with_staged_pass(
-                            &target,
-                            &receipt_id,
-                            run_id,
-                            version.or_else(|| {
-                                (target.merge_version > 0).then_some(target.merge_version)
-                            }),
-                            total_points,
-                            ts as f64 / 1000.0,
-                        )
-                    })();
+                    let committed = self.persist_reconciled_with_staged_pass(
+                        &target,
+                        (receipt_id, source_sha256),
+                        run_id,
+                        version
+                            .or_else(|| (target.merge_version > 0).then_some(target.merge_version)),
+                        total_points,
+                        ts,
+                    );
                     if let Err(error) = committed {
                         self.adapter = prior;
                         return Err(error);
@@ -1031,9 +1010,9 @@ impl AdapterRuntime {
             let expected_desk = pass.desk.as_deref().unwrap_or(&self.config.desk);
             let Some(sub) = self.adapter.submissions.values().find(|s| {
                 s.status == SubmissionStatus::Reconciled
-                    && s.official_receipt
-                        .as_ref()
-                        .is_some_and(|r| r.receipt_id == pass.receipt_key)
+                    && s.official_receipt.as_ref().is_some_and(|r| {
+                        r.desk == expected_desk && r.receipt_id == pass.receipt_key
+                    })
                     && (self.config.desk == expected_desk
                         || self.config.problems().contains(&expected_desk))
                     && s.project_id == work_track_id(&self.config.project_id, &pass.task_id)
@@ -1046,6 +1025,9 @@ impl AdapterRuntime {
             else {
                 continue;
             };
+            if target.target.desk_or(&self.config.desk) != expected_desk {
+                continue;
+            }
             if let QueryStatusOutcome::Found {
                 receipt_id,
                 source_sha256,
@@ -1138,27 +1120,31 @@ impl AdapterRuntime {
     fn persist_reconciled_with_staged_pass(
         &mut self,
         target: &DispatchTarget,
-        receipt_key: &str,
+        (receipt_key, source_sha256): (String, String),
         run_id: Option<u64>,
         version: Option<u64>,
         total_points: Option<f64>,
-        now: f64,
+        ts: u64,
     ) -> Result<(), RuntimeError> {
+        let desk = target.desk_or(&self.config.desk);
+        self.adapter.record_desk_receipt(
+            &self.writer,
+            desk,
+            target.submission_key.clone(),
+            receipt_key.to_owned(),
+            source_sha256,
+            ts,
+        )?;
+        let now = ts as f64 / 1000.0;
         let balances = self.store.member_balances()?;
         let mut ratios = ratio_vector(&balances);
         if ratios.is_empty() {
             ratios = equal_shares(&self.store.load_roster()?);
         }
         let pass = StagedProblemPass {
-            receipt_key: receipt_key.to_string(),
+            receipt_key,
             task_id: target.task_id.clone(),
-            desk: Some(
-                target
-                    .binding
-                    .as_ref()
-                    .map(|(d, _)| d.clone())
-                    .unwrap_or_else(|| self.config.desk.clone()),
-            ),
+            desk: Some(desk.to_owned()),
             ratio_vector: ratios,
             captured_at: now,
             gap: Some(target.task_id.clone()),

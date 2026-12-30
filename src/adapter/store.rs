@@ -1,6 +1,8 @@
 //! One SQLite transaction publishes the intent snapshot, cursor and event index.
 //! Only events since the previous checkpoint live in the in-memory replay buffer.
+mod receipts;
 use super::*;
+pub(crate) use receipts::migrate_receipts;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -41,23 +43,27 @@ fn table_exists(db: &Connection, name: &str) -> Result<bool, rusqlite::Error> {
 
 fn unconfirmed_staged_receipts(
     tx: &rusqlite::Transaction<'_>,
-) -> Result<BTreeSet<String>, AdapterError> {
-    let mut out = BTreeSet::new();
+) -> Result<BTreeMap<String, BTreeSet<String>>, AdapterError> {
+    let mut out = BTreeMap::<String, BTreeSet<String>>::new();
     if !table_exists(tx, "staged_passes")? {
         return Ok(out);
     }
-    let mut stmt = tx.prepare("SELECT receipt_key, data_json FROM staged_passes")?;
+    let mut stmt = tx.prepare("SELECT receipt_key, data_json, desk FROM staged_passes")?;
     let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
     })?;
     for row in rows {
-        let (receipt_key, data_json) = row?;
+        let (receipt_key, data_json, desk) = row?;
         let confirmed = serde_json::from_str::<serde_json::Value>(&data_json)
             .ok()
             .and_then(|v| v.get("confirmed").and_then(serde_json::Value::as_bool))
             .unwrap_or(false);
         if !confirmed {
-            out.insert(receipt_key);
+            out.entry(receipt_key).or_default().insert(desk);
         }
     }
     Ok(out)
@@ -177,66 +183,33 @@ impl Ledger {
         let sub: Submission = serde_json::from_slice(&bytes).map_err(invalid)?;
         Ok(Some(sub.authorization_version))
     }
-    pub(super) fn receipt_id_owner(
+    pub(super) fn receipt_conflicts(
         &self,
-        receipt_id: &str,
-    ) -> Result<Option<String>, AdapterError> {
-        let Some(db) = &self.0 else {
-            return Ok(None);
-        };
-        if table_exists(db, "reconciled_receipts")? {
-            let owner: Option<String> = db
-                .query_row(
-                    "SELECT submission_key FROM reconciled_receipts WHERE receipt_id=?1",
-                    [receipt_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if owner.is_some() {
-                return Ok(owner);
-            }
-        }
-        if table_exists(db, "submissions_archive")? {
-            let owner: Option<String> = db
-                .query_row(
-                    "SELECT key FROM submissions_archive WHERE official_receipt_id=?1",
-                    [receipt_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            return Ok(owner);
-        }
-        Ok(None)
+        desk: &str,
+        id: &str,
+        key: &str,
+    ) -> Result<bool, AdapterError> {
+        let Some(db) = &self.0 else { return Ok(false) };
+        Ok(receipts::conflicts(db, desk, id, key)?)
     }
     pub(super) fn receipt_ids_for_project(
         &self,
         project_id: &str,
         exclude_key: &str,
+        desk: &str,
     ) -> Result<BTreeSet<String>, AdapterError> {
         let mut ids = BTreeSet::new();
-        let Some(db) = &self.0 else {
-            return Ok(ids);
-        };
-        if table_exists(db, "reconciled_receipts")? {
-            let mut stmt = db.prepare(
-                "SELECT receipt_id FROM reconciled_receipts
-                 WHERE project_id=?1 AND submission_key!=?2",
-            )?;
-            let rows = stmt.query_map(params![project_id, exclude_key], |row| {
-                row.get::<_, String>(0)
-            })?;
-            for row in rows {
-                ids.insert(row?);
+        let Some(db) = &self.0 else { return Ok(ids) };
+        let scope = receipts::desk_filter(desk);
+        for (table, receipt, owner) in receipts::SOURCES {
+            if !table_exists(db, table)? {
+                continue;
             }
-        }
-        if table_exists(db, "submissions_archive")? {
-            let mut stmt = db.prepare(
-                "SELECT official_receipt_id FROM submissions_archive
-                 WHERE project_id=?1 AND key!=?2 AND official_receipt_id IS NOT NULL",
-            )?;
-            let rows = stmt.query_map(params![project_id, exclude_key], |row| {
-                row.get::<_, String>(0)
-            })?;
+            let mut stmt = db.prepare(&format!(
+                "SELECT {receipt} FROM {table} WHERE project_id=?1 AND {owner}!=?2 AND {receipt} IS NOT NULL{scope}"
+            ))?;
+            let args = [project_id, exclude_key, desk];
+            let rows = stmt.query_map(args, |row| row.get::<_, String>(0))?;
             for row in rows {
                 ids.insert(row?);
             }
@@ -315,25 +288,15 @@ impl Adapter {
             official_receipt_id TEXT,
             source_sha256 TEXT NOT NULL,
             data BLOB NOT NULL,
-            archived_at_ms INTEGER NOT NULL
+            archived_at_ms INTEGER NOT NULL,
+            desk TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_submissions_archive_delivery
             ON submissions_archive(delivery_id, status);
         CREATE INDEX IF NOT EXISTS idx_submissions_archive_project
-            ON submissions_archive(project_id);
-        CREATE TABLE IF NOT EXISTS reconciled_receipts (
-            receipt_id TEXT PRIMARY KEY,
-            submission_key TEXT NOT NULL,
-            project_id TEXT NOT NULL,
-            delivery_id TEXT NOT NULL,
-            merge_version INTEGER NOT NULL,
-            source_sha256 TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_reconciled_receipts_project
-            ON reconciled_receipts(project_id);
-        CREATE INDEX IF NOT EXISTS idx_reconciled_receipts_delivery
-            ON reconciled_receipts(delivery_id);",
+            ON submissions_archive(project_id);",
         )?;
+        migrate_receipts(&tx, None)?;
         let current: Option<(i64, Vec<u8>)> = tx
             .query_row(
                 "SELECT revision, data FROM checkpoint WHERE id=1",
@@ -364,38 +327,7 @@ impl Adapter {
                 ])?;
             }
         }
-        for sub in self.submissions.values() {
-            if sub.status == SubmissionStatus::Reconciled {
-                if let Some(receipt) = &sub.official_receipt {
-                    let existing_owner: Option<String> = tx
-                        .query_row(
-                            "SELECT submission_key FROM reconciled_receipts WHERE receipt_id=?1",
-                            [&receipt.receipt_id],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if let Some(owner) = existing_owner {
-                        if owner != sub.key {
-                            return Err(AdapterError::ReceiptConflict(sub.key.clone()));
-                        }
-                    } else {
-                        tx.execute(
-                            "INSERT INTO reconciled_receipts
-                                (receipt_id, submission_key, project_id, delivery_id, merge_version, source_sha256)
-                             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![
-                                receipt.receipt_id,
-                                sub.key,
-                                sub.project_id,
-                                sub.delivery_id,
-                                i64::try_from(sub.merge_version).unwrap_or(i64::MAX),
-                                sub.source_sha256,
-                            ],
-                        )?;
-                    }
-                }
-            }
-        }
+        receipts::save_owners(&tx, self)?;
         extra_writes(&tx)?;
         let unconfirmed_receipts = unconfirmed_staged_receipts(&tx)?;
 
@@ -412,9 +344,11 @@ impl Adapter {
                 .filter(|s| {
                     s.status.terminal()
                         && s.dispatch_guard_id.is_none()
-                        && s.official_receipt
-                            .as_ref()
-                            .is_none_or(|r| !unconfirmed_receipts.contains(&r.receipt_id))
+                        && s.official_receipt.as_ref().is_none_or(|r| {
+                            !unconfirmed_receipts
+                                .get(&r.receipt_id)
+                                .is_some_and(|desks| r.desk.is_empty() || desks.contains(&r.desk))
+                        })
                 })
                 .map(|s| (s.updated_at_ms, s.key.clone()))
                 .collect();
@@ -456,8 +390,8 @@ impl Adapter {
                 let mut archive_stmt = tx.prepare(
                     "INSERT OR REPLACE INTO submissions_archive
                         (key, project_id, delivery_id, merge_version, status,
-                         official_receipt_id, source_sha256, data, archived_at_ms)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                         official_receipt_id, source_sha256, data, archived_at_ms, desk)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )?;
                 let archived_at = i64::try_from(self.updated_at_ms).unwrap_or(i64::MAX);
                 for (_, sub) in &staged_archive {
@@ -476,6 +410,7 @@ impl Adapter {
                         sub.source_sha256,
                         sub_bytes,
                         archived_at,
+                        sub.official_receipt.as_ref().map_or("", |r| &r.desk),
                     ])?;
                 }
             }
@@ -517,6 +452,7 @@ impl Adapter {
                 return Err(invalid("checkpoint exceeds size limit"));
             }
             let mut state: Self = serde_json::from_slice(&data).map_err(invalid)?;
+            receipts::restore_desks(&db, &mut state)?;
             state.store = Some(Checkpoint {
                 path: std::fs::canonicalize(path).map_err(invalid)?,
                 revision,

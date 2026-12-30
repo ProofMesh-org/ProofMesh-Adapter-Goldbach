@@ -38,6 +38,12 @@ fn meets_verification_policy(work: &Value, detail: &Value) -> bool {
             && work["verification_status"] == "verified")
 }
 
+impl DispatchTarget {
+    pub(super) fn desk_or<'a>(&'a self, default: &'a str) -> &'a str {
+        self.binding.as_ref().map_or(default, |(desk, _)| desk)
+    }
+}
+
 impl AdapterRuntime {
     /// Only for failures known to precede the gateway submit. Preserve the
     /// Acquiring checkpoint until the Host confirms release, so a crash or
@@ -133,9 +139,6 @@ impl AdapterRuntime {
         {
             return Ok(None);
         }
-        let previous_receipt_ids = self
-            .adapter
-            .prior_receipt_ids_for_track(&sub.project_id, &sub.key)?;
         let detail = match self
             .host
             .get_delivery(&self.config.project_id, &sub.delivery_id)
@@ -238,6 +241,10 @@ impl AdapterRuntime {
             };
             binding = Some((entry.problem.clone(), account));
         }
+        let desk = binding.as_ref().map_or(&self.config.desk, |(desk, _)| desk);
+        let previous_receipt_ids =
+            self.adapter
+                .prior_receipts_on_desk(&sub.project_id, &sub.key, desk)?;
         Ok(Some(CheckedTarget {
             generation,
             target: DispatchTarget {

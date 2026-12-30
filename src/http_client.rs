@@ -53,6 +53,7 @@ pub enum TransportError {
     #[error("http status {status}")]
     HttpStatus {
         status: u16,
+        code: Option<String>,
         retry_after_ms: Option<u64>,
     },
     #[error("response exceeded byte limit ({limit} bytes)")]
@@ -233,6 +234,7 @@ impl ProofMeshHostClient {
                 header_retry_after_secs(&response, now).map(|s| (s * 1000.0).round() as u64);
             return Err(TransportError::HttpStatus {
                 status: status.as_u16(),
+                code: settlement::host_error_code(response).await,
                 retry_after_ms,
             });
         }
@@ -463,6 +465,7 @@ impl GoldbachSiteClient {
                 header_retry_after_secs(&response, now).map(|s| (s * 1000.0).round() as u64);
             return Err(TransportError::HttpStatus {
                 status: status.as_u16(),
+                code: None,
                 retry_after_ms,
             });
         }
@@ -514,6 +517,7 @@ impl GoldbachSiteClient {
                 header_retry_after_secs(&response, now).map(|s| (s * 1000.0).round() as u64);
             return Err(TransportError::HttpStatus {
                 status: status.as_u16(),
+                code: None,
                 retry_after_ms,
             });
         }

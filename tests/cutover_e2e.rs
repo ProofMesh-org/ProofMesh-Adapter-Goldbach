@@ -86,7 +86,7 @@ struct MockHostState {
     settlement_token: Option<&'static str>,
     settlement_reply: Option<(StatusCode, Value)>,
     settlement_attempts: usize,
-    settlement_reject_keys: HashMap<String, StatusCode>,
+    settlement_reject_keys: HashMap<String, (StatusCode, Value)>,
     saw_bad_auth: bool,
 }
 
@@ -600,9 +600,15 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                         guard.fail_settlement_pushes -= 1;
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
+                    if ["idempotency_key", "subject"]
+                        .iter()
+                        .any(|field| body[field].as_str().is_none_or(|s| s.len() > 256))
+                    {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
                     if let Some(key) = body["idempotency_key"].as_str() {
-                        if let Some(&status) = guard.settlement_reject_keys.get(key) {
-                            return status.into_response();
+                        if let Some((status, error)) = guard.settlement_reject_keys.get(key) {
+                            return (*status, Json(error.clone())).into_response();
                         }
                     }
                     let prior = guard
@@ -3156,21 +3162,19 @@ async fn stale_guard_from_other_project_or_host_is_never_released_or_reused() {
     other_host_config.project_id = "different-project".into();
     for mut changed in [other_project, other_host_config] {
         changed.settlement_sink_url = None;
-        let mut recovered = AdapterRuntime::open(changed).unwrap();
-        let summary = recovered
-            .reconcile_and_dispatch_tick(&bridge, 3)
-            .await
-            .unwrap();
-        assert_eq!(summary["sent"], 0);
+        // A foreign destination is now rejected before any dispatch recovery.
+        assert!(matches!(
+            AdapterRuntime::open(changed),
+            Err(RuntimeError::Store(StoreError::Conflict(_)))
+        ));
         assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
         assert_eq!(original.lock().unwrap().active_guards.len(), 1);
         assert_eq!(original.lock().unwrap().guard_releases, 0);
-        assert!(recovered
-            .adapter
+        assert!(Adapter::load(&config.db_path)
+            .unwrap()
             .submissions
             .values()
             .any(|sub| sub.dispatch_guard_id.is_some()));
-        drop(recovered);
     }
 }
 
@@ -4639,6 +4643,18 @@ async fn roster_auto_sync_from_host_drives_settlement_and_preserves_cache_on_err
     assert_eq!(host_state.lock().unwrap().settlement_events.len(), 2);
 }
 
+#[path = "regression/settlement_reliability.rs"]
+mod settlement_reliability;
+
+fn seed_bound_events(
+    db: &std::path::Path,
+    url: &str,
+) -> pm_goldbach_adapter::cutover_store::CutoverStore {
+    let cfg = test_config(db.to_owned(), url, "http://127.0.0.1:1");
+    AdapterRuntime::open(cfg).unwrap();
+    seed_pending_events(db)
+}
+
 fn seed_pending_events(
     db_path: &std::path::Path,
 ) -> pm_goldbach_adapter::cutover_store::CutoverStore {
@@ -4681,7 +4697,7 @@ async fn settlement_requires_exact_host_ack_before_marking_pushed_even_across_re
     let (url, _h) = spawn_router(mock_host_router(host.clone())).await;
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("ack.sqlite3");
-    let store = seed_pending_events(&db);
+    let store = seed_bound_events(&db, &url);
     let first = &store.unpushed_ledger_events().unwrap()[0];
     let mut cfg = test_config(db, &url, "http://127.0.0.1:1");
     cfg.report_secret = None;
@@ -4729,7 +4745,7 @@ async fn separate_credential_only_for_roster_and_settlements_never_falls_back_on
     let (url, _h) = spawn_router(mock_host_router(host.clone())).await;
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("auth.sqlite3");
-    let store = seed_pending_events(&db);
+    let store = seed_bound_events(&db, &url);
     let mut cfg = test_config(db, &url, "http://127.0.0.1:1");
     cfg.settlement_token = Some("settle-only".into());
     let mut rt = AdapterRuntime::open(cfg).unwrap();
@@ -4761,10 +4777,11 @@ async fn settle_cli_reads_dedicated_token_and_rejects_blank_without_contacting_h
     let (url, _h) = spawn_router(mock_host_router(state.clone())).await;
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("cli.sqlite3");
-    let store = seed_pending_events(&db);
+    let store = seed_bound_events(&db, &url);
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pm-goldbach-adapter"));
     cmd.env_clear()
         .env("PROOFMESH_BASE_URL", &url)
+        .env("PROOFMESH_WRITER_ID", "adapter-1")
         .env("PROOFMESH_PROJECT_ID", "goldbach")
         .env("PROOFMESH_TOKEN", HOST_TOKEN)
         .env(
@@ -4809,7 +4826,7 @@ async fn parked_settle_tick_drains_unpushed_ledger_to_host_settlements() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("parked-drain.sqlite3");
 
-    let store = seed_pending_events(&db_path);
+    let store = seed_bound_events(&db_path, &host_url);
 
     // Open runtime in parked mode (`report_secret: None, report_signer_uid: None`)
     // with `settlement_sink_url` pointing to Host `POST /api/v4/projects/goldbach/settlements`.
@@ -4906,11 +4923,10 @@ async fn settlement_sink_409_skips_dependent_reversal_without_hol_blocking_unrel
     .unwrap();
 
     // Reject E1 with HTTP 409 Conflict; R1 must be skipped (dependent), E2 must succeed!
-    host_state
-        .lock()
-        .unwrap()
-        .settlement_reject_keys
-        .insert("D1:R-conflict:settle:alice".into(), StatusCode::CONFLICT);
+    host_state.lock().unwrap().settlement_reject_keys.insert(
+        "D1:R-conflict:settle:alice".into(),
+        (StatusCode::CONFLICT, Value::Null),
+    );
 
     let out = rt.settle_tick(&[], 100.0).await.unwrap();
     assert_eq!(out["host_events_pushed"], 1);

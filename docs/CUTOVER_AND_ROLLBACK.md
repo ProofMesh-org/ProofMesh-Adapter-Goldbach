@@ -101,7 +101,7 @@
 - **`sync` 路径**：主站 HTTP 429 或 CLI stderr 429 提示会按 `Retry-After`（截断至 `[1, 3600]` 秒，默认 60s）写入 `sync_checkpoints` 并返回 `deferred`，到期后再试；单题详情读取的非 429 错误计入 `fetch_errors` 并继续扫描其余题目，而 Host `get_project`/`list_work`/`create_work` 或目录读取非 429 失败直接返回本轮错误。
 - **优先同步**每轮最多读取 32 条详情，按研究台轮流取题。检查点的 `priority_cursor` 保存各台上次尝试的题号和最近一次处理的研究台。全量刷新保留游标，重启后从下一条在列题号继续，到末尾后回到开头。旧检查点没有游标时从头开始。遇到 429 时保留此前的进度，限流的题目留待重试。其他读取失败的题目在轮转一周后重试。
 - **`reconcile` / `dispatch` 路径**：未知结果（网络超时、CLI 非零退出、输出解析异常、在 `Sending` 阶段崩溃）绝不自动重试，必须先经 `status --json` 对账；仅收到权威 `NotFound` 或明确 `ConfirmedAbsent` 时才允许按状态机退避重试。
-- `settle` 向研究台上报时，429 会设置 `rate_limited` 并结束本轮上报，不消耗尝试次数。其他通信错误累计到 `MAX_REPORT_ATTEMPTS = 10` 后标记为 `report_stuck`。向 Host 投递的失败另计入 `host_push_errors`。400、409、422 会跳过该事件及本轮依赖它的冲销，其他事件可继续。其余错误和不匹配的回执会暂停本轮投递。下轮使用原幂等键补推。
+- `settle` 向研究台上报时，429 会设置 `rate_limited` 并结束本轮上报，不消耗尝试次数。其他通信错误累计到 `MAX_REPORT_ATTEMPTS = 10` 后标记为 `report_stuck`。向 Host 投递的失败另计入 `host_push_errors`。400、409、422 以及带有 `{"error":"settlement_member_not_in_project"}` 的 403 会保留该事件待核对，跳过本轮依赖它的冲销，继续投递独立事件。401、其他 403、其余错误和不匹配的回执会暂停本轮投递。下轮使用原幂等键补推。
 - **`daemon` 路径**：单个子 tick 返回错误仅记 stderr 日志并在下一个周期继续调度，不在原地重试，也不导致进程退出。
 
 ### Host 项目名册与积分回流
@@ -110,9 +110,22 @@
 
 1. 上线前核对 Host、项目、专用 SQLite 文件及写入者代次。确认负责人可以操作派发保护，核对名册中的成员绑定。名册读取失败时可能使用已有缓存，不能只凭缓存数量判断鉴权成功。
 2. 将 `PROOFMESH_SETTLEMENT_SINK_URL` 设为 Host 同源的 `/api/v4/projects/{project}/settlements` 完整地址。需要分离身份时由密钥管理注入 `PROOFMESH_SETTLEMENT_TOKEN`。既有同源自定义接收端可继续使用原单凭据模式和原应答格式。自建 v4 接收端须先升级为 [Host 回执格式](https://github.com/ProofMesh-org/ProofMesh/blob/5644156e8738169135319bbaf0f9a7892386457a/rust/crates/pm-data/src/repo/projects/settlement.rs#L128-L176)。
-3. v4 回流只在 HTTP 200 且 `event_id`、`idempotency_key` 与原事件匹配、`deduplicated` 为布尔值时写入 `host_pushed_at`。首次写入和相同事件重放均可确认。单独的 `{"ok":true}` 或 HTTP 202 会保留待推事件。观察 `host_push_errors`、`host_events_pushed` 与 `status` 的 `unpushed_ledger_events`。签名配置缺失时仍可补推本地已有流水。
+3. v4 回流只在 HTTP 200 且 `event_id`、`idempotency_key` 与实际发出的值匹配、`deduplicated` 为布尔值时写入 `host_pushed_at`。首次写入和相同事件重放均可确认。单独的 `{"ok":true}` 或 HTTP 202 会保留待推事件。观察 `host_push_errors`、`host_events_pushed` 与 `status` 的 `unpushed_ledger_events`。签名配置缺失时仍可补推本地已有流水。
 4. 如需暂停回流，先停止写入进程并同时移除两项结算配置，保留原 SQLite 和幂等键。恢复前按原项目核对待推事件。已有 `host_pushed_at` 的历史记录需人工核对，升级不会自动重发。
 
+### 升级已有结算库
+
+首次启动时，适配器将 Host 源（协议、主机、端口）和项目 ID 写入 SQLite 的 `settlement_target`，即使未配置回流地址也会绑定。来源或项目不符时写入进程拒绝启动。请恢复原配置，或给新项目使用独立数据库。更换令牌不影响绑定。
+
+旧库只要存在 `staged_passes` 或 `score_ledger_events` 记录，就需要显式确认归属。停服并备份数据库，按历史部署记录核实原 Host 和项目，再设置对应的 `PROOFMESH_BASE_URL`、`PROOFMESH_PROJECT_ID` 和 `PROOFMESH_ADAPTER_DB_PATH`。以原 Host 为 `https://host.example`、项目为 `goldbach` 为例，执行以下命令。
+
+```sh
+pm-goldbach-adapter settle --bind-legacy https://host.example goldbach
+```
+
+参数须与配置匹配，源地址使用规范形式，不带末尾斜线。该命令仅写本地绑定并迁移回执，不发请求，也不能改绑。确认 `status` 后再运行 `settle`。归属不明或混有多个来源时，先人工核对，禁止直接绑定。回滚前须保留升级前备份，旧版不识别按题桌分区的回执表。
+
+回执按 `(desk, receipt_id)` 去重。迁移只在旧回执唯一对应一个已暂存批次且工单标识匹配时补全题桌，其余旧 ID 保持跨桌保留。SQLite 仍保存完整代次键和主题。向 Host 投递时，`idempotency_key` 和 `subject` 各自超过 256 字节才会编码为 `sha256:` 加原字段完整 UTF-8 字节的 SHA-256 小写十六进制摘要。人工对账也须使用相同的线上值。
 
 ---
 
