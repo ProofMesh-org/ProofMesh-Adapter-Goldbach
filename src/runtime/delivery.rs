@@ -59,8 +59,8 @@ impl AdapterRuntime {
             before.updated_at_ms = ts;
             let current = self.adapter.submissions.get_mut(&before.key).unwrap();
             if current.dispatch_guard_id.is_some() {
-                // Sending was recorded before calling the bridge. Its explicit
-                // local failure is the proof that no submit actually started.
+                // Lock preparation failed during Acquiring or the bridge
+                // confirmed that no submit started after recording Sending.
                 current.dispatch_guard_phase = Some(DispatchGuardPhase::Acquiring);
                 current.last_error = before.last_error.clone();
                 self.adapter.persist(&self.writer, &self.config.db_path)?;
@@ -221,16 +221,19 @@ impl AdapterRuntime {
             generation = Some((epoch, manifest.to_owned()));
 
             let problems = self.config.problems();
+            let cached = self.store.dispatch_problem(task_id)?;
+            if cached
+                .as_ref()
+                .is_some_and(|(problem, _)| !problems.contains(&problem.as_str()))
+            {
+                return Ok(None);
+            }
             binding = if problems == ["goldbach"] {
                 None
             } else {
-                let cache = self.store.load_catalogue_cache()?;
-                let Some(entry) = cache.get(task_id) else {
+                let Some((problem, true)) = cached else {
                     return Ok(None);
                 };
-                if !entry.listed || !problems.contains(&entry.problem.as_str()) {
-                    return Ok(None);
-                }
                 let Some(account) = self
                     .config
                     .goldbach_account
@@ -240,14 +243,23 @@ impl AdapterRuntime {
                 else {
                     return Ok(None);
                 };
-                Some((entry.problem.clone(), account.to_owned()))
+                Some((problem, account.to_owned()))
             };
             // Sync writes the CLI problem slug, which can differ from the
             // settlement desk alias in a single-desk deployment.
             let problem = binding
                 .as_ref()
                 .map_or("goldbach", |(desk, _)| desk.as_str());
-            if work["spec"].get("problem").is_some_and(|p| p != problem) {
+            // A retry cannot move to another problem, even when the Host
+            // omits it or the catalogue and checkout have since changed.
+            let same_problem = match &sub.dispatch_binding {
+                Some(DispatchBinding::Lease(saved)) => saved == problem,
+                Some(DispatchBinding::Single(saved)) => {
+                    problem == "goldbach" && saved == &self.config.desk
+                }
+                None => sub.dispatch_account.is_none(),
+            };
+            if !same_problem || work["spec"].get("problem").is_some_and(|p| p != problem) {
                 return Ok(None);
             }
         } else {

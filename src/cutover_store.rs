@@ -150,6 +150,22 @@ impl CutoverStore {
         Ok(db)
     }
 
+    /// Read only the dispatch identity for one work item on each Host recheck.
+    pub(crate) fn dispatch_problem(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(String, bool)>, StoreError> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .connect()?
+            .query_row(
+                "SELECT problem, listed FROM catalogue_cache WHERE task_id=?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     fn init_schema(&self) -> Result<(), StoreError> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

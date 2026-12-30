@@ -92,17 +92,23 @@ fn checkout_lease(checkout: &Path) -> Option<Value> {
 }
 
 pub(super) fn matches_lease(dir: &Path, target: &DispatchTarget) -> bool {
-    let Some((problem, account)) = &target.binding else {
-        return true;
+    let Some(lease) = checkout_lease(dir) else {
+        // Single-desk checkouts may have no lease. An unreadable or invalid
+        // lease is not proof that the checkout belongs to Goldbach.
+        return target.binding.is_none()
+            && dir
+                .join(".git/goldbach-lease.json")
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     };
-    if account.trim().is_empty() {
+    if lease["gap"]["id"] != target.task_id {
         return false;
     }
-    let Some(lease) = checkout_lease(dir) else {
-        return false;
+    let Some((problem, account)) = &target.binding else {
+        return lease["problem"] == "goldbach";
     };
     lease["problem"] == *problem
-        && lease["gap"]["id"] == target.task_id
+        && !account.trim().is_empty()
         && lease["handle"]
             .as_str()
             .is_some_and(|v| !v.trim().is_empty() && v.eq_ignore_ascii_case(account.trim()))

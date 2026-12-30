@@ -103,7 +103,9 @@ impl AdapterRuntime {
             // Bind the durable attempt to the same Host generation / task state.
             // No gateway call has begun, so a failed check is safe to roll back.
             let checked = self.build_dispatch_target(&key, TargetUse::Submit).await;
-            if !matches!(&checked, Ok(Some(current)) if current == &candidate) {
+            if !matches!(&checked, Ok(Some(current)) if current == &candidate)
+                || bridge.check_checkout(&target).is_err()
+            {
                 self.adapter.submissions.insert(key, before);
                 self.adapter.persist(&self.writer, &self.config.db_path)?;
                 checked?;
@@ -153,6 +155,18 @@ impl AdapterRuntime {
                 progress.deferred += 1;
                 continue;
             }
+            // Lock preparation cannot launch a worker. Stay in Acquiring so
+            // even a lost release response restores the unsent attempt budget.
+            let lock = match self.prepare_sender(&key) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    eprintln!("goldbach-adapter could not prepare submit lock for {key}: {err}");
+                    self.rollback_unsent_dispatch(before, Some("submit_lock_failed"), ts)
+                        .await?;
+                    progress.deferred += 1;
+                    continue;
+                }
+            };
             // Only mark the attempt as Sending after every final Host check has
             // passed, immediately before the irreversible gateway call. Until
             // this checkpoint, recovery must treat the attempt as Acquiring so
@@ -165,7 +179,11 @@ impl AdapterRuntime {
                     .dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Sending);
                 self.adapter.persist(&self.writer, &self.config.db_path)?;
             }
-            match self.submit_guarded(bridge, &target).await? {
+            let mut outcome = bridge.submit_with_lock(&target, lock).await;
+            if self.sender_active(&key)? {
+                outcome = SubmitOutcome::OutcomeUnknown;
+            }
+            match outcome {
                 SubmitOutcome::LocalPreconditionFailed { reason } => {
                     self.rollback_unsent_dispatch(before, Some(reason), ts)
                         .await?;

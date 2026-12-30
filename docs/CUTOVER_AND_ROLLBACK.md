@@ -167,8 +167,8 @@ SQLite 仍保存完整代次键和主题。向 Host 投递时，`idempotency_key
 - 将 `Dispatching`、唯一 UUIDv4 `guard_id` 与阶段 `Acquiring`（含原状态/尝试次数/退避时刻）先写入 SQLite，再复核目标并调用 Host 的 `POST /api/v4/projects/{project}/work/{work}/dispatch-guard`。请求绑定 delivery、work version、lease epoch、manifest version、`work.kind`、bench 与正文 SHA-256。只有 Host 返回相同 `guard_id` 且 `active: true`，且获取后的二次 Host 复核仍完全匹配时，才持久化阶段 `Sending` 并允许调用 Gateway；Host 必须在创建 guard 的同一原子操作中核验当前工单/交付/研究台仍启用且所有绑定字段相同。若在进入 `Sending` 前获取失败、二次复核失配或进程崩溃，恢复时仅幂等调用 `/dispatch-guard/release` 并回滚至原状态与尝试预算，不消耗尝试次数。
 - guard 覆盖整个 Gateway 调用。已知发送结果先持久化到 adapter SQLite，再调用 `/dispatch-guard/release`。释放请求须按 `guard_id` 幂等；Host 对已释放 guard 保留 tombstone，避免重放或乱序释放重新激活。
 - 一旦进入 `Sending` 后发生 `OutcomeUnknown`、进程崩溃或查询不可用，必须保留 guard 并转为/保持 `UNCERTAIN_AWAITING_QUERY`，不得仅凭超时释放或再次提交。恢复后按原提交身份查询 Gateway：`Found` 或权威 `NotFound` 的结果先落盘，再重试释放；查询仍不可用时继续保留 guard。若 release 失败，adapter 保留持久 guard ID，下轮只重试 release，不能重复 submit。
-- Unix 上，`submit` 子进程继承本次 guard 对应的文件锁（`<canonical_db>.submit-<guard_id 的 SHA-256>`）。即使 adapter 被杀，恢复进程也会等待该锁释放，随后重新查询。请保留锁文件，确保 CLI 包装脚本向实际发送进程传递继承的文件描述符。
-- 获取 guard 前，adapter 将研究台、绑定模式和账号写入 SQLite。恢复时按原绑定核对 checkout 租约。若旧版在途记录缺少可确认的研究台，保留 guard 并暂停该条对账。升级前请尽量先完成旧版在途对账。
+- Unix 上，`submit` 子进程继承数据库同目录下的文件锁（`.pm-send-<数据库规范路径与 guard_id 的短摘要>.lock`）。即使 adapter 被杀，恢复进程也会等待该锁释放，随后重新查询。请保留锁文件，确保 CLI 包装脚本向实际发送进程传递继承的文件描述符。
+- 获取 guard 前，adapter 将研究台、绑定模式和账号写入 SQLite。恢复时按原绑定核对 checkout 租约。重试前会核对原研究台、目录和 checkout 租约，发现已停用的研究台时暂停派发。若旧版在途记录缺少可确认的研究台，保留 guard 并暂停该条对账。升级前请尽量先完成旧版在途对账。
 - 遇到 `ReceiptConflict` 时保留该条 guard，只查询、不重发。核对原始回执归属后再对账。其余工单和元数据补录继续执行，本轮结束时返回冲突错误。
 - 同一 adapter DB 的 dispatch/reconcile tick 由旁路 SQLite `BEGIN IMMEDIATE` 独占锁串行化；竞争实例快速失败。获得锁后重新读取 Adapter 状态，防止等待中的旧实例覆盖或恢复另一实例的在途 guard。锁随进程崩溃由 SQLite 释放。
 - 部署依赖 Host 提供并启用上述 acquire/release 端点、原子绑定校验、项目 owner 授权以及幂等 release/tombstone 语义。Host 未部署该协议、端点拒绝或响应格式不匹配时，adapter fail closed，不会调用 Gateway；不要切换流量。

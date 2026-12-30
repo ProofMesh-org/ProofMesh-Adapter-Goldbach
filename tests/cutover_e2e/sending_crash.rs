@@ -398,3 +398,87 @@ fi
         .unwrap()
         .is_some());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn submit_lock_creation_failure_rolls_back_before_sending_even_if_release_is_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("x".repeat(200));
+    let host = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-lock",
+            "del-lock",
+            1,
+            EVEN_CONTENT,
+        )],
+        fail_guard_release: true,
+        ..Default::default()
+    }));
+    // Reserve the first guard's lock path before returning the Host response.
+    // This forces create_new to fail without relying on Unix permission bits.
+    let router = mock_host_router(host.clone()).layer(axum::middleware::map_response({
+        let host = host.clone();
+        let db = db.clone();
+        move |response: Response| {
+            let state = host.lock().unwrap();
+            if state.guard_acquires == 1 {
+                if let Some(guard) = state.active_guards.keys().next() {
+                    let db = db.canonicalize().unwrap();
+                    let digest = Sha256::new()
+                        .chain_update(db.as_os_str().as_encoded_bytes())
+                        .chain_update([0])
+                        .chain_update(guard)
+                        .finalize();
+                    let id = format!("{digest:x}");
+                    std::fs::write(
+                        db.with_file_name(format!(".pm-send-{}.lock", &id[..40])),
+                        "",
+                    )
+                    .unwrap();
+                }
+            }
+            async move { response }
+        }
+    }));
+    let (url, _stop) = spawn_router(router).await;
+    let cfg = test_config(db, &url, "http://127.0.0.1:1");
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    rt.ingest_deliveries_tick(1).await.unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::Accepted {
+            receipt_id: "after-lock".into(),
+            source_sha256: content_digest(EVEN_CONTENT),
+            run_id: Some(1),
+            version: Some(1),
+            total_points: Some(5.),
+        },
+        QueryStatusOutcome::NotFound,
+    );
+    let tick = rt.reconcile_and_dispatch_tick(&bridge, 2).await.unwrap();
+    assert_eq!(tick["deferred"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    drop(rt);
+
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let sub = rt.adapter.submissions.values().next().unwrap();
+    assert_eq!(
+        sub.dispatch_guard_phase,
+        Some(DispatchGuardPhase::Acquiring)
+    );
+    assert_eq!(sub.last_error.as_deref(), Some("submit_lock_failed"));
+    host.lock().unwrap().fail_guard_release = false;
+    rt.reconcile_and_dispatch_tick(&bridge, 3).await.unwrap();
+    let sub = rt.adapter.submissions.values().next().unwrap();
+    assert_eq!(sub.status, SubmissionStatus::Pending);
+    assert_eq!(sub.attempts, 0);
+    assert!(sub.dispatch_guard_id.is_none());
+    assert!(host.lock().unwrap().active_guards.is_empty());
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        rt.reconcile_and_dispatch_tick(&bridge, 4).await.unwrap()["sent"],
+        1
+    );
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 0);
+}
