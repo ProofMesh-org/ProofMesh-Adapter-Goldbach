@@ -3,14 +3,17 @@
 //!
 //! Ported faithfully from `ProofMesh` `pm-data::goldbach_report`.
 
+mod payload;
+mod response;
 pub mod settlement;
+mod signing;
 
+pub use payload::build_distribution_payload;
+pub use response::parse_report_response;
 pub use settlement::apply_report_result;
+pub use signing::{hmac_sha256_hex, sign_headers};
 
-use crate::cutover_store::StoreError;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const DISTRIBUTIONS_PATH: &str = "/api/internal/proofmesh/distributions";
@@ -18,7 +21,6 @@ pub const DISTRIBUTIONS_PATH: &str = "/api/internal/proofmesh/distributions";
 pub const UNIT_SCALE: f64 = 1_000_000.;
 /// Version tag of the distributions request/response contract (A1).
 pub const REPORT_CONTRACT_VERSION: u32 = 1;
-const HMAC_BLOCK: usize = 64;
 
 /// One member row of a `/api/internal/proofmesh/distributions` payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,129 +59,6 @@ pub struct BatchIdentity {
     pub version: u64,
 }
 
-/// Build the distributions payload from a frozen share vector.
-///
-/// Invalid or non-positive totals yield an empty member list; zero shares are
-/// dropped; positive shares round to whole units with a floor of 1, then the
-/// largest weights are trimmed in bulk so `sum(weight) <= total` (conservation).
-pub fn build_distribution_payload(
-    identity: &BatchIdentity,
-    total_points: f64,
-    shares: &BTreeMap<String, f64>,
-    roster: &Roster,
-) -> DistributionPayload {
-    let mut members: Vec<DistributionMember> = Vec::new();
-    let mut total: u64 = 0;
-    if total_points.is_finite() && total_points > 0. {
-        let scaled = (total_points * UNIT_SCALE).round();
-        if scaled.is_finite() && scaled >= 0. && scaled <= i64::MAX as f64 {
-            let total_units = scaled as u64;
-            let mut candidates: Vec<DistributionMember> = Vec::new();
-            let mut shares_valid = true;
-            for (member_id, share) in shares {
-                if !share.is_finite() || *share < 0. || *share > 1.0 {
-                    shares_valid = false;
-                    break;
-                }
-                if *share == 0. {
-                    continue;
-                }
-                let Some((uid, login)) = roster.get(member_id) else {
-                    continue;
-                };
-                let exact = *share * total_units as f64;
-                if !exact.is_finite() || exact < 0. {
-                    shares_valid = false;
-                    break;
-                }
-                let units = (exact.round() as u64).max(1);
-                candidates.push(DistributionMember {
-                    uid: *uid,
-                    login: login.clone(),
-                    weight: units,
-                });
-            }
-            let mut kept = shares_valid;
-            if kept {
-                let weight_sum: u128 = candidates.iter().map(|m| m.weight as u128).sum();
-                let total_u = total_units as u128;
-                if weight_sum > total_u {
-                    let mut excess = weight_sum - total_u;
-                    let mut order: Vec<usize> = (0..candidates.len()).collect();
-                    order.sort_by(|a, b| candidates[*b].weight.cmp(&candidates[*a].weight));
-                    for idx in order {
-                        if excess == 0 {
-                            break;
-                        }
-                        let take = ((candidates[idx].weight - 1) as u128).min(excess);
-                        candidates[idx].weight -= take as u64;
-                        excess -= take;
-                    }
-                    if excess > 0 {
-                        kept = false;
-                    }
-                }
-            }
-            if kept {
-                candidates.sort_by_key(|member| member.uid);
-                if !candidates.is_empty() {
-                    total = total_units;
-                    members = candidates;
-                }
-            }
-        }
-    }
-    DistributionPayload {
-        contract_version: REPORT_CONTRACT_VERSION,
-        desk: identity.desk.clone(),
-        gap: identity.gap.clone(),
-        submission_id: identity.submission_id.clone(),
-        run_id: identity.run_id,
-        version: identity.version,
-        total,
-        members,
-    }
-}
-
-/// HMAC-SHA256 over `message`, hex-encoded (RFC 4231 verified).
-pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
-    let mut key_bytes: Vec<u8> = if key.len() > HMAC_BLOCK {
-        Sha256::digest(key).to_vec()
-    } else {
-        key.to_vec()
-    };
-    key_bytes.resize(HMAC_BLOCK, 0);
-    let inner_key: Vec<u8> = key_bytes.iter().map(|byte| byte ^ 0x36).collect();
-    let outer_key: Vec<u8> = key_bytes.iter().map(|byte| byte ^ 0x5c).collect();
-    let mut inner = Sha256::new();
-    inner.update(&inner_key);
-    inner.update(message);
-    let inner_hash = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(&outer_key);
-    outer.update(inner_hash);
-    outer
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// `X-PM-Time` and `X-PM-Signature` header values for `method\npath\ntime\nbody`.
-pub fn sign_headers(
-    secret: &[u8],
-    method: &str,
-    path: &str,
-    unix_time: u64,
-    body: &str,
-) -> (String, String) {
-    let message = format!("{method}\n{path}\n{unix_time}\n{body}");
-    (
-        unix_time.to_string(),
-        hmac_sha256_hex(secret, message.as_bytes()),
-    )
-}
-
 /// The main site's verdict for one distributions batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReportOutcome {
@@ -194,51 +73,6 @@ pub enum ReportOutcome {
 pub enum ApplyOutcome {
     Applied,
     NotApplied,
-}
-
-/// Parse a distributions response body. Missing/unknown/non-integer fields are errors.
-pub fn parse_report_response(body: &Value) -> Result<ReportOutcome, StoreError> {
-    let status = body
-        .get("status")
-        .and_then(Value::as_str)
-        .ok_or_else(|| StoreError::Decode("missing report status".into()))?;
-    match status {
-        "pending" => Ok(ReportOutcome::Pending),
-        "no_credit" => {
-            if let Some(awards) = body.get("awards") {
-                match awards {
-                    Value::Array(items) if items.is_empty() => {}
-                    _ => {
-                        return Err(StoreError::Decode(
-                            "no_credit response carries awards".into(),
-                        ))
-                    }
-                }
-            }
-            Ok(ReportOutcome::NoCredit)
-        }
-        "posted" => {
-            let awards = body
-                .get("awards")
-                .and_then(Value::as_array)
-                .ok_or_else(|| StoreError::Decode("posted without awards".into()))?;
-            let mut parsed = Vec::with_capacity(awards.len());
-            for award in awards {
-                let uid = award
-                    .get("uid")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| StoreError::Decode("award without uid".into()))?;
-                let points = award
-                    .get("points")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| StoreError::Decode("award without integer points".into()))?;
-                parsed.push((uid, points));
-            }
-            Ok(ReportOutcome::Posted { awards: parsed })
-        }
-        "reversed" => Ok(ReportOutcome::Reversed),
-        other => Err(StoreError::Decode(format!("unknown report status {other}"))),
-    }
 }
 
 #[cfg(test)]

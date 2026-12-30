@@ -1,8 +1,11 @@
-use super::ledger::{append_settle_event, reverse_report_batch};
-use super::next_settle_key;
+mod awards;
+mod replay;
+
+use super::ledger::reverse_report_batch;
 use crate::cutover_store::{CutoverStore, StoreError};
 use crate::goldbach_report::{ApplyOutcome, ReportOutcome, Roster};
 use crate::problem_pass::StagedProblemPass;
+use awards::PostedAwards;
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,9 +97,7 @@ pub fn apply_report_result(
     }
 
     let already_confirmed = item.confirmed;
-    let previously_confirmed_points = item.confirmed_points;
     let previously_verdict = item.confirmed_verdict.clone();
-    let previously_awards = item.confirmed_awards.clone();
     let subject = format!("{desk}:{submission_id}");
     let settle_key = |member: &str| format!("{desk}:{submission_id}:settle:{member}");
     let mut awarded_points = 0f64;
@@ -131,93 +132,18 @@ pub fn apply_report_result(
     }
 
     if let ReportOutcome::Posted { awards } = outcome {
-        let mut seen = BTreeSet::new();
-        for (uid, units) in awards {
-            if !seen.insert(*uid) {
-                return Err(StoreError::Decode("duplicate award uid".into()));
-            }
-            awarded_points += *units as f64;
-        }
-        let expected: BTreeMap<u64, String> = match &sent_uids {
-            Some(uids) if !uids.is_empty() => uids
-                .iter()
-                .map(|uid| {
-                    let member = uid_to_member.get(uid).cloned().ok_or_else(|| {
-                        StoreError::Conflict(format!(
-                            "frozen report UID {uid} has no stable member mapping"
-                        ))
-                    })?;
-                    Ok((*uid, member))
-                })
-                .collect::<Result<BTreeMap<_, _>, StoreError>>()?,
-            _ => roster
-                .iter()
-                .filter(|(member, _)| frozen_members.contains(*member))
-                .map(|(member, (uid, _))| (*uid, member.clone()))
-                .collect(),
-        };
+        let posted = PostedAwards::new(
+            awards,
+            sent_uids.as_ref(),
+            &uid_to_member,
+            roster,
+            &frozen_members,
+        )?;
+        awarded_points = posted.awarded_points;
         let resettle_after_reversal =
             already_confirmed && matches!(previously_verdict.as_deref(), Some("reversed"));
         if already_confirmed && !resettle_after_reversal {
-            if matches!(previously_verdict.as_deref(), Some("no_credit")) {
-                return Err(StoreError::Conflict(
-                    "a no_credit batch cannot be replayed as posted".into(),
-                ));
-            }
-            if (awarded_points - previously_confirmed_points).abs() > 1e-9 {
-                return Err(StoreError::Conflict(
-                    "confirmed report batch replayed with different awards".into(),
-                ));
-            }
-            if let Some(stored) = &previously_awards {
-                let stored_map: BTreeMap<u64, f64> = stored.iter().cloned().collect();
-                let incoming: BTreeMap<u64, f64> = awards
-                    .iter()
-                    .map(|(uid, units)| (*uid, *units as f64))
-                    .collect();
-                if stored_map.len() != incoming.len() || stored_map != incoming {
-                    return Err(StoreError::Conflict(
-                        "confirmed report batch replayed with different per-member awards".into(),
-                    ));
-                }
-            } else {
-                let stored_uids: BTreeSet<u64> = expected.keys().copied().collect();
-                if !seen.is_subset(&stored_uids) || seen.len() != stored_uids.len() {
-                    return Err(StoreError::Conflict(
-                        "confirmed report batch replayed with a different member set".into(),
-                    ));
-                }
-                for (uid, units) in awards {
-                    let Some(member_id) = expected.get(uid) else {
-                        return Err(StoreError::Conflict(
-                            "confirmed batch is missing a recorded member award".into(),
-                        ));
-                    };
-                    let key = settle_key(member_id);
-                    let stored: Option<(String, String, f64)> = tx
-                        .query_row(
-                            "SELECT source, subject, points FROM score_ledger_events
-                             WHERE idempotency_key=?1",
-                            [&key],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )
-                        .optional()?;
-                    let Some((source, stored_subject, stored_points)) = stored else {
-                        return Err(StoreError::Conflict(
-                            "confirmed batch is missing a recorded member award".into(),
-                        ));
-                    };
-                    if source != "problem_pass"
-                        || stored_subject != subject
-                        || (stored_points - *units as f64).abs() > 1e-9
-                    {
-                        return Err(StoreError::Conflict(
-                            "confirmed report batch replayed with different per-member awards"
-                                .into(),
-                        ));
-                    }
-                }
-            }
+            replay::validate_posted(&tx, &item, &posted, &subject, settle_key)?;
             if !item.reported || item.report_stuck {
                 item.reported = true;
                 item.report_stuck = false;
@@ -233,77 +159,16 @@ pub fn apply_report_result(
             reverse_report_batch(&tx, desk, submission_id, now)?;
         }
 
-        let required_uids: BTreeSet<u64> = if resettle_after_reversal {
-            match &previously_awards {
-                Some(stored) if !stored.is_empty() => stored.iter().map(|(uid, _)| *uid).collect(),
-                _ => expected.keys().copied().collect(),
-            }
-        } else {
-            expected.keys().copied().collect()
-        };
-        for (uid, _) in awards {
-            if !required_uids.contains(uid) {
-                return Err(StoreError::Query(
-                    "distribution response names a UID that was not requested".into(),
-                ));
-            }
-        }
-        if seen.len() != required_uids.len() {
-            return Err(StoreError::Query(
-                "distribution response omits a requested member UID".into(),
-            ));
-        }
-        for (uid, units) in awards {
-            let Some(member_id) = expected.get(uid) else {
-                return Err(StoreError::Query(
-                    "distribution response names a UID that was not requested".into(),
-                ));
-            };
-            let points = *units as f64;
-            if !points.is_finite() || points < 0. {
-                return Err(StoreError::Query("invalid report award".into()));
-            }
-            let base_key = settle_key(member_id);
-            let key = if resettle_after_reversal {
-                next_settle_key(&tx, &base_key)?
-            } else {
-                base_key
-            };
-            append_settle_event(&tx, &key, member_id, &subject, points, now)?;
-        }
+        posted.record(
+            &tx,
+            &item,
+            resettle_after_reversal,
+            &subject,
+            settle_key,
+            now,
+        )?;
     } else if matches!(outcome, ReportOutcome::NoCredit) && already_confirmed {
-        if matches!(previously_verdict.as_deref(), Some("posted")) {
-            return Err(StoreError::Conflict(
-                "a posted batch cannot be replayed as no_credit".into(),
-            ));
-        }
-        if previously_confirmed_points.abs() > 1e-9 {
-            return Err(StoreError::Conflict(
-                "a credited batch cannot be replayed as no_credit".into(),
-            ));
-        }
-        if let Some(stored) = &previously_awards {
-            if !stored.is_empty() {
-                return Err(StoreError::Conflict(
-                    "a batch with recorded awards cannot be replayed as no_credit".into(),
-                ));
-            }
-        }
-        for member_id in &frozen_members {
-            let key = settle_key(member_id);
-            let exists: Option<i32> = tx
-                .query_row(
-                    "SELECT 1 FROM score_ledger_events WHERE idempotency_key=?1",
-                    [&key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_some() {
-                return Err(StoreError::Conflict(
-                    "a batch with recorded awards cannot be replayed as no_credit".into(),
-                ));
-            }
-        }
+        replay::validate_no_credit(&tx, &item, &frozen_members, settle_key)?;
         if !item.reported || item.report_stuck {
             item.reported = true;
             item.report_stuck = false;
