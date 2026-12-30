@@ -107,7 +107,15 @@ impl AdapterRuntime {
             let (manifest, registry, active_rows) = match bridge.read_catalogue(problem).await {
                 Ok(data) => data,
                 Err(TransportError::RateLimited { retry_after_secs }) => {
-                    return self.defer_sync(&checkpoint, now + retry_after_secs, &[], None);
+                    let until = now + retry_after_secs;
+                    // A catalogue read can also exhaust the window before a new
+                    // scan starts. Give any monitoring due at expiry a turn.
+                    let progress = &mut checkpoint.progress;
+                    progress.priority_cursor.retry_pending = progress.full_cursor.is_none()
+                        && progress.full_sync_runs > 0
+                        && until - progress.last_priority_sync_at
+                            >= self.config.priority_sync_interval_secs;
+                    return self.defer_sync(&checkpoint, until, &[], None);
                 }
                 Err(err) => return Err(RuntimeError::Transport(err)),
             };
@@ -179,7 +187,23 @@ impl AdapterRuntime {
             }
         }
 
+        // A discarded prefix may leave only the cache identifying an import's
+        // desk. Stage all confirmed withdrawals before fetching any detail so
+        // a 429 cannot leave later IDs dispatchable. For IDs in published
+        // history the normal scan also writes the refreshed row when reached.
         let mut cached_batch = Vec::new();
+        for (id, entry) in &cached {
+            if entry.needs_priority_check()
+                && !merged.items.get(id).is_some_and(|item| item.listed)
+                && desks.iter().any(|desk| desk.problem == entry.problem)
+            {
+                let mut withdrawn = entry.clone();
+                withdrawn.listed = false;
+                record_block(&mut withdrawn.metadata, entry.detail_block(), false);
+                withdrawn.updated_at = now;
+                cached_batch.push(withdrawn);
+            }
+        }
         let checked = merged.items.len() as u64;
         for (task_id, item) in merged.items.iter().skip(completed.len()) {
             let mut raw_gap = item.registered.clone();
@@ -354,16 +378,6 @@ impl AdapterRuntime {
                 fetch_errors, parse_errors
             );
         }
-        // Paused discoveries that were never imported drop out of the merge
-        // when withdrawn. Detail alone must not restore their eligibility.
-        for (id, mut entry) in cached {
-            if !entry.listed && entry.needs_priority_check() && !merged.items.contains_key(&id) {
-                let reason = entry.detail_block();
-                record_block(&mut entry.metadata, reason, false);
-                entry.updated_at = now;
-                cached_batch.push(entry);
-            }
-        }
         let mut next_catalogue_doc = merged.retained;
         next_catalogue_doc.extend(completed);
         let history_doc = json!({
@@ -411,6 +425,12 @@ impl AdapterRuntime {
         let mut fetch_errors = 0u64;
         let mut updated_batch = Vec::new();
         let mut problems = self.config.problems();
+        // At a full-sync boundary reserve exactly one attempt. Even another
+        // 429 must give the overdue full scan the following turn.
+        let reserved = checkpoint
+            .progress
+            .full_due(now, self.config.full_sync_interval_secs);
+        let limit = if reserved { 1 } else { 32 };
         let cursor = &checkpoint.progress.priority_cursor;
         if let Some(last) = cursor.last_desk.as_deref() {
             if let Some(index) = problems.iter().position(|&desk| desk == last) {
@@ -433,14 +453,14 @@ impl AdapterRuntime {
                 rows.into_iter()
             })
             .collect();
-        for (task_id, entry) in (0..32)
+        for (task_id, entry) in (0..limit)
             .flat_map(|_| {
                 groups
                     .iter_mut()
                     .filter_map(Iterator::next)
                     .collect::<Vec<_>>()
             })
-            .take(32)
+            .take(limit)
         {
             match self.site.fetch_desk_task(&entry.problem, task_id).await {
                 Ok(raw) if matches_task(&raw, task_id, &entry.problem) => {
@@ -481,6 +501,7 @@ impl AdapterRuntime {
                 }
                 Ok(_) => fetch_errors = fetch_errors.saturating_add(1),
                 Err(TransportError::RateLimited { retry_after_secs }) => {
+                    checkpoint.progress.priority_cursor.retry_pending = !reserved;
                     return self.defer_sync(
                         &checkpoint,
                         now + retry_after_secs,

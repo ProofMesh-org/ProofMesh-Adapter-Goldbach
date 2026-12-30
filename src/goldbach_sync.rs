@@ -30,6 +30,9 @@ pub enum Decision {
 pub struct PriorityCursor {
     pub after: BTreeMap<String, String>,
     pub last_desk: Option<String>,
+    /// Reserve a turn after backoff before starting another full scan.
+    #[serde(default)]
+    pub retry_pending: bool,
 }
 
 /// The next detail to try, inclusive. The completed prefix is staged in
@@ -108,6 +111,10 @@ impl Progress {
             rate_limit_deferrals: count("rate_limit_deferrals"),
         })
     }
+    pub(crate) fn full_due(&self, now: f64, full_interval: f64) -> bool {
+        now - self.last_full_sync_at >= full_interval.max(0.)
+    }
+
     pub fn due(&self, now: f64, full_interval: f64, priority_interval: f64) -> Decision {
         if ![now, full_interval, priority_interval]
             .iter()
@@ -119,7 +126,11 @@ impl Progress {
         if self.retry_after > now {
             return Decision::Deferred(self.retry_after);
         }
-        if self.full_cursor.is_some() || now - self.last_full_sync_at >= full_interval.max(0.) {
+        // Finish a staged full scan before priority can mutate its prefix.
+        if self.full_cursor.is_none() && self.priority_cursor.retry_pending {
+            return Decision::Run(Tier::Priority);
+        }
+        if self.full_cursor.is_some() || self.full_due(now, full_interval) {
             Decision::Run(Tier::Full)
         } else if now - self.last_priority_sync_at >= priority_interval.max(0.) {
             Decision::Run(Tier::Priority)
@@ -148,6 +159,7 @@ impl Progress {
                     return None;
                 }
                 next.retry_after = 0.;
+                next.priority_cursor.retry_pending = false;
                 match tier {
                     Tier::Full => {
                         if at < self.last_full_sync_at {
