@@ -283,7 +283,7 @@
   "subprocesses": [
     {
       "binary": "${PROOFMESH_RUST_GOLDBACH_CLI}",
-      "module": "src/http_client/cli.rs"
+      "module": "src/http_client/cli/process.rs"
     },
     {
       "binary": "git",
