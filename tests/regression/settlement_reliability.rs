@@ -122,6 +122,84 @@ async fn correction_waits_for_rejected_reversal_across_pages_and_restart() {
 }
 
 #[tokio::test]
+async fn correction_waits_for_own_reversal_when_another_member_owns_g2() {
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    let (url, _stop) = spawn_router(mock_host_router(host.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parked(&tmp.path().join("skipped.db"), &url);
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    let pass = StagedProblemPass {
+        desk: Some("D1".into()),
+        receipt_key: "A".into(),
+        task_id: "L-A".into(),
+        ratio_vector: BTreeMap::from([("alice".into(), 0.5), ("alice:g2".into(), 0.5)]),
+        frozen_request_body: Some(r#"{"members":[{"uid":101},{"uid":102}]}"#.into()),
+        frozen_uid_members: Some(vec![(101, "alice".into()), (102, "alice:g2".into())]),
+        ..Default::default()
+    };
+    rt.store.stage_pass(&pass, 1.).unwrap();
+    let posted = ReportOutcome::Posted {
+        awards: vec![(101, 5), (102, 5)],
+    };
+    apply_report_result(&rt.store, "D1", "A", &posted, &Roster::new(), 10.).unwrap();
+    let first = rt.settle_tick(&[], 11.).await.unwrap();
+    assert_eq!(first["host_events_pushed"], 2);
+
+    reverse(&rt.store, "D1", "A");
+    let reversal = rt
+        .store
+        .unpushed_ledger_events()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.member_id == "alice")
+        .unwrap();
+    host.lock().unwrap().settlement_reject_keys.insert(
+        reversal.idempotency_key.clone(),
+        (StatusCode::FORBIDDEN, json!({"error": FORMER})),
+    );
+    apply_report_result(&rt.store, "D1", "A", &posted, &Roster::new(), 12.).unwrap();
+    post(&rt.store, "D1", "B", "bob");
+    let tick = rt.settle_tick(&[], 13.).await.unwrap();
+    assert_eq!(tick["host_push_errors"], 1);
+    assert_eq!(tick["host_events_pushed"], 3);
+    let pending = rt.store.unpushed_ledger_events().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0], reversal);
+    assert_eq!(pending[1].member_id, "alice");
+    assert_eq!(pending[1].idempotency_key, "D1:A:settle:alice:g3");
+    {
+        let mut h = host.lock().unwrap();
+        assert_eq!(h.settlement_attempts, 6);
+        assert_eq!(
+            h.settlement_events[3]["idempotency_key"],
+            "D1:A:settle:alice:g2:g2"
+        );
+        assert_eq!(h.settlement_events[4]["member_id"], "bob");
+        h.settlement_reject_keys.clear();
+    }
+    drop(rt);
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let recovered = rt.settle_tick(&[], 14.).await.unwrap();
+    assert_eq!(recovered["host_push_errors"], 0);
+    assert_eq!(recovered["host_events_pushed"], 2);
+    assert!(rt.store.unpushed_ledger_events().unwrap().is_empty());
+    let local = rt.store.member_balances().unwrap();
+    let h = host.lock().unwrap();
+    assert_eq!(h.settlement_events[5]["event_id"], reversal.event_id);
+    assert_eq!(h.settlement_events[6]["event_id"], pending[1].event_id);
+    for member in ["alice", "alice:g2"] {
+        let balance: f64 = h
+            .settlement_events
+            .iter()
+            .filter(|e| e["member_id"] == member)
+            .map(|e| e["points"].as_f64().unwrap())
+            .sum();
+        assert_eq!(balance, 5., "{member}");
+        assert_eq!(local[member], balance);
+    }
+}
+
+#[tokio::test]
 async fn membership_403_is_local_to_credit_or_reversal_and_retries_in_order() {
     let host = Arc::new(Mutex::new(MockHostState::default()));
     let (url, _stop) = spawn_router(mock_host_router(host.clone())).await;

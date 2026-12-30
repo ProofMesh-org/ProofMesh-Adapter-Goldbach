@@ -2,7 +2,7 @@
 use super::{
     settlement, table_exists, CutoverStore, ScoreLedgerEvent, StagedProblemPass, StoreError,
 };
-use crate::goldbach_report::settlement::previous_settle_key;
+use crate::goldbach_report::settlement::split_correction_key;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -186,6 +186,40 @@ impl PendingPasses {
 }
 
 impl PendingEvents {
+    fn earlier_credits_reversed(
+        &self,
+        base: &str,
+        member: &str,
+        generation: u32,
+    ) -> rusqlite::Result<bool> {
+        // Another member's base key can occupy a generation (e.g. alice:g2).
+        // Bound the index scan to the base through the :g prefix, then match
+        // exact keys and numeric generations, including gaps and double digits.
+        let mut stmt = self.db.prepare_cached(
+            "SELECT p.idempotency_key, p.host_pushed_at IS NOT NULL AND r.host_pushed_at IS NOT NULL
+             FROM score_ledger_events p INDEXED BY idx_score_ledger_key
+             LEFT JOIN score_ledger_events r ON r.reversal_of = p.event_id AND r.source = 'reversal'
+             WHERE p.idempotency_key >= ?1 AND p.idempotency_key < ?1 || ':h'
+               AND p.member_id = ?2 AND p.source = 'problem_pass'",
+        )?;
+        let mut rows = stmt.query(params![base, member])?;
+        let mut found_base = false;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if key == base {
+                found_base = true;
+            } else if !split_correction_key(&key, member)
+                .is_some_and(|(chain, n)| chain == base && n < generation)
+            {
+                continue;
+            }
+            if !row.get::<_, bool>(1)? {
+                return Ok(false);
+            }
+        }
+        Ok(found_base)
+    }
+
     pub(crate) fn next_event(&mut self) -> Result<Option<ScoreLedgerEvent>, StoreError> {
         loop {
             if self.page.is_empty() {
@@ -217,19 +251,10 @@ impl PendingEvents {
                 if !pushed {
                     continue;
                 }
-            } else if let Some(previous) =
-                previous_settle_key(&event.idempotency_key, &event.member_id)
+            } else if let Some((base, generation)) =
+                split_correction_key(&event.idempotency_key, &event.member_id)
             {
-                // Corrections have no reversal_of. Follow the two unique keys
-                // at delivery time, even if the reversal was on an earlier page.
-                let mut acknowledged = self.db.prepare_cached(
-                    "SELECT 1 FROM score_ledger_events p
-                     JOIN score_ledger_events r ON r.reversal_of = p.event_id
-                     WHERE p.idempotency_key = ?1 AND p.member_id = ?2
-                       AND p.source = 'problem_pass' AND r.source = 'reversal'
-                       AND p.host_pushed_at IS NOT NULL AND r.host_pushed_at IS NOT NULL",
-                )?;
-                if !acknowledged.exists(params![previous, event.member_id])? {
+                if !self.earlier_credits_reversed(base, &event.member_id, generation)? {
                     continue;
                 }
             }
