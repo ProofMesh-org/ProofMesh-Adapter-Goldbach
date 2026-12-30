@@ -1,6 +1,30 @@
 use super::*;
 use crate::goldbach_retry::classify_http_error;
 
+impl Submission {
+    /// Apply cancellation only when we know no send is in flight.
+    pub(crate) fn finalize_cancelled_dispatch(&mut self, now_ms: u64) -> Option<Effect> {
+        let effect = if self.withdrawn {
+            self.status = SubmissionStatus::Withdrawn;
+            self.last_error = Some("delivery_retracted".into());
+            Effect::Withdrawn {
+                key: self.key.clone(),
+            }
+        } else {
+            let by_version = self.superseded_by_version?;
+            self.status = SubmissionStatus::Superseded;
+            self.last_error = Some("superseded_by_newer_final_merge".into());
+            Effect::Superseded {
+                key: self.key.clone(),
+                by_version,
+            }
+        };
+        self.next_retry_at_ms = None;
+        self.updated_at_ms = now_ms;
+        Some(effect)
+    }
+}
+
 impl Adapter {
     pub(super) fn apply_fact(
         &mut self,
@@ -51,10 +75,7 @@ impl Adapter {
                 Effect::GatewaySendReady { key }
             }
             GatewayFact::DispatchStarted { key } => {
-                let current = self
-                    .submissions
-                    .get(&key)
-                    .ok_or_else(|| AdapterError::UnknownSubmission(key.clone()))?;
+                let current = self.submission_mut(&key)?;
                 match current.status {
                     SubmissionStatus::Withdrawn => return Ok(Effect::Withdrawn { key }),
                     SubmissionStatus::Superseded => {
@@ -67,12 +88,10 @@ impl Adapter {
                     SubmissionStatus::Pending | SubmissionStatus::RetryScheduled => {}
                     _ => return Err(self.invalid_transition(&key)),
                 }
-                if current.withdrawn {
-                    return Ok(Effect::Withdrawn { key });
+                if let Some(effect) = current.finalize_cancelled_dispatch(now_ms) {
+                    return Ok(effect);
                 }
-                if let Some(by_version) = current.superseded_by_version {
-                    return Ok(Effect::Superseded { key, by_version });
-                }
+                let current = &self.submissions[&key];
                 if !self.authorized_for(current) {
                     return Ok(Effect::BlockedByAuthorization { key });
                 }

@@ -1,5 +1,5 @@
 use super::{AdapterRuntime, DispatchProgress, Receipt, RuntimeError, TargetUse};
-use crate::adapter::{Effect, GatewayFact, SubmissionStatus};
+use crate::adapter::{DispatchGuardPhase, Effect, GatewayFact, SubmissionStatus};
 use crate::http_client::{GatewayBridge, QueryStatusOutcome};
 use std::collections::BTreeSet;
 
@@ -11,16 +11,25 @@ impl AdapterRuntime {
     ) -> Result<BTreeSet<String>, RuntimeError> {
         let mut recovered_acquiring = BTreeSet::new();
 
-        let crashed_dispatching: Vec<(String, u32)> = self
-            .adapter
-            .submissions
-            .values()
-            .filter(|s| s.status == SubmissionStatus::Dispatching)
-            .filter(|s| {
-                s.dispatch_guard_phase != Some(crate::adapter::DispatchGuardPhase::Acquiring)
-            })
-            .map(|s| (s.key.clone(), s.attempts))
-            .collect();
+        let mut crashed_dispatching = Vec::new();
+        let mut acquiring = Vec::new();
+        for sub in self.adapter.submissions.values_mut() {
+            if sub.dispatch_guard_phase == Some(DispatchGuardPhase::Acquiring) {
+                acquiring.push(sub.key.clone());
+            } else if sub.status == SubmissionStatus::Dispatching {
+                crashed_dispatching.push((sub.key.clone(), sub.attempts));
+            } else if matches!(
+                sub.status,
+                SubmissionStatus::Pending | SubmissionStatus::RetryScheduled
+            ) && sub.dispatch_guard_id.is_none()
+                && sub.dispatch_guard_phase.is_none()
+                && sub.finalize_cancelled_dispatch(ts).is_some()
+            {
+                // Older rollbacks could leave a cancelled retry that never
+                // reaches DispatchStarted because the Host rejects recheck.
+                self.adapter.updated_at_ms = ts;
+            }
+        }
         for (key, attempt) in crashed_dispatching {
             self.adapter.record_fact_with_production_jitter(
                 &self.writer,
@@ -28,15 +37,6 @@ impl AdapterRuntime {
                 ts,
             )?;
         }
-        let acquiring: Vec<String> = self
-            .adapter
-            .submissions
-            .values()
-            .filter(|s| {
-                s.dispatch_guard_phase == Some(crate::adapter::DispatchGuardPhase::Acquiring)
-            })
-            .map(|s| s.key.clone())
-            .collect();
         for key in acquiring {
             let sub = self.adapter.submissions[&key].clone();
             if sub.dispatch_guard_project_id.as_deref() != Some(&self.config.project_id)
@@ -59,13 +59,20 @@ impl AdapterRuntime {
                 }
             }
             if let Some(current) = self.adapter.submissions.get_mut(&key) {
-                current.status = sub
-                    .dispatch_prior_status
-                    .unwrap_or(SubmissionStatus::Pending);
                 current.attempts = sub
                     .dispatch_prior_attempts
                     .unwrap_or(current.attempts.saturating_sub(1));
-                current.next_retry_at_ms = sub.dispatch_prior_next_retry_at_ms;
+                if current.attempts == 0 {
+                    current.dispatch_binding = None;
+                    current.dispatch_account = None;
+                }
+                // Ingest may have cancelled this delivery since the Acquiring checkpoint.
+                if current.finalize_cancelled_dispatch(ts).is_none() {
+                    current.status = sub
+                        .dispatch_prior_status
+                        .unwrap_or(SubmissionStatus::Pending);
+                    current.next_retry_at_ms = sub.dispatch_prior_next_retry_at_ms;
+                }
                 current.dispatch_guard_id = None;
                 current.dispatch_guard_work_id = None;
                 current.dispatch_guard_project_id = None;

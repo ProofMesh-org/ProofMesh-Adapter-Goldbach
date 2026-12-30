@@ -222,9 +222,11 @@ impl AdapterRuntime {
 
             let problems = self.config.problems();
             let cached = self.store.dispatch_problem(task_id)?;
+            // Legacy single-desk work may be uncached, but an explicit delisting
+            // blocks fresh sends on every desk.
             if cached
                 .as_ref()
-                .is_some_and(|(problem, _)| !problems.contains(&problem.as_str()))
+                .is_some_and(|(problem, listed)| !*listed || !problems.contains(&problem.as_str()))
             {
                 return Ok(None);
             }

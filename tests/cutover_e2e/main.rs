@@ -51,6 +51,7 @@ mod congestion_and_breaker;
 #[path = "../regression/congestion_scan.rs"]
 mod congestion_scan;
 mod delivery_validation;
+mod dispatch_eligibility;
 mod dispatch_guards;
 mod dispatch_recovery;
 mod distributions;
