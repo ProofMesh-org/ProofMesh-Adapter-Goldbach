@@ -1,55 +1,118 @@
 use super::*;
+use pm_goldbach_adapter::goldbach_sync::Source;
+
+struct CompactCatalogue {
+    ids: &'static [&'static str],
+    revision: char,
+}
+
+impl GatewayBridge for CompactCatalogue {
+    fn read_catalogue<'a>(
+        &'a self,
+        problem: &'a str,
+    ) -> BoxFuture<'a, Result<CatalogueBundle, TransportError>> {
+        Box::pin(async move {
+            let rows = self
+                .ids
+                .iter()
+                .filter(|_| problem == "goldbach")
+                .map(|id| json!({"id": id, "proved": false, "points": 5}))
+                .collect::<Vec<_>>();
+            let manifest = json!({
+                "desk": problem, "catalogue_revision": self.revision.to_string().repeat(40),
+                "gaps": rows
+            });
+            Ok((manifest.clone(), manifest, rows))
+        })
+    }
+
+    fn submit<'a>(&'a self, _: &'a DispatchTarget) -> BoxFuture<'a, SubmitOutcome> {
+        unreachable!()
+    }
+
+    fn query_status<'a>(&'a self, _: &'a DispatchTarget) -> BoxFuture<'a, QueryStatusOutcome> {
+        unreachable!()
+    }
+}
+
+fn task_detail(id: &str) -> Value {
+    json!({
+        "id": id, "proved": false, "resolved": false, "refutation": null,
+        "file": "lean/Conjectures/Goldbach/Example.lean", "statement": "True",
+        "imports": ["Mathlib"]
+    })
+}
 
 #[tokio::test]
 async fn priority_sync_updates_cache_and_full_sync_preserves_first_seen_history() {
-    let host_state = Arc::new(Mutex::new(MockHostState::default()));
-    let gb_state = Arc::new(Mutex::new(MockGoldbachState::default()));
+    let host_state = Arc::new(Mutex::new(MockHostState {
+        works: vec![
+            json!({"work_id": "L-retired-gap"}),
+            json!({"work_id": "L-grace-gap"}),
+        ],
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-retired-gap",
+            "del-retired",
+            1,
+            EVEN_CONTENT,
+        )],
+        ..Default::default()
+    }));
     let (host_url, _h) = spawn_router(mock_host_router(host_state)).await;
-    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state)).await;
+    let grace_reads = Arc::new(AtomicUsize::new(0));
+    let site = Router::new().route(
+        "/api/task",
+        get(move |Query(q): Query<HashMap<String, String>>| {
+            let reads = grace_reads.clone();
+            async move {
+                let id = &q["lemma"];
+                let mut detail = task_detail(id);
+                if id == "L-retired-gap" {
+                    detail["resolved"] = json!(true);
+                    detail["refutation"] = json!({"status": "verified"});
+                } else {
+                    match reads.fetch_add(1, Ordering::SeqCst) {
+                        0 => detail["grace_period"] = json!(true),
+                        1 => detail["id"] = json!("L-other-gap"),
+                        2 => detail["refutation"] = json!({"status": "pending"}),
+                        _ => {}
+                    }
+                }
+                Json(detail)
+            }
+        }),
+    );
+    let (site_url, _g) = spawn_router(site).await;
 
     let tmp = tempfile::tempdir().unwrap();
-    let db_path = tmp.path().join("sync_history.sqlite3");
-    let mut cfg = test_config(db_path, &host_url, &site_url);
-    // Defer detail checks to priority sync so full1 seeds `catalogue_cache` as listed
-    // and priority sync verifies retirement + grace pause transitions.
-    cfg.import_max = 0;
-    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let mut cfg = test_config(
+        tmp.path().join("sync_history.sqlite3"),
+        &host_url,
+        &site_url,
+    );
+    cfg.desks.push("erdos".into());
+    cfg.goldbach_account = Some("team".into());
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    let catalogue = CompactCatalogue {
+        ids: &["L-retired-gap", "L-grace-gap"],
+        revision: 'a',
+    };
 
-    struct MultiGapBridge;
-    impl GatewayBridge for MultiGapBridge {
-        fn read_catalogue<'a>(
-            &'a self,
-            _problem: &'a str,
-        ) -> BoxFuture<'a, Result<(Value, Value, Vec<Value>), TransportError>> {
-            Box::pin(async {
-                let rev = "0123456789abcdef0123456789abcdef01234567";
-                let rows = vec![
-                    json!({"id": "L-retired-gap", "status": "open", "points": 5, "readiness": "ready"}),
-                    json!({"id": "L-grace-gap", "status": "open", "points": 3, "readiness": "ready"}),
-                ];
-                let manifest = json!({"catalogue_revision": rev, "gaps": rows.clone()});
-                let registry = json!({"catalogue_revision": rev, "gaps": []});
-                Ok((manifest, registry, rows))
-            })
-        }
-        fn submit<'a>(&'a self, _target: &'a DispatchTarget) -> BoxFuture<'a, SubmitOutcome> {
-            Box::pin(async { SubmitOutcome::OutcomeUnknown })
-        }
-        fn query_status<'a>(
-            &'a self,
-            _target: &'a DispatchTarget,
-        ) -> BoxFuture<'a, QueryStatusOutcome> {
-            Box::pin(async { QueryStatusOutcome::Unavailable })
-        }
-    }
-
-    let full1 = rt.sync_tick(&MultiGapBridge, 1000.0).await.unwrap();
+    let full1 = rt.sync_tick(&catalogue, 1000.0).await.unwrap();
     assert_eq!(full1["tier"], "full");
     let hist1 = rt.store.load_catalogue_history().unwrap();
     assert_eq!(hist1["first_seen"]["L-retired-gap"], json!(1000.0));
 
-    // Priority sync parses Detail/ExternalState: retires L-retired-gap and pauses L-grace-gap!
-    let prio = rt.sync_tick(&MultiGapBridge, 1020.0).await.unwrap();
+    // Establish a send-ready candidate before priority detail blocks dispatch.
+    rt.ingest_deliveries_tick(1_000_000).await.unwrap();
+    assert_eq!(rt.adapter.submissions.len(), 1);
+    assert_eq!(
+        rt.adapter.submissions.values().next().unwrap().status,
+        SubmissionStatus::Pending
+    );
+
+    let prio = rt.sync_tick(&catalogue, 1020.0).await.unwrap();
     assert_eq!(prio["tier"], "priority");
     assert_eq!(prio["retirements"], 1);
     assert_eq!(prio["grace_pauses"], 1);
@@ -57,11 +120,37 @@ async fn priority_sync_updates_cache_and_full_sync_preserves_first_seen_history(
     assert!(!cache["L-retired-gap"].listed);
     assert!(!cache["L-grace-gap"].listed);
 
-    // Subsequent Full sync preserves the original `first_seen` timestamp from t=1000.0!
-    let full2 = rt.sync_tick(&MultiGapBridge, 1400.0).await.unwrap();
+    drop(rt);
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let full2 = rt.sync_tick(&catalogue, 1400.0).await.unwrap();
     assert_eq!(full2["tier"], "full");
     let hist2 = rt.store.load_catalogue_history().unwrap();
     assert_eq!(hist2["first_seen"]["L-retired-gap"], json!(1000.0));
+
+    assert_eq!(hist2["catalogue"]["L-retired-gap"]["listed"], false);
+    let cache = rt.store.load_catalogue_cache().unwrap();
+    assert!(!cache["L-retired-gap"].listed);
+    assert!(!cache["L-grace-gap"].listed);
+
+    let bridge =
+        MockGatewayBridge::new(SubmitOutcome::OutcomeUnknown, QueryStatusOutcome::NotFound);
+    let dispatch = rt
+        .reconcile_and_dispatch_tick(&bridge, 1_400_001)
+        .await
+        .unwrap();
+    assert_eq!(dispatch["deferred"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+
+    // Neither another task's open response nor an ambiguous verdict lifts a pause.
+    for (now, reopened) in [(1420., false), (1440., false), (1460., true)] {
+        assert_eq!(
+            rt.sync_tick(&catalogue, now).await.unwrap()["tier"],
+            "priority"
+        );
+        let cache = rt.store.load_catalogue_cache().unwrap();
+        assert_eq!(cache["L-grace-gap"].listed, reopened);
+        assert!(!cache["L-retired-gap"].listed);
+    }
 
     // Also confirm ProofMeshHostClient refuses cross-origin settlement sink push!
     let client = ProofMeshHostClient::new(
@@ -275,4 +364,204 @@ async fn live_upstream_contract_sync_imports_file_only_open_and_skips_refuted_an
     assert!(host_works.contains(&"L-erdos-open-one".to_string()));
     assert!(!host_works.contains(&"L-goldbach-refuted-one".to_string()));
     assert!(!host_works.contains(&"L-goldbach-proved-one".to_string()));
+}
+
+fn quota_site(calls: Arc<Mutex<Vec<String>>>, limited: &'static [usize]) -> Router {
+    Router::new().route(
+        "/api/task",
+        get(move |Query(q): Query<HashMap<String, String>>| {
+            let calls = calls.clone();
+            async move {
+                let id = &q["lemma"];
+                let mut calls = calls.lock().unwrap();
+                calls.push(id.clone());
+                if limited.contains(&calls.len()) {
+                    return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "30")])
+                        .into_response();
+                }
+                let mut detail = task_detail(id);
+                if matches!(id.as_str(), "L-first" | "L-second") {
+                    detail["refutation"] = json!({"status": "verified"});
+                    detail["readiness"] = json!("refuted");
+                }
+                Json(detail).into_response()
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn full_sync_resumes_past_refutations_across_two_quota_windows_and_restarts() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (site, _s) = spawn_router(quota_site(calls.clone(), &[2, 4])).await;
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    let (host, _h) = spawn_router(mock_host_router(host_state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path().join("quota.db"), &host, &site);
+    let catalogue = CompactCatalogue {
+        ids: &["L-first", "L-second", "L-third"],
+        revision: 'a',
+    };
+    for (now, completed) in [(1000., 1), (1030., 2)] {
+        let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+        let result = rt.sync_tick(&catalogue, now).await.unwrap();
+        assert_eq!(result["retry_after"], now + 30.);
+        assert_eq!(
+            rt.sync_tick(&catalogue, now + 29.).await.unwrap()["state"],
+            "deferred"
+        );
+        let progress = rt
+            .store
+            .load_sync_checkpoint(Source::Host)
+            .unwrap()
+            .progress;
+        assert_eq!(progress.full_sync_runs, 0);
+        assert_eq!(
+            progress.full_cursor.unwrap().next_task,
+            catalogue.ids[completed]
+        );
+        let cache = rt.store.load_catalogue_cache().unwrap();
+        assert_eq!(cache.len(), completed);
+        assert!(cache.values().all(|entry| !entry.listed));
+        assert!(rt.store.load_catalogue_history().unwrap().is_null());
+    }
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let result = rt.sync_tick(&catalogue, 1060.).await.unwrap();
+    assert_eq!(result["tier"], "full");
+    assert_eq!(result["imported"], 1);
+    assert_eq!(result["checked"], 3);
+    let history = rt.store.load_catalogue_history().unwrap();
+    for id in ["L-first", "L-second"] {
+        let row = &history["catalogue"][id];
+        assert_eq!(row["listed"], false);
+        assert_eq!(row["gap"]["refutation"]["status"], "verified");
+        assert_eq!(row["readiness"], "refuted");
+        assert_eq!(history["first_seen"][id], 1000.);
+    }
+    let work = host_state.lock().unwrap().works.clone();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0]["work_id"], "L-third");
+    let progress = rt
+        .store
+        .load_sync_checkpoint(Source::Host)
+        .unwrap()
+        .progress;
+    assert_eq!(progress.full_sync_runs, 1);
+    assert_eq!(progress.rate_limit_deferrals, 2);
+    assert_eq!(progress.retry_after, 0.);
+    assert!(progress.full_cursor.is_none());
+    assert_eq!(
+        rt.sync_tick(&catalogue, 1080.).await.unwrap()["tier"],
+        "priority"
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["L-first", "L-second", "L-second", "L-third", "L-third", "L-third"]
+    );
+}
+
+#[tokio::test]
+async fn changed_revision_or_desk_set_discards_the_full_scan_prefix() {
+    for change_desks in [false, true] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (site, _s) = spawn_router(quota_site(calls.clone(), &[2])).await;
+        let (host, _h) = spawn_router(mock_host_router(Default::default())).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = test_config(tmp.path().join("reset.db"), &host, &site);
+        cfg.goldbach_account = Some("team".into());
+        let mut catalogue = CompactCatalogue {
+            ids: &["L-first", "L-third"],
+            revision: 'a',
+        };
+        let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+        assert_eq!(
+            rt.sync_tick(&catalogue, 1000.).await.unwrap()["state"],
+            "deferred"
+        );
+        drop(rt);
+        if change_desks {
+            cfg.desks.push("erdos".into());
+        } else {
+            catalogue.revision = 'b';
+        }
+        let mut rt = AdapterRuntime::open(cfg).unwrap();
+        assert_eq!(
+            rt.sync_tick(&catalogue, 1030.).await.unwrap()["tier"],
+            "full"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["L-first", "L-third", "L-first", "L-third"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawn_pause_needs_both_relisting_and_fresh_detail() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reads = calls.clone();
+    let site = Router::new().route(
+        "/api/task",
+        get(move || {
+            let mut detail = task_detail("L-paused");
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                detail["claims_closed"] = json!(true);
+            }
+            async move { Json(detail) }
+        }),
+    );
+    let (site, _s) = spawn_router(site).await;
+    let (host, _h) = spawn_router(mock_host_router(Default::default())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(tmp.path().join("withdrawn.db"), &host, &site);
+    cfg.import_max = 0;
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let listed = CompactCatalogue {
+        ids: &["L-paused"],
+        revision: 'a',
+    };
+    let empty = CompactCatalogue {
+        ids: &[],
+        revision: 'b',
+    };
+    rt.sync_tick(&listed, 1000.).await.unwrap();
+    rt.sync_tick(&listed, 1020.).await.unwrap();
+    assert!(!rt.store.load_catalogue_cache().unwrap()["L-paused"].listed);
+    rt.sync_tick(&empty, 1300.).await.unwrap();
+    rt.sync_tick(&empty, 1320.).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    rt.sync_tick(&listed, 1600.).await.unwrap();
+    assert!(!rt.store.load_catalogue_cache().unwrap()["L-paused"].listed);
+    rt.sync_tick(&listed, 1620.).await.unwrap();
+    assert!(rt.store.load_catalogue_cache().unwrap()["L-paused"].listed);
+}
+
+#[tokio::test]
+async fn resumed_full_scan_keeps_its_import_limit() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (site, _s) = spawn_router(quota_site(calls.clone(), &[2])).await;
+    let state = Arc::new(Mutex::new(MockHostState::default()));
+    let (host, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(tmp.path().join("budget.db"), &host, &site);
+    cfg.import_max = 2;
+    let catalogue = CompactCatalogue {
+        ids: &["L-open-a", "L-open-b", "L-open-c"],
+        revision: 'a',
+    };
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    assert_eq!(
+        rt.sync_tick(&catalogue, 1000.).await.unwrap()["state"],
+        "deferred"
+    );
+    assert_eq!(state.lock().unwrap().works.len(), 1);
+    drop(rt);
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let checkpoint = rt.store.load_sync_checkpoint(Source::Host).unwrap();
+    assert_eq!(checkpoint.progress.full_cursor.unwrap().imported, 1);
+    let result = rt.sync_tick(&catalogue, 1030.).await.unwrap();
+    assert_eq!(result["tier"], "full");
+    assert_eq!(result["imported"], 2);
+    assert_eq!(state.lock().unwrap().works.len(), 2);
+    assert_eq!(*calls.lock().unwrap(), ["L-open-a", "L-open-b", "L-open-b"]);
 }

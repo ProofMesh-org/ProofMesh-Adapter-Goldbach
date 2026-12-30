@@ -3,8 +3,10 @@ use crate::goldbach_gap::PublicGap;
 use crate::goldbach_report::Roster;
 use crate::goldbach_sync::{Progress, Source};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+
+const PENDING_CATALOGUE: &str = "goldbach_gateway_catalogue_pending";
 
 impl CutoverStore {
     pub fn load_sync_checkpoint(&self, source: Source) -> Result<SyncCheckpoint, StoreError> {
@@ -50,6 +52,31 @@ impl CutoverStore {
         expected_version: i64,
         progress: &Progress,
     ) -> Result<i64, StoreError> {
+        self.save_sync_batch_cas(source, expected_version, progress, &[], None)
+    }
+
+    pub(crate) fn load_catalogue_prefix(&self) -> Result<Option<Map<String, Value>>, StoreError> {
+        let db = self.connect()?;
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT data_json FROM runtime_snapshots WHERE name=?1",
+                [PENDING_CATALOGUE],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    /// Advance the cursor only with the cache rows it covers. Keep the raw
+    /// history prefix separate from published history until the scan finishes.
+    pub(crate) fn save_sync_batch_cas(
+        &self,
+        source: Source,
+        expected_version: i64,
+        progress: &Progress,
+        items: &[CachedGap],
+        history: Option<(&Value, f64)>,
+    ) -> Result<i64, StoreError> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let raw = serde_json::to_string(progress)?;
@@ -72,6 +99,23 @@ impl CutoverStore {
         if changed != 1 {
             return Err(StoreError::Conflict("sync checkpoint changed".into()));
         }
+        Self::write_catalogue_items(&tx, items)?;
+        if let Some((doc, now)) = history {
+            let key = if progress.full_cursor.is_some() {
+                PENDING_CATALOGUE
+            } else {
+                tx.execute(
+                    "DELETE FROM runtime_snapshots WHERE name=?1",
+                    [PENDING_CATALOGUE],
+                )?;
+                "goldbach_gateway_catalogue"
+            };
+            tx.execute(
+                "INSERT INTO runtime_snapshots(name, data_json, updated_at) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(name) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at",
+                params![key, serde_json::to_string(doc)?, now],
+            )?;
+        }
         tx.commit()?;
         Ok(next_version)
     }
@@ -79,38 +123,47 @@ impl CutoverStore {
     pub fn upsert_catalogue_items(&self, items: &[CachedGap]) -> Result<(), StoreError> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO catalogue_cache
-                    (task_id, problem, revision, listed, points, readiness, gap_json, metadata_json, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(task_id) DO UPDATE SET
-                    problem=excluded.problem,
-                    revision=excluded.revision,
-                    listed=excluded.listed,
-                    points=excluded.points,
-                    readiness=excluded.readiness,
-                    gap_json=COALESCE(excluded.gap_json, catalogue_cache.gap_json),
-                    metadata_json=excluded.metadata_json,
-                    updated_at=excluded.updated_at",
-            )?;
-            for item in items {
-                let gap_json = item.gap.as_ref().map(serde_json::to_string).transpose()?;
-                let meta_json = serde_json::to_string(&item.metadata)?;
-                stmt.execute(params![
-                    item.task_id,
-                    item.problem,
-                    item.revision,
-                    i64::from(item.listed),
-                    item.points,
-                    item.readiness,
-                    gap_json,
-                    meta_json,
-                    item.updated_at
-                ])?;
-            }
-        }
+        Self::write_catalogue_items(&tx, items)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    fn write_catalogue_items(
+        tx: &rusqlite::Transaction<'_>,
+        items: &[CachedGap],
+    ) -> Result<(), StoreError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = tx.prepare(
+            "INSERT INTO catalogue_cache
+                (task_id, problem, revision, listed, points, readiness, gap_json, metadata_json, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(task_id) DO UPDATE SET
+                problem=excluded.problem,
+                revision=excluded.revision,
+                listed=excluded.listed,
+                points=excluded.points,
+                readiness=excluded.readiness,
+                gap_json=COALESCE(excluded.gap_json, catalogue_cache.gap_json),
+                metadata_json=excluded.metadata_json,
+                updated_at=excluded.updated_at",
+        )?;
+        for item in items {
+            let gap_json = item.gap.as_ref().map(serde_json::to_string).transpose()?;
+            let meta_json = serde_json::to_string(&item.metadata)?;
+            stmt.execute(params![
+                item.task_id,
+                item.problem,
+                item.revision,
+                i64::from(item.listed),
+                item.points,
+                item.readiness,
+                gap_json,
+                meta_json,
+                item.updated_at
+            ])?;
+        }
         Ok(())
     }
 

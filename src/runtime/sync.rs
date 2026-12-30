@@ -5,10 +5,60 @@ use super::{AdapterRuntime, RuntimeError};
 use crate::cutover_store::{CachedGap, SyncCheckpoint};
 use crate::gateway_catalogue::{self, DeskSnapshot, ReadError};
 use crate::goldbach_gap::public_gap;
-use crate::goldbach_sync::{Decision, Detail, ExternalState, Source, Tier, Update};
+use crate::goldbach_sync::{Decision, Detail, ExternalState, FullCursor, Source, Tier, Update};
 use crate::http_client::{GatewayBridge, NewWorkRequest, TransportError};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
+
+// Reserved cache metadata, always derived locally. An explicit null marks
+// a catalogue-only exclusion (e.g. a task missing from the active list).
+const DETAIL_BLOCK: &str = "_sync_detail_block";
+
+impl CachedGap {
+    fn detail_block(&self) -> Option<ExternalState> {
+        if self.listed {
+            return None;
+        }
+        match self.metadata.get(DETAIL_BLOCK) {
+            Some(block) => serde_json::from_value(block["reason"].clone()).ok(),
+            // Older caches merged detail verdicts directly into metadata.
+            None => ExternalState::parse(&self.metadata).filter(ExternalState::blocks_listing),
+        }
+    }
+
+    fn needs_priority_check(&self) -> bool {
+        self.listed || self.metadata[DETAIL_BLOCK]["recheck"] == true
+    }
+}
+
+fn record_block(metadata: &mut Value, reason: Option<ExternalState>, active: bool) {
+    metadata[DETAIL_BLOCK] = match reason {
+        Some(state) => {
+            json!({"reason": state, "recheck": active && state != ExternalState::Solved})
+        }
+        None => Value::Null,
+    };
+}
+
+fn matches_task(raw: &Value, task_id: &str, problem: &str) -> bool {
+    raw["id"].as_str() == Some(task_id)
+        && raw["problem"].as_str().is_none_or(|p| p == problem)
+        && raw["desk"].as_str().is_none_or(|p| p == problem)
+}
+
+// A negative verdict can stand alone. Reopening requires a complete detail,
+// never the "proved: false" flag from a compact publication.
+fn updated_block(
+    task_id: &str,
+    raw: &Value,
+    previous: Option<ExternalState>,
+) -> Option<ExternalState> {
+    match ExternalState::parse(raw) {
+        Some(state) if state.blocks_listing() => Some(state),
+        Some(ExternalState::Open) if Detail::parse(task_id, raw).is_some() => None,
+        _ => previous,
+    }
+}
 
 impl AdapterRuntime {
     /// Two-tier sync tick (`goldbach_sync::Progress::due` -> `gateway_catalogue::merge`
@@ -43,7 +93,7 @@ impl AdapterRuntime {
     async fn run_full_sync(
         &mut self,
         bridge: &dyn GatewayBridge,
-        checkpoint: SyncCheckpoint,
+        mut checkpoint: SyncCheckpoint,
         now: f64,
     ) -> Result<Value, RuntimeError> {
         self.host.get_project(&self.config.project_id).await?;
@@ -57,15 +107,7 @@ impl AdapterRuntime {
             let (manifest, registry, active_rows) = match bridge.read_catalogue(problem).await {
                 Ok(data) => data,
                 Err(TransportError::RateLimited { retry_after_secs }) => {
-                    let until = now + retry_after_secs;
-                    if let Some(next) = checkpoint.progress.advance(Update::RateLimited { until }) {
-                        let _ = self.store.save_sync_checkpoint_cas(
-                            Source::Host,
-                            checkpoint.version,
-                            &next,
-                        );
-                    }
-                    return Ok(json!({"state": "deferred", "retry_after": until}));
+                    return self.defer_sync(&checkpoint, now + retry_after_secs, &[], None);
                 }
                 Err(err) => return Err(RuntimeError::Transport(err)),
             };
@@ -104,34 +146,54 @@ impl AdapterRuntime {
                 },
             )
             .collect();
+        let snapshot = DeskSnapshot::scan_key(&desks);
+        let cursor = checkpoint
+            .progress
+            .full_cursor
+            .as_ref()
+            .filter(|c| c.snapshot == snapshot);
+        let started_at = cursor.map_or(now, |c| c.started_at);
         let previous_history = self.store.load_catalogue_history()?;
-        let merged = gateway_catalogue::merge(&desks, &known_imported, &previous_history, now)
-            .map_err(|e| RuntimeError::Catalogue(e.to_string()))?;
-
-        let mut cached_batch = Vec::new();
-        let mut next_catalogue_doc = merged.retained.clone();
+        let merged =
+            gateway_catalogue::merge(&desks, &known_imported, &previous_history, started_at)
+                .map_err(|e| RuntimeError::Catalogue(e.to_string()))?;
+        let cached = self.store.load_catalogue_cache()?;
+        let mut completed = Map::new();
         let mut imported = 0usize;
-        let mut checked = 0u64;
         let mut fetch_errors = 0u64;
         let mut parse_errors = 0u64;
+        if let Some(cursor) = cursor {
+            // Host work can change even with an unchanged publication. Only
+            // skip an exact, durable prefix of this ordered scan.
+            if let Some(prefix) = self.store.load_catalogue_prefix()? {
+                let before = merged.items.keys().take_while(|id| *id < &cursor.next_task);
+                if merged.items.contains_key(&cursor.next_task)
+                    && before.eq(prefix.keys())
+                    && prefix.keys().all(|id| cached.contains_key(id))
+                {
+                    completed = prefix;
+                    imported = cursor.imported;
+                    fetch_errors = cursor.fetch_errors;
+                    parse_errors = cursor.parse_errors;
+                }
+            }
+        }
 
-        for (task_id, item) in &merged.items {
-            checked = checked.saturating_add(1);
+        let mut cached_batch = Vec::new();
+        let checked = merged.items.len() as u64;
+        for (task_id, item) in merged.items.iter().skip(completed.len()) {
             let mut raw_gap = item.registered.clone();
             let mut effective_points = item.points;
             let mut effective_readiness = item.readiness.clone();
             let mut effective_metadata = item.metadata.clone();
-            let mut listed = item.listed
-                && !matches!(
-                    ExternalState::parse(&effective_metadata),
-                    Some(
-                        ExternalState::Solved
-                            | ExternalState::ClosedClaims
-                            | ExternalState::Review
-                            | ExternalState::Grace
-                    )
-                );
-            let want_detail = listed
+            let catalogue_open = item.listed
+                && !ExternalState::parse(&effective_metadata).is_some_and(|s| s.blocks_listing())
+                && !raw_gap
+                    .as_ref()
+                    .and_then(ExternalState::parse)
+                    .is_some_and(|s| s.blocks_listing());
+            let mut block = cached.get(task_id).and_then(CachedGap::detail_block);
+            let want_detail = catalogue_open
                 && imported < self.config.import_max
                 && !known_imported.contains(task_id)
                 && effective_points.is_none_or(|p| p >= self.config.import_min_points);
@@ -140,7 +202,8 @@ impl AdapterRuntime {
                 .is_some_and(|g| g["statement"].as_str().is_some_and(|s| !s.is_empty()));
             if !has_full_gap && want_detail {
                 match self.site.fetch_desk_task(&item.problem, task_id).await {
-                    Ok(detail) => {
+                    Ok(detail) if matches_task(&detail, task_id, &item.problem) => {
+                        block = updated_block(task_id, &detail, block);
                         if effective_points.is_none() {
                             effective_points = detail["points"].as_i64();
                         }
@@ -173,21 +236,22 @@ impl AdapterRuntime {
                         }
                         raw_gap = Some(detail);
                     }
+                    Ok(_) => fetch_errors = fetch_errors.saturating_add(1),
                     Err(TransportError::RateLimited { retry_after_secs }) => {
-                        if !cached_batch.is_empty() {
-                            self.store.upsert_catalogue_items(&cached_batch)?;
-                        }
-                        let until = now + retry_after_secs;
-                        if let Some(next) =
-                            checkpoint.progress.advance(Update::RateLimited { until })
-                        {
-                            let _ = self.store.save_sync_checkpoint_cas(
-                                Source::Host,
-                                checkpoint.version,
-                                &next,
-                            );
-                        }
-                        return Ok(json!({"state": "deferred", "retry_after": until}));
+                        checkpoint.progress.full_cursor = Some(FullCursor {
+                            snapshot,
+                            next_task: task_id.clone(),
+                            started_at,
+                            imported,
+                            fetch_errors,
+                            parse_errors,
+                        });
+                        return self.defer_sync(
+                            &checkpoint,
+                            now + retry_after_secs,
+                            &cached_batch,
+                            Some((&Value::Object(completed), now)),
+                        );
                     }
                     Err(err) => {
                         fetch_errors = fetch_errors.saturating_add(1);
@@ -200,19 +264,8 @@ impl AdapterRuntime {
                     }
                 }
             }
-            if let Some(ref detail) = raw_gap {
-                if matches!(
-                    ExternalState::parse(detail),
-                    Some(
-                        ExternalState::Solved
-                            | ExternalState::ClosedClaims
-                            | ExternalState::Review
-                            | ExternalState::Grace
-                    )
-                ) {
-                    listed = false;
-                }
-            }
+            record_block(&mut effective_metadata, block, catalogue_open);
+            let listed = catalogue_open && block.is_none();
             let can_import = listed
                 && imported < self.config.import_max
                 && !known_imported.contains(task_id)
@@ -236,10 +289,9 @@ impl AdapterRuntime {
                 None => None,
             };
             let stored_gap_value = raw_gap
-                .clone()
                 .filter(|g| g["id"].as_str() == Some(task_id.as_str()))
                 .unwrap_or_else(|| json!({"id": task_id}));
-            next_catalogue_doc.insert(
+            completed.insert(
                 task_id.clone(),
                 json!({
                     "problem": item.problem,
@@ -258,9 +310,9 @@ impl AdapterRuntime {
                 revision: item.revision.clone(),
                 listed,
                 points: effective_points,
-                readiness: effective_readiness.clone(),
+                readiness: effective_readiness,
                 gap: validated_gap.clone(),
-                metadata: effective_metadata.clone(),
+                metadata: effective_metadata,
                 updated_at: now,
             });
 
@@ -302,12 +354,22 @@ impl AdapterRuntime {
                 fetch_errors, parse_errors
             );
         }
-        self.store.upsert_catalogue_items(&cached_batch)?;
+        // Paused discoveries that were never imported drop out of the merge
+        // when withdrawn. Detail alone must not restore their eligibility.
+        for (id, mut entry) in cached {
+            if !entry.listed && entry.needs_priority_check() && !merged.items.contains_key(&id) {
+                let reason = entry.detail_block();
+                record_block(&mut entry.metadata, reason, false);
+                entry.updated_at = now;
+                cached_batch.push(entry);
+            }
+        }
+        let mut next_catalogue_doc = merged.retained;
+        next_catalogue_doc.extend(completed);
         let history_doc = json!({
             "catalogue": Value::Object(next_catalogue_doc),
             "first_seen": Value::Object(merged.first_seen),
         });
-        self.store.save_catalogue_history(&history_doc, now)?;
         let next_progress = checkpoint
             .progress
             .advance(Update::Finished {
@@ -318,10 +380,12 @@ impl AdapterRuntime {
                 retirements: 0,
             })
             .ok_or_else(|| RuntimeError::Catalogue("invalid sync progress transition".into()))?;
-        let new_version = self.store.save_sync_checkpoint_cas(
+        let new_version = self.store.save_sync_batch_cas(
             Source::Host,
             checkpoint.version,
             &next_progress,
+            &cached_batch,
+            Some((&history_doc, now)),
         )?;
         Ok(json!({
             "state": "ok",
@@ -358,10 +422,10 @@ impl AdapterRuntime {
             .map(|slug| {
                 let mut rows: Vec<_> = cached
                     .iter()
-                    .filter(|(_, g)| g.listed && g.problem == **slug)
+                    .filter(|(_, g)| g.needs_priority_check() && g.problem == **slug)
                     .collect();
                 // BTreeMap iteration gives task-id order. Resume at the next
-                // listed id even when the previous task has since disappeared.
+                // eligible id even when the previous task has since disappeared.
                 if let Some(after) = cursor.after.get(*slug) {
                     let start = rows.partition_point(|(id, _)| *id <= after);
                     rows.rotate_left(start);
@@ -379,57 +443,50 @@ impl AdapterRuntime {
             .take(32)
         {
             match self.site.fetch_desk_task(&entry.problem, task_id).await {
-                Ok(raw) => {
+                Ok(raw) if matches_task(&raw, task_id, &entry.problem) => {
                     checked = checked.saturating_add(1);
-                    let state = Detail::parse(task_id, &raw)
-                        .map(|d| d.state)
-                        .or_else(|| ExternalState::parse(&raw));
                     let mut next_entry = entry.clone();
                     next_entry.updated_at = now;
                     if let Ok(parsed_gap) = public_gap(&raw) {
                         next_entry.gap = Some(parsed_gap);
                     }
+                    let previous = entry.detail_block();
+                    let block = updated_block(task_id, &raw, previous);
+                    if block == Some(ExternalState::Solved) {
+                        retirements = retirements.saturating_add(1);
+                    } else if block.is_some() && previous.is_none() {
+                        grace_pauses = grace_pauses.saturating_add(1);
+                    }
                     if let Some(obj) = raw.as_object() {
-                        let mut merged_meta = next_entry
-                            .metadata
-                            .as_object()
-                            .cloned()
-                            .unwrap_or_else(Map::new);
-                        for (k, v) in obj {
-                            merged_meta.insert(k.clone(), v.clone());
+                        let mut metadata =
+                            next_entry.metadata.as_object().cloned().unwrap_or_default();
+                        // Never combine a new verdict with stale flags from an earlier response.
+                        for key in [
+                            "proved",
+                            "resolved",
+                            "refutation",
+                            "grace_period",
+                            "answer_review",
+                            "claims_closed",
+                            "status",
+                        ] {
+                            metadata.remove(key);
                         }
-                        next_entry.metadata = Value::Object(merged_meta);
+                        metadata.extend(obj.clone());
+                        next_entry.metadata = Value::Object(metadata);
                     }
-                    match state {
-                        Some(ExternalState::Solved) => {
-                            next_entry.listed = false;
-                            retirements = retirements.saturating_add(1);
-                        }
-                        Some(
-                            ExternalState::Grace
-                            | ExternalState::Review
-                            | ExternalState::ClosedClaims,
-                        ) => {
-                            next_entry.listed = false;
-                            grace_pauses = grace_pauses.saturating_add(1);
-                        }
-                        Some(ExternalState::Open | ExternalState::Unknown) | None => {}
-                    }
+                    record_block(&mut next_entry.metadata, block, true);
+                    next_entry.listed = block.is_none();
                     updated_batch.push(next_entry);
                 }
+                Ok(_) => fetch_errors = fetch_errors.saturating_add(1),
                 Err(TransportError::RateLimited { retry_after_secs }) => {
-                    if !updated_batch.is_empty() {
-                        self.store.upsert_catalogue_items(&updated_batch)?;
-                    }
-                    let until = now + retry_after_secs;
-                    if let Some(next) = checkpoint.progress.advance(Update::RateLimited { until }) {
-                        self.store.save_sync_checkpoint_cas(
-                            Source::Host,
-                            checkpoint.version,
-                            &next,
-                        )?;
-                    }
-                    return Ok(json!({"state": "deferred", "retry_after": until}));
+                    return self.defer_sync(
+                        &checkpoint,
+                        now + retry_after_secs,
+                        &updated_batch,
+                        None,
+                    );
                 }
                 Err(err) => {
                     fetch_errors = fetch_errors.saturating_add(1);
@@ -453,9 +510,6 @@ impl AdapterRuntime {
                 fetch_errors
             );
         }
-        if !updated_batch.is_empty() {
-            self.store.upsert_catalogue_items(&updated_batch)?;
-        }
         let next_progress = checkpoint
             .progress
             .advance(Update::Finished {
@@ -466,10 +520,12 @@ impl AdapterRuntime {
                 retirements,
             })
             .ok_or_else(|| RuntimeError::Catalogue("invalid priority progress".into()))?;
-        let new_version = self.store.save_sync_checkpoint_cas(
+        let new_version = self.store.save_sync_batch_cas(
             Source::Host,
             checkpoint.version,
             &next_progress,
+            &updated_batch,
+            None,
         )?;
         Ok(json!({
             "state": "ok",
@@ -480,6 +536,22 @@ impl AdapterRuntime {
             "retirements": retirements,
             "fetch_errors": fetch_errors
         }))
+    }
+
+    fn defer_sync(
+        &self,
+        checkpoint: &SyncCheckpoint,
+        until: f64,
+        items: &[CachedGap],
+        prefix: Option<(&Value, f64)>,
+    ) -> Result<Value, RuntimeError> {
+        let next = checkpoint
+            .progress
+            .advance(Update::RateLimited { until })
+            .ok_or_else(|| RuntimeError::Catalogue("invalid sync deferral".into()))?;
+        self.store
+            .save_sync_batch_cas(Source::Host, checkpoint.version, &next, items, prefix)?;
+        Ok(json!({"state": "deferred", "retry_after": until}))
     }
 
     async fn fetch_all_host_work_ids(&self) -> Result<BTreeSet<String>, RuntimeError> {

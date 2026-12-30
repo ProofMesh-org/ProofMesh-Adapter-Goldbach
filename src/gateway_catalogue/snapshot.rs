@@ -1,6 +1,7 @@
 use super::{CatalogueItem, DeskSnapshot, MergeError, MergedCatalogue};
 use crate::{goldbach_sync::ExternalState, is_goldbach_gap_id};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn index(rows: &[Value]) -> Result<BTreeMap<&str, &Value>, MergeError> {
@@ -61,6 +62,23 @@ pub(crate) fn manifest_matches_desk(manifest: &Value, problem: &str, strict_desk
 }
 
 impl DeskSnapshot<'_> {
+    /// Include empty desks. Active rows are already sorted by task ID by
+    /// active_tasks, and can change independently of the published revision.
+    pub(crate) fn scan_key(desks: &[Self]) -> String {
+        let snapshots: BTreeMap<_, _> = desks
+            .iter()
+            .map(|desk| {
+                (
+                    desk.problem,
+                    (&desk.manifest["catalogue_revision"], desk.active),
+                )
+            })
+            .collect();
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &snapshots).expect("JSON snapshots serialize to SHA-256");
+        format!("{:x}", hash.finalize())
+    }
+
     fn validate(&self, multi_desk: bool) -> Result<&str, MergeError> {
         if self.problem.is_empty()
             || !self

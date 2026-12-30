@@ -32,6 +32,19 @@ pub struct PriorityCursor {
     pub last_desk: Option<String>,
 }
 
+/// The next detail to try, inclusive. The completed prefix is staged in
+/// SQLite separately so status and the scheduler checkpoint stay small.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FullCursor {
+    pub snapshot: String,
+    pub next_task: String,
+    pub started_at: f64,
+    // import_max and the final counters cover the entire full scan.
+    pub imported: usize,
+    pub fetch_errors: u64,
+    pub parse_errors: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Progress {
     pub schema_version: u8,
@@ -43,6 +56,8 @@ pub struct Progress {
     pub priority_checks: u64,
     #[serde(default)]
     pub priority_cursor: PriorityCursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_cursor: Option<FullCursor>,
     pub grace_period_pauses: u64,
     pub fast_retirements: u64,
     pub rate_limit_deferrals: u64,
@@ -87,6 +102,7 @@ impl Progress {
             priority_checks: count("priority_checks"),
             priority_cursor: serde_json::from_value(raw["priority_cursor"].clone())
                 .unwrap_or_default(),
+            full_cursor: serde_json::from_value(raw["full_cursor"].clone()).ok(),
             grace_period_pauses: count("grace_period_pauses"),
             fast_retirements: count("fast_retirements"),
             rate_limit_deferrals: count("rate_limit_deferrals"),
@@ -103,7 +119,7 @@ impl Progress {
         if self.retry_after > now {
             return Decision::Deferred(self.retry_after);
         }
-        if now - self.last_full_sync_at >= full_interval.max(0.) {
+        if self.full_cursor.is_some() || now - self.last_full_sync_at >= full_interval.max(0.) {
             Decision::Run(Tier::Full)
         } else if now - self.last_priority_sync_at >= priority_interval.max(0.) {
             Decision::Run(Tier::Priority)
@@ -137,6 +153,7 @@ impl Progress {
                         if at < self.last_full_sync_at {
                             return None;
                         }
+                        next.full_cursor = None;
                         next.last_full_sync_at = at;
                         next.full_sync_runs = self.full_sync_runs.checked_add(1)?;
                     }
@@ -228,7 +245,7 @@ mod tests {
 
 /// Only a confirmed verdict permits retirement. An ambiguous status must
 /// never reopen a task or clear its existing pause.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ExternalState {
     Solved,
     Grace,
@@ -283,6 +300,13 @@ impl Detail {
 }
 
 impl ExternalState {
+    pub(crate) fn blocks_listing(&self) -> bool {
+        matches!(
+            self,
+            Self::Solved | Self::Grace | Self::Review | Self::ClosedClaims
+        )
+    }
+
     /// Parse the common verdict fields of catalogue entries and detailed responses.
     pub fn parse(raw: &Value) -> Option<Self> {
         raw.as_object()?;
