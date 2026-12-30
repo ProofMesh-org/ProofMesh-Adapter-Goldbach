@@ -5,6 +5,7 @@
 //! `create_new` lock files exist, so `SIGKILL`/OOM never leaves a stale lock.
 //! Zero connection to ProofMesh's main PostgreSQL database.
 
+mod pagination;
 mod settlement;
 use crate::goldbach_gap::PublicGap;
 use crate::goldbach_report::Roster;
@@ -248,6 +249,7 @@ impl CutoverStore {
                 position INTEGER NOT NULL UNIQUE
             );",
         )?;
+        pagination::create_indexes(&tx)?;
         if !column_exists(&tx, "staged_passes", "version")? {
             tx.execute_batch(
                 "ALTER TABLE staged_passes ADD COLUMN version INTEGER NOT NULL DEFAULT 1;",
@@ -575,6 +577,7 @@ impl CutoverStore {
         .transpose()
     }
 
+    /// Full history for inspection. Runtime ticks use pending_passes instead.
     pub fn list_staged_passes(&self) -> Result<Vec<StagedProblemPass>, StoreError> {
         let db = self.connect()?;
         if self.read_only && !table_exists(&db, "staged_passes")? {
@@ -751,6 +754,7 @@ impl CutoverStore {
         Ok(Some(next_version))
     }
 
+    /// Full history for inspection. Status uses SQL counts.
     pub fn list_ledger_events(&self) -> Result<Vec<ScoreLedgerEvent>, StoreError> {
         let db = self.connect()?;
         if self.read_only && !table_exists(&db, "score_ledger_events")? {
@@ -762,14 +766,10 @@ impl CutoverStore {
              FROM score_ledger_events ORDER BY created_at ASC, event_id ASC",
         )?;
         let rows = stmt.query_map([], settlement::ledger_event)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    // Append order keeps each reversal behind its parent even on clock skew or ties.
+    /// Full queue for inspection, in append order. Delivery uses pending_events.
     pub fn unpushed_ledger_events(&self) -> Result<Vec<ScoreLedgerEvent>, StoreError> {
         let db = self.connect()?;
         if self.read_only && !table_exists(&db, "score_ledger_events")? {
@@ -782,11 +782,7 @@ impl CutoverStore {
              WHERE host_pushed_at IS NULL ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], settlement::ledger_event)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn mark_ledger_event_pushed(&self, event_id: &str, now: f64) -> Result<(), StoreError> {

@@ -4646,6 +4646,9 @@ async fn roster_auto_sync_from_host_drives_settlement_and_preserves_cache_on_err
 #[path = "regression/settlement_reliability.rs"]
 mod settlement_reliability;
 
+#[path = "regression/settlement_pagination.rs"]
+mod settlement_pagination;
+
 fn seed_bound_events(
     db: &std::path::Path,
     url: &str,

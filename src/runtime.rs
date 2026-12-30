@@ -995,7 +995,8 @@ impl AdapterRuntime {
 
         // A synchronous receipt may have been safely committed without all
         // settlement metadata. Re-query that exact receipt only; never submit it again.
-        for pass in self.store.list_staged_passes()? {
+        let mut passes = self.store.pending_passes(&[])?;
+        while let Some((pass, _)) = passes.next_pass()? {
             if pass.confirmed
                 || pass.reported
                 || pass.report_stuck
@@ -1223,18 +1224,7 @@ impl AdapterRuntime {
     ) -> Result<Value, RuntimeError> {
         let sync = store.load_sync_checkpoint(Source::Host)?;
         let roster = store.load_roster()?;
-        let passes = store.list_staged_passes()?;
-        let pending_roster_batches: Vec<_> = passes
-            .iter()
-            .filter(|p| p.needs_roster_approval())
-            .map(|p| json!({"desk": p.desk, "receipt_key": p.receipt_key, "captured_at": p.captured_at}))
-            .collect();
-        let unreportable_passes = passes
-            .iter()
-            .filter(|p| !p.confirmed && !p.reported && !p.report_stuck && !p.reportable())
-            .count();
-        let events = store.list_ledger_events()?;
-        let unpushed = store.unpushed_ledger_events()?.len();
+        let status = store.settlement_status()?;
         let congestion = store.load_congestion_snapshot()?;
         let breaker = store.load_breaker_snapshot()?;
         let archived = adapter.archived_submission_count()?;
@@ -1250,12 +1240,12 @@ impl AdapterRuntime {
             "pending_queries": adapter.pending_queries().len(),
             "sync_checkpoint": sync,
             "roster_members": roster.len(),
-            "staged_passes": passes.len(),
-            "pending_roster_approvals": pending_roster_batches.len(),
-            "pending_roster_batches": pending_roster_batches,
-            "unreportable_passes": unreportable_passes,
-            "ledger_events": events.len(),
-            "unpushed_ledger_events": unpushed,
+            "staged_passes": status.staged,
+            "pending_roster_approvals": status.approvals.len(),
+            "pending_roster_batches": status.approvals,
+            "unreportable_passes": status.unreportable,
+            "ledger_events": status.events,
+            "unpushed_ledger_events": status.unpushed,
             "congestion_records": congestion.records.len(),
             "breaker_records": breaker.records.len(),
         }))

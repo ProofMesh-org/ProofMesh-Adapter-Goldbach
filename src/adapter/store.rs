@@ -41,32 +41,35 @@ fn table_exists(db: &Connection, name: &str) -> Result<bool, rusqlite::Error> {
     )
 }
 
-fn unconfirmed_staged_receipts(
+// Only active terminal submissions can be archived. Check their receipt
+// keys directly, preserving the all-desk reservation for unknown legacy desks.
+fn archive_candidates(
     tx: &rusqlite::Transaction<'_>,
-) -> Result<BTreeMap<String, BTreeSet<String>>, AdapterError> {
-    let mut out = BTreeMap::<String, BTreeSet<String>>::new();
-    if !table_exists(tx, "staged_passes")? {
-        return Ok(out);
-    }
-    let mut stmt = tx.prepare("SELECT receipt_key, data_json, desk FROM staged_passes")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (receipt_key, data_json, desk) = row?;
-        let confirmed = serde_json::from_str::<serde_json::Value>(&data_json)
-            .ok()
-            .and_then(|v| v.get("confirmed").and_then(serde_json::Value::as_bool))
-            .unwrap_or(false);
-        if !confirmed {
-            out.entry(receipt_key).or_default().insert(desk);
+    adapter: &Adapter,
+) -> Result<Vec<(u64, String)>, AdapterError> {
+    let mut pending = if table_exists(tx, "staged_passes")? {
+        Some(tx.prepare(
+            "SELECT EXISTS(SELECT 1 FROM staged_passes
+             WHERE receipt_key=?1 AND (?2='' OR desk=?2)
+             AND json_type(data_json, '$.confirmed') IS NOT 'true')",
+        )?)
+    } else {
+        None
+    };
+    let mut eligible = Vec::new();
+    for sub in adapter.submissions.values() {
+        if !sub.status.terminal() || sub.dispatch_guard_id.is_some() {
+            continue;
         }
+        if let (Some(query), Some(r)) = (&mut pending, &sub.official_receipt) {
+            if query.query_row([&r.receipt_id, &r.desk], |row| row.get::<_, bool>(0))? {
+                continue;
+            }
+        }
+        eligible.push((sub.updated_at_ms, sub.key.clone()));
     }
-    Ok(out)
+    eligible.sort_unstable();
+    Ok(eligible)
 }
 
 fn read_only(path: &Path) -> Result<Connection, AdapterError> {
@@ -331,7 +334,7 @@ impl Adapter {
         // predates this receipt. Never let a new owner prove its own claim.
         extra_writes(&tx)?;
         receipts::save_owners(&tx, self)?;
-        let unconfirmed_receipts = unconfirmed_staged_receipts(&tx)?;
+        let eligible = archive_candidates(&tx, self)?;
 
         // The CLI can still serialize a standalone replay including its pending events.
         // Restore pending buffers and any staged archival removals if anything fails
@@ -340,21 +343,6 @@ impl Adapter {
         let positions = std::mem::take(&mut self.positions);
         let mut staged_archive: Vec<(String, Submission)> = Vec::new();
         let write_result = (|| -> Result<(), AdapterError> {
-            let mut eligible: Vec<(u64, String)> = self
-                .submissions
-                .values()
-                .filter(|s| {
-                    s.status.terminal()
-                        && s.dispatch_guard_id.is_none()
-                        && s.official_receipt.as_ref().is_none_or(|r| {
-                            !unconfirmed_receipts
-                                .get(&r.receipt_id)
-                                .is_some_and(|desks| r.desk.is_empty() || desks.contains(&r.desk))
-                        })
-                })
-                .map(|s| (s.updated_at_ms, s.key.clone()))
-                .collect();
-            eligible.sort_unstable();
             let terminal_count = self
                 .submissions
                 .values()

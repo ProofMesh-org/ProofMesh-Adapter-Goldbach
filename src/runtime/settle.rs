@@ -155,8 +155,7 @@ impl AdapterRuntime {
             }));
         };
         let roster: Roster = self.sync_roster_from_host().await?;
-        let recheck_set: BTreeSet<(&str, &str)> = recheck_batches.iter().copied().collect();
-        let passes = self.store.list_staged_passes()?;
+        let mut passes = self.store.pending_passes(recheck_batches)?;
 
         let mut applied = 0usize;
         let mut reversed = 0usize;
@@ -167,11 +166,10 @@ impl AdapterRuntime {
         let mut pending_roster_approvals = 0usize;
         let mut rate_limited = false;
 
-        for pass in passes {
+        while let Some((pass, explicit_recheck)) = passes.next_pass()? {
             let Some(desk) = pass.desk.as_deref() else {
                 continue;
             };
-            let explicit_recheck = recheck_set.contains(&(desk, pass.receipt_key.as_str()));
             if pass.needs_roster_approval() {
                 pending_roster_approvals += 1;
                 missing_roster_skips += 1;
@@ -346,17 +344,8 @@ impl AdapterRuntime {
         }
         let mut pushed = 0usize;
         let mut push_errors = 0usize;
-        let mut failed_parents: BTreeSet<String> = BTreeSet::new();
-        for event in self.store.unpushed_ledger_events()? {
-            if event
-                .reversal_of
-                .as_deref()
-                .is_some_and(|orig| failed_parents.contains(orig))
-            {
-                // Preserve causal FK order: skip reversals whose parent event
-                // was rejected by the Host sink in this tick.
-                continue;
-            }
+        let mut outbox = self.store.pending_events()?;
+        while let Some(event) = outbox.next_event()? {
             match self
                 .host
                 .push_configured_settlement(&self.config, &event)
@@ -372,7 +361,6 @@ impl AdapterRuntime {
                         event.event_id
                     );
                     push_errors += 1;
-                    failed_parents.insert(event.event_id);
                 }
                 Err(err) => {
                     eprintln!(
@@ -620,7 +608,7 @@ impl AdapterRuntime {
             });
         }
 
-        let staged_passes = self.store.list_staged_passes()?;
+        let stuck_by_work = self.store.stuck_pass_counts(&all_works)?;
         let mut facts = Vec::new();
         for work_id in all_works {
             let track = work_track_id(&self.config.project_id, &work_id);
@@ -637,10 +625,7 @@ impl AdapterRuntime {
                         )
                 })
                 .count() as i64;
-            let pass_stuck = staged_passes
-                .iter()
-                .filter(|p| p.task_id == work_id && p.report_stuck)
-                .count() as i64;
+            let pass_stuck = stuck_by_work.get(&work_id).copied().unwrap_or(0);
             let false_count = false_counts_by_work.get(&work_id).copied().unwrap_or(0);
             let stuck_count = sub_stuck.saturating_add(pass_stuck);
             let active_leases = active_leases_by_work.get(&work_id).copied().unwrap_or(0);
