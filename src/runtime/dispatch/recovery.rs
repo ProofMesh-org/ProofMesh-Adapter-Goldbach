@@ -14,6 +14,11 @@ impl AdapterRuntime {
         let mut crashed_dispatching = Vec::new();
         let mut acquiring = Vec::new();
         for sub in self.adapter.submissions.values_mut() {
+            // A late receipt can commit while release of an Acquiring guard
+            // is failing. Leave it to the release-only pass below.
+            if sub.status == SubmissionStatus::Reconciled || sub.official_receipt.is_some() {
+                continue;
+            }
             if sub.dispatch_guard_phase == Some(DispatchGuardPhase::Acquiring) {
                 acquiring.push(sub.key.clone());
             } else if sub.status == SubmissionStatus::Dispatching {
@@ -59,9 +64,7 @@ impl AdapterRuntime {
                 }
             }
             if let Some(current) = self.adapter.submissions.get_mut(&key) {
-                current.attempts = sub
-                    .dispatch_prior_attempts
-                    .unwrap_or(current.attempts.saturating_sub(1));
+                current.attempts = sub.attempts_before_acquiring();
                 if current.attempts == 0 {
                     current.dispatch_binding = None;
                     current.dispatch_account = None;

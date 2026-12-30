@@ -15,12 +15,26 @@ impl<T: Ord + std::borrow::Borrow<str>> WorkIds<T> {
     }
 }
 
+impl Submission {
+    // DispatchStarted charges the current attempt before acquiring the guard.
+    pub(crate) fn attempts_before_acquiring(&self) -> u32 {
+        self.dispatch_prior_attempts
+            .unwrap_or(self.attempts.saturating_sub(1))
+    }
+}
+
 impl Adapter {
     /// Return all in-flight or uncertain submissions that require an
     /// authoritative gateway status query before any further transition.
     pub fn pending_queries(&self) -> Vec<Effect> {
         let mut effects = Vec::new();
         for sub in self.submissions.values() {
+            // Only an earlier attempt could have reached the gateway.
+            if sub.dispatch_guard_phase == Some(DispatchGuardPhase::Acquiring)
+                && sub.attempts_before_acquiring() == 0
+            {
+                continue;
+            }
             let reason = match sub.status {
                 SubmissionStatus::UncertainAwaitingQuery => {
                     if sub.withdrawn {

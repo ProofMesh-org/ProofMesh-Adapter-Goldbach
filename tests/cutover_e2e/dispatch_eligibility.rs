@@ -1,3 +1,5 @@
+mod late_receipt;
+
 use super::*;
 use pm_goldbach_adapter::{adapter::Effect, cutover_store::CachedGap};
 
