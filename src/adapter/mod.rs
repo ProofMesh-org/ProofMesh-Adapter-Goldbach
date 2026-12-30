@@ -3,10 +3,13 @@
 //! This module never performs network I/O. It records eligibility, emits
 //! intents for a separately controlled gateway, and reconciles synthetic facts.
 
+mod error;
 mod events;
 mod facts;
+mod gateway;
 mod queries;
 mod store;
+mod submission;
 mod writer;
 
 use serde::{Deserialize, Serialize};
@@ -14,17 +17,21 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+pub use error::AdapterError;
+pub use gateway::{
+    Disposition, Effect, EventEnvelope, EventReceipt, GatewayEvent, GatewayFact, IgnoreReason,
+    QueryReason,
+};
 pub(crate) use queries::WorkIds;
 pub(crate) use store::migrate_receipts;
+pub use submission::{
+    DispatchBinding, DispatchGuardPhase, FinalVersion, OfficialReceipt, Submission,
+    SubmissionStatus,
+};
 
 const STATE_SCHEMA: u32 = 1;
 
 pub(crate) const EXPECTED_EVIDENCE: &str = "l2_merged";
-
-// Legacy replay fixtures omit this field. They can only describe the first attempt.
-fn first_attempt() -> u32 {
-    1
-}
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 struct Retraction {
@@ -66,163 +73,6 @@ pub struct ProjectGrant {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GatewayEvent {
-    pub schema_version: u8,
-    pub event_id: String,
-    pub project_id: String,
-    pub delivery_id: String,
-    pub kind: String,
-    pub root: bool,
-    pub evidence_level: String,
-    pub merge_version: u64,
-    pub source_sha256: String,
-    pub authorization_version: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EventEnvelope {
-    pub position: u64,
-    pub event: GatewayEvent,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IgnoreReason {
-    NotAcceptedDelivery,
-    RetractionWithoutTrackedIntent,
-    Retracted,
-    NotRootDelivery,
-    NotFinalEvidence,
-    ZeroMergeVersion,
-    ProjectNotAuthorized,
-    AuthorizationVersionMismatch,
-    StaleMergeVersion,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Disposition {
-    Ignored { reason: IgnoreReason },
-    NeedsRecheck { key: String },
-    AlreadyTracked { key: String },
-    RetractionRecorded { key: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EventReceipt {
-    pub event_id: String,
-    pub position: u64,
-    pub disposition: Disposition,
-    pub deduplicated: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum SubmissionStatus {
-    AwaitingRecheck,
-    Pending,
-    Dispatching,
-    RetryScheduled,
-    UncertainAwaitingQuery,
-    Paused,
-    Reconciled,
-    FailedTerminal,
-    Superseded,
-    Withdrawn,
-}
-
-impl SubmissionStatus {
-    fn terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Reconciled | Self::FailedTerminal | Self::Superseded | Self::Withdrawn
-        )
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OfficialReceipt {
-    /// Empty only for offline replay or legacy records with no unambiguous desk.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub desk: String,
-    pub receipt_id: String,
-    pub source_sha256: String,
-    pub observed_at_ms: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Submission {
-    pub key: String,
-    pub project_id: String,
-    pub delivery_id: String,
-    pub merge_version: u64,
-    pub source_sha256: String,
-    pub authorization_version: u64,
-    pub origin_event_id: String,
-    pub status: SubmissionStatus,
-    pub attempts: u32,
-    pub next_retry_at_ms: Option<u64>,
-    pub last_error: Option<String>,
-    pub official_receipt: Option<OfficialReceipt>,
-    /// Host dispatch guard persisted before acquisition. While present, never
-    /// start another submit; recovery must reconcile the attempt and release it.
-    #[serde(default)]
-    pub dispatch_guard_id: Option<String>,
-    #[serde(default)]
-    pub dispatch_guard_work_id: Option<String>,
-    #[serde(default)]
-    pub dispatch_guard_project_id: Option<String>,
-    #[serde(default)]
-    pub dispatch_guard_host_digest: Option<String>,
-    #[serde(default)]
-    pub dispatch_guard_phase: Option<DispatchGuardPhase>,
-    #[serde(default)]
-    pub dispatch_prior_status: Option<SubmissionStatus>,
-    #[serde(default)]
-    pub dispatch_prior_attempts: Option<u32>,
-    #[serde(default)]
-    pub dispatch_prior_next_retry_at_ms: Option<u64>,
-    #[serde(default)]
-    pub dispatch_account: Option<String>,
-    /// A positive receipt was observed but ownership could not be committed.
-    /// A subsequent negative status is insufficient to authorize another send.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub dispatch_conflicted: bool,
-    /// Absent on pre-upgrade checkpoints. Never infer a lease from current settings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dispatch_binding: Option<DispatchBinding>,
-    pub withdrawn: bool,
-    pub superseded_by_version: Option<u64>,
-    pub created_at_ms: u64,
-    pub updated_at_ms: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DispatchBinding {
-    Single(String),
-    Lease(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DispatchGuardPhase {
-    Acquiring,
-    Sending,
-    Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FinalVersion {
-    pub merge_version: u64,
-    pub delivery_id: String,
-    pub source_sha256: String,
-    pub event_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct SeenEvent {
     fingerprint: String,
     receipt: EventReceipt,
@@ -237,153 +87,6 @@ pub struct AdapterConfig {
     pub circuit_failure_threshold: u32,
     pub circuit_cooldown_ms: u64,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QueryReason {
-    OutcomeUnknown,
-    WithdrawnWhileInFlight,
-    SupersededWhileInFlight,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Effect {
-    None,
-    GatewaySendReady {
-        key: String,
-    },
-    DispatchRecorded {
-        key: String,
-        attempt: u32,
-    },
-    QueryGateway {
-        key: String,
-        attempt: u32,
-        reason: QueryReason,
-    },
-    RetryScheduled {
-        key: String,
-        at_ms: u64,
-        attempt: u32,
-    },
-    Deferred {
-        key: String,
-        until_ms: u64,
-    },
-    BlockedByAuthorization {
-        key: String,
-    },
-    Reconciled {
-        key: String,
-        receipt_id: String,
-    },
-    DeadLettered {
-        key: String,
-        reason: String,
-    },
-    Superseded {
-        key: String,
-        by_version: u64,
-    },
-    Withdrawn {
-        key: String,
-    },
-    GatewayOffline {
-        until_ms: u64,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "fact", rename_all = "snake_case")]
-pub enum GatewayFact {
-    RecheckConfirmed {
-        key: String,
-        delivery_id: String,
-        merge_version: u64,
-        source_sha256: String,
-    },
-    DispatchStarted {
-        key: String,
-    },
-    OutcomeUnknown {
-        key: String,
-        #[serde(default = "first_attempt")]
-        attempt: u32,
-    },
-    ConfirmedAbsent {
-        key: String,
-        #[serde(default = "first_attempt")]
-        attempt: u32,
-        http_status: u16,
-        retry_after_ms: Option<u64>,
-    },
-    StatusNotFound {
-        key: String,
-        #[serde(default = "first_attempt")]
-        attempt: u32,
-    },
-    StatusRejected {
-        key: String,
-        #[serde(default = "first_attempt")]
-        attempt: u32,
-        reason: String,
-    },
-    Receipt {
-        key: String,
-        receipt_id: String,
-        source_sha256: String,
-    },
-    GatewayOffline {
-        until_ms: u64,
-    },
-    GatewayOnline,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AdapterError {
-    Fenced,
-    InvalidInput(&'static str),
-    InvalidEvent(String),
-    ClockRegression,
-    UnknownSubmission(String),
-    InvalidTransition {
-        key: String,
-        status: SubmissionStatus,
-    },
-    SourceMismatch(String),
-    ReceiptConflict(String),
-    EventIdConflict(String),
-    PositionCollision(u64),
-    Persistence(String),
-}
-
-impl fmt::Display for AdapterError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fenced => write!(f, "writer epoch is fenced"),
-            Self::InvalidInput(reason) => write!(f, "invalid input: {reason}"),
-            Self::InvalidEvent(reason) => write!(f, "invalid event: {reason}"),
-            Self::ClockRegression => write!(f, "timestamp precedes persisted state"),
-            Self::UnknownSubmission(key) => write!(f, "unknown submission key: {key}"),
-            Self::InvalidTransition { key, status } => {
-                write!(f, "invalid transition for {key} from {status:?}")
-            }
-            Self::SourceMismatch(key) => write!(f, "source digest does not match {key}"),
-            Self::ReceiptConflict(key) => write!(f, "different receipt already recorded for {key}"),
-            Self::EventIdConflict(id) => write!(f, "event id reused with different payload: {id}"),
-            Self::PositionCollision(position) => {
-                write!(
-                    f,
-                    "stream position {position} already belongs to another event"
-                )
-            }
-            Self::Persistence(reason) => write!(f, "persistence error: {reason}"),
-        }
-    }
-}
-
-impl std::error::Error for AdapterError {}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Adapter {
