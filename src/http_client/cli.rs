@@ -162,6 +162,7 @@ impl GoldbachCliBridge {
         args: &[&str],
         timeout: Duration,
         stdout_limit: u64,
+        _submit_lock: Option<&std::fs::File>,
     ) -> Result<Vec<u8>, TransportError> {
         let mut cmd = Command::new(&self.cli);
         cmd.current_dir(dir)
@@ -180,6 +181,20 @@ impl GoldbachCliBridge {
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
+            if let Some(file) = _submit_lock {
+                use std::os::fd::AsRawFd;
+                let fd = file.as_raw_fd();
+                // SAFETY: file lives through spawn. Only async-signal-safe
+                // fcntl runs after fork. Clear CLOEXEC in this child only.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
         }
         let mut child = cmd.spawn().map_err(|_| TransportError::CommandNotStarted)?;
         #[cfg(unix)]
@@ -269,6 +284,7 @@ impl GoldbachCliBridge {
             &["catalogue-status", "--problem", problem],
             self.catalogue_timeout,
             MAX_CATALOGUE_OUTPUT_BYTES,
+            None,
         )?;
         let manifest: Value = serde_json::from_slice(&bytes).map_err(|_| TransportError::Decode)?;
         if !crate::gateway_catalogue::manifest_matches_desk(&manifest, problem, self.strict_desk) {
@@ -309,10 +325,18 @@ impl GatewayBridge for GoldbachCliBridge {
     }
 
     fn submit<'a>(&'a self, target: &'a DispatchTarget) -> BoxFuture<'a, SubmitOutcome> {
+        self.submit_with_lock(target, None)
+    }
+
+    fn submit_with_lock<'a>(
+        &'a self,
+        target: &'a DispatchTarget,
+        lock: Option<std::fs::File>,
+    ) -> BoxFuture<'a, SubmitOutcome> {
         let this = self.clone();
         let target = target.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.submit_blocking(&target))
+            tokio::task::spawn_blocking(move || this.submit_blocking(&target, lock.as_ref()))
                 .await
                 .unwrap_or(SubmitOutcome::OutcomeUnknown)
         })

@@ -236,6 +236,8 @@ impl Adapter {
             dispatch_prior_attempts: None,
             dispatch_prior_next_retry_at_ms: None,
             dispatch_account: None,
+            dispatch_binding: None,
+            dispatch_conflicted: false,
             withdrawn: false,
             superseded_by_version: None,
             created_at_ms: now_ms,

@@ -42,12 +42,23 @@ impl AdapterRuntime {
     /// `cluster_roster` when non-empty. Never wipes an existing local roster on
     /// transport error or empty response; falls back to the cached SQLite roster.
     pub(super) async fn sync_roster_from_host(&self) -> Result<Roster, RuntimeError> {
+        let roster = self.capture_roster().await?;
+        if roster.is_empty() {
+            return Ok(self.store.load_roster()?);
+        }
+        Ok(roster)
+    }
+
+    /// For new awards an authoritative empty roster requires approval. Only
+    /// a failed read permits the last known roster as a fallback.
+    pub(super) async fn capture_roster(&self) -> Result<Roster, RuntimeError> {
         match self.host.configured_roster(&self.config).await {
-            Ok(live) if !live.is_empty() => {
-                self.store.save_roster(&live)?;
+            Ok(live) => {
+                if !live.is_empty() {
+                    self.store.save_roster(&live)?;
+                }
                 return Ok(live);
             }
-            Ok(_) => {}
             Err(err) => {
                 eprintln!(
                     "goldbach-adapter roster sync failed for {}: {err}",

@@ -121,6 +121,14 @@ async fn dispatching_crash_without_outcome_recovers_on_restart() {
             t0 + 1_000,
         )
         .unwrap();
+    // Mirror the durable single-desk identity written before guard acquisition.
+    rt1.adapter
+        .submissions
+        .get_mut(&key)
+        .unwrap()
+        .dispatch_binding = Some(pm_goldbach_adapter::adapter::DispatchBinding::Single(
+        rt1.config.desk.clone(),
+    ));
     rt1.adapter.persist(&rt1.writer, &db_path).unwrap();
     // Process dies here while status == Dispatching and official_receipt == None!
     drop(rt1);
@@ -362,7 +370,7 @@ async fn unknown_outcome_found_then_release_failure_recovers_without_resubmittin
         .is_some());
     drop(runtime);
 
-    let mut recovered = AdapterRuntime::open(config).unwrap();
+    let mut recovered = AdapterRuntime::open(config.clone()).unwrap();
     let recovered_submission = recovered.adapter.submissions.values().next().unwrap();
     assert_eq!(recovered_submission.status, SubmissionStatus::Reconciled);
     assert!(recovered_submission.dispatch_guard_id.is_some());
@@ -389,4 +397,57 @@ async fn unknown_outcome_found_then_release_failure_recovers_without_resubmittin
         .dispatch_guard_id
         .is_none());
     assert!(state.lock().unwrap().active_guards.is_empty());
+
+    assert_eq!(recovered.adapter.updated_at_ms, t0 + 3);
+    drop(recovered);
+    let mut reopened = AdapterRuntime::open(config.clone()).unwrap();
+    reopened
+        .reconcile_and_dispatch_tick(&bridge, t0 + 4)
+        .await
+        .unwrap();
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.query_calls.load(Ordering::SeqCst), 1);
+    drop(reopened);
+
+    // Reproduce the old on-disk inequality. Read-only loads must not publish
+    // changes, and a second writer open must not bump the revision again.
+    let db = rusqlite::Connection::open(&config.db_path).unwrap();
+    let read = || {
+        db.query_row("SELECT revision, data FROM checkpoint", [], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
+    };
+    let (revision, bytes) = read();
+    let mut snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+    snapshot["updated_at_ms"] = json!(t0 + 2);
+    let write = |value: &Value| {
+        db.execute(
+            "UPDATE checkpoint SET data=?1",
+            [serde_json::to_vec(value).unwrap()],
+        )
+        .unwrap()
+    };
+    let mut corrupt = snapshot.clone();
+    corrupt["schema_version"] = json!(0);
+    write(&corrupt);
+    assert!(AdapterRuntime::open(config.clone()).is_err());
+    assert_eq!(read(), (revision, serde_json::to_vec(&corrupt).unwrap()));
+
+    write(&snapshot);
+    assert_eq!(
+        Adapter::load(&config.db_path).unwrap().updated_at_ms,
+        t0 + 3
+    );
+    assert_eq!(read().0, revision);
+    for _ in 0..2 {
+        let repaired = AdapterRuntime::open(config.clone()).unwrap();
+        assert_eq!(repaired.adapter.updated_at_ms, t0 + 3);
+        let (rev, bytes) = read();
+        assert_eq!(rev, revision + 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["updated_at_ms"],
+            t0 + 3
+        );
+    }
 }

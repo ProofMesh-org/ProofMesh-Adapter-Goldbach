@@ -281,6 +281,18 @@ pub trait GatewayBridge: Send + Sync {
     }
     /// Submit a verified delivery once. Ambiguous failures MUST return `OutcomeUnknown`.
     fn submit<'a>(&'a self, target: &'a DispatchTarget) -> BoxFuture<'a, SubmitOutcome>;
+    /// Process bridges must move the lock into any detached worker and
+    /// inherit it across exec. In-process sends hold it until completion.
+    fn submit_with_lock<'a>(
+        &'a self,
+        target: &'a DispatchTarget,
+        lock: Option<std::fs::File>,
+    ) -> BoxFuture<'a, SubmitOutcome> {
+        Box::pin(async move {
+            let _lock = lock;
+            self.submit(target).await
+        })
+    }
     /// Authoritatively query whether an in-flight / uncertain submission exists remotely.
     fn query_status<'a>(&'a self, target: &'a DispatchTarget) -> BoxFuture<'a, QueryStatusOutcome>;
 }

@@ -10,7 +10,11 @@ use crate::http_client::{
 use serde_json::Value;
 
 impl GoldbachCliBridge {
-    pub(super) fn submit_blocking(&self, target: &DispatchTarget) -> SubmitOutcome {
+    pub(super) fn submit_blocking(
+        &self,
+        target: &DispatchTarget,
+        lock: Option<&std::fs::File>,
+    ) -> SubmitOutcome {
         use SubmitOutcome::LocalPreconditionFailed;
 
         // Revalidate even after preflight. The mount and lease can change while
@@ -100,7 +104,13 @@ impl GoldbachCliBridge {
             "--harness",
             &target.harness,
         ];
-        match self.run_cli_blocking(&dir, &args, self.submit_timeout, MAX_API_RESPONSE_BYTES) {
+        match self.run_cli_blocking(
+            &dir,
+            &args,
+            self.submit_timeout,
+            MAX_API_RESPONSE_BYTES,
+            lock,
+        ) {
             Ok(bytes) => {
                 let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
                     return SubmitOutcome::OutcomeUnknown;

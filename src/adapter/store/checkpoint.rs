@@ -242,10 +242,16 @@ impl Adapter {
     }
 
     pub fn load(path: &Path) -> Result<Self, AdapterError> {
+        Self::load_checked(path).map(|(state, _)| state)
+    }
+
+    /// Readers normalize the clock in memory. Only a fenced runtime holding
+    /// the dispatch lock may publish a repair of an existing checkpoint.
+    pub(crate) fn load_checked(path: &Path) -> Result<(Self, bool), AdapterError> {
         let mut file = std::fs::File::open(path).map_err(invalid)?;
         let mut header = [0; 16];
         file.read_exact(&mut header).map_err(invalid)?;
-        let state: Self = if &header == b"SQLite format 3\0" {
+        let mut state: Self = if &header == b"SQLite format 3\0" {
             let db = reader(path)?;
             let (revision, mut state) = Self::read_checkpoint(&db)?;
             state.store = Some(Checkpoint {
@@ -257,21 +263,14 @@ impl Adapter {
             if file.metadata().map_err(invalid)?.len() > 16 * 1024 * 1024 {
                 return Err(invalid("legacy state exceeds size limit"));
             }
-            let mut legacy: Self =
-                serde_json::from_slice(&std::fs::read(path).map_err(invalid)?).map_err(invalid)?;
-            // Older early returns advanced the submission clock but not the global clock.
-            for sub in legacy.submissions.values() {
-                legacy.updated_at_ms = legacy.updated_at_ms.max(sub.updated_at_ms);
-            }
-            legacy
+            serde_json::from_slice(&std::fs::read(path).map_err(invalid)?).map_err(invalid)?
         };
         state.check_settings()?;
         if state.schema_version != STATE_SCHEMA
-            || state.submissions.iter().any(|(key, s)| {
-                key != &s.key
-                    || s.created_at_ms > s.updated_at_ms
-                    || s.updated_at_ms > state.updated_at_ms
-            })
+            || state
+                .submissions
+                .iter()
+                .any(|(key, s)| key != &s.key || s.created_at_ms > s.updated_at_ms)
             || state.projects.iter().any(|(project_id, grant)| {
                 project_id != &grant.project_id
                     || !valid_id(&grant.project_id)
@@ -280,6 +279,12 @@ impl Adapter {
         {
             return Err(invalid("invalid snapshot schema or invariant"));
         }
-        Ok(state)
+        // Older guard-release retries advanced only the submission clock.
+        let original = state.updated_at_ms;
+        for sub in state.submissions.values() {
+            state.updated_at_ms = state.updated_at_ms.max(sub.updated_at_ms);
+        }
+        let repaired = state.updated_at_ms > original;
+        Ok((state, repaired))
     }
 }

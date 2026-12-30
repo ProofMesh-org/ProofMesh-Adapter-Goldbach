@@ -186,10 +186,24 @@ pub struct Submission {
     pub dispatch_prior_next_retry_at_ms: Option<u64>,
     #[serde(default)]
     pub dispatch_account: Option<String>,
+    /// A positive receipt was observed but ownership could not be committed.
+    /// A subsequent negative status is insufficient to authorize another send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dispatch_conflicted: bool,
+    /// Absent on pre-upgrade checkpoints. Never infer a lease from current settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_binding: Option<DispatchBinding>,
     pub withdrawn: bool,
     pub superseded_by_version: Option<u64>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchBinding {
+    Single(String),
+    Lease(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

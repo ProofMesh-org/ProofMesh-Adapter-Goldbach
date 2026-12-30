@@ -78,11 +78,13 @@ async fn full_cutover_sync_dispatch_posted_reversed_corrected_and_host_push() {
     assert_eq!(ingest_replay["ingested"], 0);
     assert_eq!(ingest_replay["rechecked"], 0);
 
-    // 3. Reconcile & dispatch submits once with persist-before-send and stages pass.
+    // 3. A failed live read falls back to the seeded roster for capture.
+    host_state.lock().unwrap().fail_roster = true;
     let dispatch = rt
         .reconcile_and_dispatch_tick(&bridge, 3_000)
         .await
         .unwrap();
+    host_state.lock().unwrap().fail_roster = false;
     assert_eq!(dispatch["sent"], 1);
     assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
     {

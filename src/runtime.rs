@@ -160,8 +160,8 @@ impl AdapterRuntime {
         let writer = Writer::new(config.writer_id.clone(), config.writer_epoch)?;
         let store = CutoverStore::open(&config.db_path)?;
         store.bind_settlement_target(&config, false)?;
-        let adapter = match Adapter::load(&config.db_path) {
-            Ok(mut loaded) => {
+        let adapter = match Adapter::load_checked(&config.db_path) {
+            Ok((mut loaded, repaired)) => {
                 if loaded.writer != writer {
                     if writer.epoch > loaded.writer.epoch {
                         let current = loaded.writer.clone();
@@ -171,6 +171,8 @@ impl AdapterRuntime {
                     } else {
                         return Err(RuntimeError::Adapter(AdapterError::Fenced));
                     }
+                } else if repaired {
+                    loaded.persist(&writer, &config.db_path)?;
                 }
                 loaded
             }
@@ -209,11 +211,14 @@ impl AdapterRuntime {
     fn lock_tick(&self) -> Result<(DispatchLock, Adapter), RuntimeError> {
         let lock =
             DispatchLock::acquire(&self.config.db_path).map_err(|_| RuntimeError::DispatchLock)?;
-        let fresh = Adapter::load(&self.config.db_path)?;
+        let (mut fresh, repaired) = Adapter::load_checked(&self.config.db_path)?;
         if fresh.writer != self.writer {
             return Err(RuntimeError::Adapter(AdapterError::Fenced));
         }
         self.store.verify_settlement_target(&self.config)?;
+        if repaired {
+            fresh.persist(&self.writer, &self.config.db_path)?;
+        }
         Ok((lock, fresh))
     }
 

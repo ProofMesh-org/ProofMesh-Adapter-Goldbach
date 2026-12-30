@@ -391,6 +391,7 @@ impl Adapter {
         }
         let sub = self.submission_mut(&key)?;
         sub.status = SubmissionStatus::Reconciled;
+        sub.dispatch_conflicted = false;
         sub.last_error = None;
         sub.next_retry_at_ms = None;
         sub.updated_at_ms = now_ms;

@@ -1,4 +1,5 @@
 mod recovery;
+mod sender;
 mod submit;
 
 use super::delivery::TargetUse;
@@ -8,6 +9,7 @@ use crate::cutover_store::CutoverStore;
 use crate::http_client::{DispatchTarget, GatewayBridge, QueryStatusOutcome};
 use crate::problem_pass::{equal_shares, ratio_vector, StagedProblemPass};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 struct DispatchProgress {
@@ -16,7 +18,27 @@ struct DispatchProgress {
     deferred: usize,
     uncertain: usize,
     first_release_err: Option<RuntimeError>,
+    ratios: Option<BTreeMap<String, f64>>,
     release_errors: usize,
+}
+
+struct Receipt {
+    receipt_id: String,
+    source_sha256: String,
+    run_id: Option<u64>,
+    version: Option<u64>,
+    total_points: Option<f64>,
+}
+
+impl DispatchProgress {
+    fn release_error(&mut self, error: RuntimeError) -> Result<(), RuntimeError> {
+        if !matches!(error, RuntimeError::Transport(_)) {
+            return Err(error);
+        }
+        self.release_errors += 1;
+        self.first_release_err.get_or_insert(error);
+        Ok(())
+    }
 }
 
 impl AdapterRuntime {
@@ -45,10 +67,6 @@ impl AdapterRuntime {
         let mut progress = DispatchProgress::default();
         let recovered_acquiring = self.recover_dispatch_guards(ts, &mut progress).await?;
 
-        if self.store.load_roster()?.is_empty() {
-            let _ = self.sync_roster_from_host().await?;
-        }
-
         self.reconcile_pending_queries(bridge, ts, &mut progress)
             .await?;
         self.dispatch_candidates(bridge, ts, &recovered_acquiring, &mut progress)
@@ -76,8 +94,6 @@ impl AdapterRuntime {
                     && s.official_receipt.as_ref().is_some_and(|r| {
                         r.desk == expected_desk && r.receipt_id == pass.receipt_key
                     })
-                    && (self.config.desk == expected_desk
-                        || self.config.problems().contains(&expected_desk))
                     && s.project_id == work_track_id(&self.config.project_id, &pass.task_id)
             }) else {
                 continue;
@@ -88,7 +104,10 @@ impl AdapterRuntime {
             else {
                 continue;
             };
-            if target.target.desk_or(&self.config.desk) != expected_desk {
+            if target.target.desk_or(&self.config.desk) != expected_desk
+                || (target.target.binding.is_some()
+                    && bridge.check_checkout(&target.target).is_err())
+            {
                 continue;
             }
             if let QueryStatusOutcome::Found {
@@ -123,7 +142,18 @@ impl AdapterRuntime {
             uncertain,
             first_release_err,
             release_errors,
+            ..
         } = progress;
+        // Surface unresolved ownership only after every independent send,
+        // query and metadata repair has had a chance to finish.
+        if let Some(sub) = self
+            .adapter
+            .submissions
+            .values()
+            .find(|s| s.dispatch_conflicted)
+        {
+            return Err(AdapterError::ReceiptConflict(sub.key.clone()).into());
+        }
         if let Some(err) = first_release_err {
             eprintln!(
                 "goldbach-adapter dispatch tick completed with {release_errors} guard release error(s)"
@@ -179,24 +209,69 @@ impl AdapterRuntime {
                 sub.dispatch_prior_attempts = None;
                 sub.dispatch_prior_next_retry_at_ms = None;
                 sub.updated_at_ms = ts;
+                self.adapter.updated_at_ms = ts;
             }
         }
         self.adapter.persist(&self.writer, &self.config.db_path)?;
         Ok(())
     }
 
-    /// Atomically commit `Adapter` (`SubmissionStatus::Reconciled`) together with
-    /// inserting the newly captured `StagedProblemPass` into `staged_passes` in
-    /// one SQLite `BEGIN IMMEDIATE` transaction.
+    async fn commit_receipt(
+        &mut self,
+        target: &DispatchTarget,
+        receipt: Receipt,
+        ts: u64,
+        progress: &mut DispatchProgress,
+    ) -> Result<bool, RuntimeError> {
+        // Under the tick lock, freeze one capture-time split for all receipts.
+        if progress.ratios.is_none() {
+            let mut ratios = ratio_vector(&self.store.member_balances()?);
+            if ratios.is_empty() {
+                ratios = equal_shares(&self.capture_roster().await?);
+            }
+            progress.ratios = Some(ratios);
+        }
+        let prior = self.adapter.clone();
+        let result = self.persist_reconciled_with_staged_pass(
+            target,
+            receipt,
+            ts,
+            progress.ratios.as_ref().unwrap().clone(),
+        );
+        if let Err(error) = result {
+            // Restore the pre-receipt snapshot, including circuit counters and
+            // the guard. Only a conflict for this specific attempt is local.
+            self.adapter = prior;
+            let key = &target.submission_key;
+            if !matches!(&error, RuntimeError::Adapter(AdapterError::ReceiptConflict(k)) if k == key)
+            {
+                return Err(error);
+            }
+            let sub = self.adapter.submissions.get_mut(key).unwrap();
+            if !sub.dispatch_conflicted {
+                sub.dispatch_conflicted = true;
+                self.adapter.persist(&self.writer, &self.config.db_path)?;
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Commit the receipt and its staged pass in one SQLite transaction.
     fn persist_reconciled_with_staged_pass(
         &mut self,
         target: &DispatchTarget,
-        (receipt_key, source_sha256): (String, String),
-        run_id: Option<u64>,
-        version: Option<u64>,
-        total_points: Option<f64>,
+        receipt: Receipt,
         ts: u64,
+        ratios: BTreeMap<String, f64>,
     ) -> Result<(), RuntimeError> {
+        let Receipt {
+            receipt_id: receipt_key,
+            source_sha256,
+            run_id,
+            version,
+            total_points,
+        } = receipt;
         let desk = target.desk_or(&self.config.desk);
         self.adapter.record_desk_receipt(
             &self.writer,
@@ -207,11 +282,6 @@ impl AdapterRuntime {
             ts,
         )?;
         let now = ts as f64 / 1000.0;
-        let balances = self.store.member_balances()?;
-        let mut ratios = ratio_vector(&balances);
-        if ratios.is_empty() {
-            ratios = equal_shares(&self.store.load_roster()?);
-        }
         let pass = StagedProblemPass {
             receipt_key,
             task_id: target.task_id.clone(),

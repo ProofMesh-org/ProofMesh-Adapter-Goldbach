@@ -1,4 +1,4 @@
-use super::{AdapterRuntime, DispatchProgress, RuntimeError, TargetUse};
+use super::{AdapterRuntime, DispatchProgress, Receipt, RuntimeError, TargetUse};
 use crate::adapter::{Effect, GatewayFact, SubmissionStatus};
 use crate::http_client::{GatewayBridge, QueryStatusOutcome};
 use std::collections::BTreeSet;
@@ -54,8 +54,7 @@ impl AdapterRuntime {
                     eprintln!(
                         "goldbach-adapter failed to release acquiring guard {id} for {key}: {err}"
                     );
-                    progress.release_errors += 1;
-                    progress.first_release_err.get_or_insert(err.into());
+                    progress.release_error(err.into())?;
                     continue;
                 }
             }
@@ -101,6 +100,10 @@ impl AdapterRuntime {
             .filter_map(|s| Some((s.key.clone(), s.dispatch_guard_work_id.clone()?)))
             .collect();
         for (key, work_id) in stale_guards {
+            if self.sender_active(&key)? {
+                progress.deferred += 1;
+                continue;
+            }
             let guard = self.adapter.submissions.get(&key).unwrap().clone();
             if guard.dispatch_guard_project_id.as_deref() != Some(&self.config.project_id)
                 || guard.dispatch_guard_host_digest.as_deref()
@@ -110,8 +113,7 @@ impl AdapterRuntime {
             }
             if let Err(err) = self.release_submission_guard(&key, &work_id, ts).await {
                 eprintln!("goldbach-adapter failed to release stale guard for {key}: {err}");
-                progress.release_errors += 1;
-                progress.first_release_err.get_or_insert(err);
+                progress.release_error(err)?;
                 continue;
             }
         }
@@ -138,6 +140,12 @@ impl AdapterRuntime {
                     continue;
                 }
             }
+            // Probe before querying: a negative observation made while the
+            // CLI is running can be stale by the time it exits.
+            if self.sender_active(&key)? {
+                progress.uncertain += 1;
+                continue;
+            }
             let Some(candidate) = self
                 .build_dispatch_target(&key, TargetUse::Reconcile)
                 .await?
@@ -146,7 +154,17 @@ impl AdapterRuntime {
                 continue;
             };
             let target = candidate.target;
-            match bridge.query_status(&target).await {
+            if target.binding.is_some() && bridge.check_checkout(&target).is_err() {
+                progress.deferred += 1;
+                continue;
+            }
+            let status = bridge.query_status(&target).await;
+            if self.adapter.submissions[&key].dispatch_conflicted
+                && !matches!(status, QueryStatusOutcome::Found { .. })
+            {
+                continue;
+            }
+            match status {
                 QueryStatusOutcome::Found {
                     receipt_id,
                     source_sha256,
@@ -161,18 +179,22 @@ impl AdapterRuntime {
                         progress.uncertain += 1;
                         continue;
                     }
-                    let prior = self.adapter.clone();
-                    let committed = self.persist_reconciled_with_staged_pass(
-                        &target,
-                        (receipt_id, source_sha256),
-                        run_id,
-                        version,
-                        total_points,
-                        ts,
-                    );
-                    if let Err(error) = committed {
-                        self.adapter = prior;
-                        return Err(error);
+                    if !self
+                        .commit_receipt(
+                            &target,
+                            Receipt {
+                                receipt_id,
+                                source_sha256,
+                                run_id,
+                                version,
+                                total_points,
+                            },
+                            ts,
+                            progress,
+                        )
+                        .await?
+                    {
+                        continue;
                     }
                     if let Err(err) = self
                         .release_submission_guard(&key, &target.task_id, ts)
@@ -181,8 +203,7 @@ impl AdapterRuntime {
                         eprintln!(
                             "goldbach-adapter failed to release guard after query Found for {key}: {err}"
                         );
-                        progress.release_errors += 1;
-                        progress.first_release_err.get_or_insert(err);
+                        progress.release_error(err)?;
                     }
                     progress.reconciled += 1;
                 }
@@ -203,8 +224,7 @@ impl AdapterRuntime {
                         eprintln!(
                             "goldbach-adapter failed to release guard after query NotFound for {key}: {err}"
                         );
-                        progress.release_errors += 1;
-                        progress.first_release_err.get_or_insert(err);
+                        progress.release_error(err)?;
                     }
                 }
                 QueryStatusOutcome::Rejected { reason } => {
@@ -225,8 +245,7 @@ impl AdapterRuntime {
                         eprintln!(
                             "goldbach-adapter failed to release guard after query Rejected for {key}: {err}"
                         );
-                        progress.release_errors += 1;
-                        progress.first_release_err.get_or_insert(err);
+                        progress.release_error(err)?;
                     }
                 }
                 QueryStatusOutcome::Unavailable => {

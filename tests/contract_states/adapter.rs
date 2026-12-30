@@ -237,6 +237,8 @@ fn adapter_with_status(status: SubmissionStatus) -> (Adapter, Writer, String, St
         dispatch_prior_attempts: None,
         dispatch_prior_next_retry_at_ms: None,
         dispatch_account: None,
+        dispatch_binding: None,
+        dispatch_conflicted: false,
         withdrawn,
         superseded_by_version,
         created_at_ms: 1,

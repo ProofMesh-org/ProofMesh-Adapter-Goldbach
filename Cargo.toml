@@ -20,3 +20,6 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 axum = "0.8"
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

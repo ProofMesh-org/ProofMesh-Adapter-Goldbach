@@ -21,6 +21,7 @@ impl GoldbachCliBridge {
             &["status", "--json"],
             self.status_timeout,
             MAX_API_RESPONSE_BYTES,
+            None,
         ) else {
             return QueryStatusOutcome::Unavailable;
         };
