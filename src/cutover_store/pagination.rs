@@ -2,6 +2,7 @@
 use super::{
     settlement, table_exists, CutoverStore, ScoreLedgerEvent, StagedProblemPass, StoreError,
 };
+use crate::goldbach_report::settlement::previous_settle_key;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -214,6 +215,21 @@ impl PendingEvents {
                     |row| row.get(0),
                 )?;
                 if !pushed {
+                    continue;
+                }
+            } else if let Some(previous) =
+                previous_settle_key(&event.idempotency_key, &event.member_id)
+            {
+                // Corrections have no reversal_of. Follow the two unique keys
+                // at delivery time, even if the reversal was on an earlier page.
+                let mut acknowledged = self.db.prepare_cached(
+                    "SELECT 1 FROM score_ledger_events p
+                     JOIN score_ledger_events r ON r.reversal_of = p.event_id
+                     WHERE p.idempotency_key = ?1 AND p.member_id = ?2
+                       AND p.source = 'problem_pass' AND r.source = 'reversal'
+                       AND p.host_pushed_at IS NOT NULL AND r.host_pushed_at IS NOT NULL",
+                )?;
+                if !acknowledged.exists(params![previous, event.member_id])? {
                     continue;
                 }
             }

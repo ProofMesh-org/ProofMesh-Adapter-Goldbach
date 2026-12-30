@@ -48,6 +48,80 @@ fn reverse(store: &CutoverStore, desk: &str, receipt: &str) {
 const FORMER: &str = "settlement_member_not_in_project";
 
 #[tokio::test]
+async fn correction_waits_for_rejected_reversal_across_pages_and_restart() {
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    let (url, _stop) = spawn_router(mock_host_router(host.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parked(&tmp.path().join("correction.db"), &url);
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    post(&rt.store, "D1", "A", "alice");
+    let first = rt.settle_tick(&[], 11.).await.unwrap();
+    assert_eq!(first["host_events_pushed"], 1);
+    let original = rt.store.list_ledger_events().unwrap().remove(0);
+    assert_eq!(original.host_pushed_at, Some(11.));
+
+    reverse(&rt.store, "D1", "A");
+    let reversal = rt.store.unpushed_ledger_events().unwrap().remove(0);
+    assert_eq!(reversal.reversal_of.as_ref(), Some(&original.event_id));
+    host.lock().unwrap().settlement_reject_keys.insert(
+        reversal.idempotency_key.clone(),
+        (StatusCode::FORBIDDEN, json!({"error": FORMER})),
+    );
+    // Force the correction onto the next 64-row page. An independent
+    // first credit after it must still drain, even with a generation-like ID.
+    for i in 0..66 {
+        post(&rt.store, "D1", &format!("B{i}"), "bob");
+    }
+    post(&rt.store, "D1", "A", "alice");
+    post(&rt.store, "D1", "C", "carol:g2");
+    let tick = rt.settle_tick(&[], 12.).await.unwrap();
+    assert_eq!(tick["host_push_errors"], 1);
+    assert_eq!(tick["host_events_pushed"], 67);
+    let pending = rt.store.unpushed_ledger_events().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0], reversal);
+    assert_eq!(pending[1].idempotency_key, "D1:A:settle:alice:g2");
+    {
+        let mut h = host.lock().unwrap();
+        assert_eq!(h.settlement_attempts, h.settlement_events.len() + 1);
+        assert_eq!(h.settlement_events.len(), 68);
+        assert!(h.settlement_events[1..67]
+            .iter()
+            .all(|e| e["member_id"] == "bob"));
+        assert_eq!(h.settlement_events.last().unwrap()["member_id"], "carol:g2");
+        h.settlement_reject_keys.insert(
+            reversal.idempotency_key.clone(),
+            (StatusCode::UNPROCESSABLE_ENTITY, json!({})),
+        );
+    }
+    drop(rt);
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let retry = rt.settle_tick(&[], 13.).await.unwrap();
+    assert_eq!(retry["host_push_errors"], 1);
+    assert_eq!(retry["host_events_pushed"], 0);
+    assert_eq!(rt.store.unpushed_ledger_events().unwrap(), pending);
+    host.lock().unwrap().settlement_reject_keys.clear();
+
+    let recovered = rt.settle_tick(&[], 14.).await.unwrap();
+    assert_eq!(recovered["host_events_pushed"], 2);
+    assert_eq!(recovered["host_push_errors"], 0);
+    assert!(rt.store.unpushed_ledger_events().unwrap().is_empty());
+    let h = host.lock().unwrap();
+    assert_eq!(h.settlement_attempts, h.settlement_events.len() + 2);
+    let alice: Vec<_> = h
+        .settlement_events
+        .iter()
+        .filter(|event| event["member_id"] == "alice")
+        .collect();
+    assert_eq!(alice.len(), 3);
+    assert_eq!(alice[1]["event_id"], reversal.event_id);
+    assert_eq!(alice[2]["event_id"], pending[1].event_id);
+    let balance: f64 = alice.iter().map(|e| e["points"].as_f64().unwrap()).sum();
+    assert_eq!(balance, 5.);
+    assert_eq!(rt.store.member_balances().unwrap()["alice"], balance);
+}
+
+#[tokio::test]
 async fn membership_403_is_local_to_credit_or_reversal_and_retries_in_order() {
     let host = Arc::new(Mutex::new(MockHostState::default()));
     let (url, _stop) = spawn_router(mock_host_router(host.clone())).await;
@@ -250,6 +324,17 @@ async fn wire_limits_preserve_full_local_generations_and_exact_retry_ack() {
     let more = rt.store.unpushed_ledger_events().unwrap();
     assert_eq!(more[0].reversal_of.as_ref(), Some(&correction.event_id));
     assert_eq!(more[1].idempotency_key, format!("{base}:g3"));
+    // The g1 reversal is acknowledged. Only the full local g2 key resolves
+    // the outstanding reversal that must block g3, even though Host saw a hash.
+    host.lock().unwrap().settlement_reject_keys.insert(
+        more[0].idempotency_key.clone(),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!({})),
+    );
+    let blocked = rt.settle_tick(&[], 22.5).await.unwrap();
+    assert_eq!(blocked["host_push_errors"], 1);
+    assert_eq!(blocked["host_events_pushed"], 0);
+    assert_eq!(rt.store.unpushed_ledger_events().unwrap(), more);
+    host.lock().unwrap().settlement_reject_keys.clear();
     // UTF-8 byte lengths matter. The reversal has a short key and a long subject.
     for length in [55, 56] {
         let desk = "s".repeat(length);
