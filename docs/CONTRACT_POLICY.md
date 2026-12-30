@@ -1,7 +1,7 @@
 # 接口契约管理策略
 
 本仓对外可见的契约面涵盖环境变量、出站 HTTP 路由、CLI 子命令/退出码/stdin 上限、
-子进程与透传环境变量边界、线上状态机迁移、以及源码文件体量棘轮。它们均由**代码派生、
+子进程与透传环境变量边界、以及线上状态机迁移。它们均由**代码派生、
 CI 强校验**，手写文档只负责语义与决策，不重复列举名字。
 
 ## 单一事实源
@@ -13,7 +13,6 @@ CI 强校验**，手写文档只负责语义与决策，不重复列举名字。
 | CLI 子命令、退出码 0/1/2、stdin 上限（`preview` 16 KiB + `replay` 1 MiB） | `src/main.rs`（AST 精确求值全部 `read_limited(...)`） | `contracts/interface.json` (`cli`) | `python3 tools/contract_dump.py --check` |
 | 子进程与跨 `.env_clear()` 透传环境变量（`git` 透传 `PATH`；`goldbach` CLI 透传 `SAFE_CLI_ENV_KEYS` + `GOLDBACH_SITE`） | `src/http_client/` 的 `Command::new(...)` 与 `SAFE_CLI_ENV_KEYS` | `contracts/interface.json` (`subprocesses`, `passthrough_env`) | `python3 tools/contract_dump.py --check` |
 | 线上状态机迁移矩阵（10 态 `SubmissionStatus` 可达矩阵 + `SubmissionStatus x GatewayFact` 动作矩阵 + 3 态 `DispatchGuardPhase`） | `src/adapter/`、`src/runtime.rs` | `contracts/states.json` (schema v2) | `cargo test --locked --test contract_states` |
-| Rust 源码单文件体量棘轮（新文件 `<= 1000` 行，存量超限文件只减不增） | `src/**/*.rs` + `loc-ratchet.toml` | `loc-ratchet.toml` | `python3 scripts/check_loc_ratchet.py` |
 | 本地持久化结构 | `src/cutover_store.rs` | 待补（阶段 2） | — |
 | `status` 输出字段 | `src/runtime.rs` | 待补（阶段 2） | — |
 
@@ -31,9 +30,6 @@ git diff contracts/                      # 审阅：这是接口变更的公开�
 # 改了状态机之后
 UPDATE_CONTRACT=1 cargo test --offline --locked --test contract_states
 git diff contracts/states.json
-
-# 改了 src/**/*.rs 源码体量之后
-python3 scripts/check_loc_ratchet.py
 ```
 
 `contracts/*.json` 禁止手改；任何手改都会在下次 `--check` 或 `contract_states` 测试时被判漂移。
