@@ -173,7 +173,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/site.rs",
       "path": "/api/task",
       "templated": false
     },
@@ -182,7 +182,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}",
       "templated": true
     },
@@ -191,7 +191,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/deliveries",
       "templated": true
     },
@@ -200,7 +200,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/deliveries/{delivery_id}",
       "templated": true
     },
@@ -209,7 +209,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/roster",
       "templated": true
     },
@@ -219,7 +219,7 @@
         "GET",
         "POST"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/work",
       "templated": true
     },
@@ -228,7 +228,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/work/{work_id}",
       "templated": true
     },
@@ -237,7 +237,7 @@
       "methods": [
         "POST"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/work/{work_id}/dispatch-guard",
       "templated": true
     },
@@ -246,7 +246,7 @@
       "methods": [
         "POST"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/work/{work_id}/dispatch-guard/release",
       "templated": true
     },
@@ -255,7 +255,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/site.rs",
       "path": "/problems/{slug}/api/task",
       "templated": true
     }
@@ -283,11 +283,11 @@
   "subprocesses": [
     {
       "binary": "${PROOFMESH_RUST_GOLDBACH_CLI}",
-      "module": "src/http_client.rs"
+      "module": "src/http_client/cli.rs"
     },
     {
       "binary": "git",
-      "module": "src/http_client.rs"
+      "module": "src/http_client/cli/checkout.rs"
     }
   ]
 }

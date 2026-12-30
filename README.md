@@ -36,11 +36,11 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 | --- | --- | --- |
 | `src/goldbach_retry.rs` | `pm-domain/src/goldbach_retry.rs` | 指数退避策略 `Backoff` 与重试窗口计算；未知结果不自动重试 |
 
-早期 v1 兼容桩（`goldbach_outbox` / `goldbach_receipt` / `submission_identity`）已在 Wave 2 退役清理；离线筛选与回放统一由 `preview` 与 `src/adapter.rs` 强类型状态机承担。
+早期 v1 兼容桩（`goldbach_outbox` / `goldbach_receipt` / `submission_identity`）已在 Wave 2 退役清理；离线筛选与回放统一由 `preview` 与 `src/adapter/` 强类型状态机承担。
 
 ## 新离线状态机
 
-`src/adapter.rs` 把新的事件入口做成强类型、可持久化状态机，CLI 走 `replay`。
+`src/adapter/` 把新的事件入口做成强类型、可持久化状态机，CLI 走 `replay`。
 
 ### 1. 事件筛选：先授权，再谈提交
 
@@ -101,7 +101,7 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 | `src/goldbach_report.rs` + `src/goldbach_report/settlement.rs` | `pm-data/src/goldbach_report/*` | `UNIT_SCALE` 权重守恒、HMAC-SHA256 签名、`{desk}:{submission_id}:settle:{member}`、`:g2/:g3` 更正代次与 `reversal:{event_id}` 冲销 |
 | `src/reflux_congestion.rs` / `src/task_breaker.rs` | `pm-data/src/reflux_congestion.rs` / `task_breaker.rs` | 拥塞接管清单与毒题熔断快照，持久化至本地 SQLite |
 | `src/cutover_store.rs` | 扩展 `dev` 本地 SQLite 存储 | 共享适配器 SQLite 库（`BEGIN IMMEDIATE` + `synchronous=FULL` + append-only 触发器） |
-| `src/http_client.rs` + `src/runtime.rs` | 对齐 `pm-router/src/routes/projects.rs`、`host_sync.rs`、`proofmesh_report.rs` | 只调用真实出站面：ProofMesh Host 的 `/api/v4/projects*`（含 `dispatch-guard`）与 `PROOFMESH_SETTLEMENT_SINK_URL`，Goldbach 主站的 `GET /api/task` 与签名 `POST /api/internal/proofmesh/distributions`，以及受控 `goldbach` CLI。严禁跨信任域回退 Token，严禁自动重试 POST |
+| `src/http_client/` + `src/runtime.rs` | 对齐 `pm-router/src/routes/projects.rs`、`host_sync.rs`、`proofmesh_report.rs` | 只调用真实出站面：ProofMesh Host 的 `/api/v4/projects*`（含 `dispatch-guard`）与 `PROOFMESH_SETTLEMENT_SINK_URL`，Goldbach 主站的 `GET /api/task` 与签名 `POST /api/internal/proofmesh/distributions`，以及受控 `goldbach` CLI。严禁跨信任域回退 Token，严禁自动重试 POST |
 
 ### 在线运行时的边界：网络、凭据、写入、重试
 

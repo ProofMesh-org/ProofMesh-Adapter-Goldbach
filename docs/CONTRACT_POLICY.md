@@ -9,10 +9,10 @@ CI 强校验**，手写文档只负责语义与决策，不重复列举名字。
 | 契约面 | 事实源 | 落盘产物 | 校验方式 |
 | --- | --- | --- | --- |
 | 适配器配置环境变量（`PROOFMESH_`/`GOLDBACH_` 前缀） | `src/config.rs` 的 `env::var` / `*_env("NAME")` | `contracts/interface.json` (`env`) | `python3 tools/contract_dump.py --check` |
-| 出站 HTTP（静态/模板 `/api/*`、`/problems/*`、`*_PATH` 常量，以及动态结算 `POST ${PROOFMESH_SETTLEMENT_SINK_URL}`） | `src/http_client.rs`、`src/goldbach_report.rs` 的调用点与 `*_PATH` 常量 | `contracts/interface.json` (`http_outbound`) | `python3 tools/contract_dump.py --check`（含 `declared_only: true` 零容忍门禁） |
+| 出站 HTTP（静态/模板 `/api/*`、`/problems/*`、`*_PATH` 常量，以及动态结算 `POST ${PROOFMESH_SETTLEMENT_SINK_URL}`） | `src/http_client/`、`src/goldbach_report.rs` 的调用点与 `*_PATH` 常量 | `contracts/interface.json` (`http_outbound`) | `python3 tools/contract_dump.py --check`（含 `declared_only: true` 零容忍门禁） |
 | CLI 子命令、退出码 0/1/2、stdin 上限（`preview` 16 KiB + `replay` 1 MiB） | `src/main.rs`（AST 精确求值全部 `read_limited(...)`） | `contracts/interface.json` (`cli`) | `python3 tools/contract_dump.py --check` |
-| 子进程与跨 `.env_clear()` 透传环境变量（`git` 透传 `PATH`；`goldbach` CLI 透传 `SAFE_CLI_ENV_KEYS` + `GOLDBACH_SITE`） | `src/http_client.rs` 的 `Command::new(...)` 与 `SAFE_CLI_ENV_KEYS` | `contracts/interface.json` (`subprocesses`, `passthrough_env`) | `python3 tools/contract_dump.py --check` |
-| 线上状态机迁移矩阵（10 态 `SubmissionStatus` 可达矩阵 + `SubmissionStatus x GatewayFact` 动作矩阵 + 3 态 `DispatchGuardPhase`） | `src/adapter.rs`、`src/adapter/facts.rs`、`src/runtime.rs` | `contracts/states.json` (schema v2) | `cargo test --locked --test contract_states` |
+| 子进程与跨 `.env_clear()` 透传环境变量（`git` 透传 `PATH`；`goldbach` CLI 透传 `SAFE_CLI_ENV_KEYS` + `GOLDBACH_SITE`） | `src/http_client/` 的 `Command::new(...)` 与 `SAFE_CLI_ENV_KEYS` | `contracts/interface.json` (`subprocesses`, `passthrough_env`) | `python3 tools/contract_dump.py --check` |
+| 线上状态机迁移矩阵（10 态 `SubmissionStatus` 可达矩阵 + `SubmissionStatus x GatewayFact` 动作矩阵 + 3 态 `DispatchGuardPhase`） | `src/adapter/`、`src/runtime.rs` | `contracts/states.json` (schema v2) | `cargo test --locked --test contract_states` |
 | Rust 源码单文件体量棘轮（新文件 `<= 1000` 行，存量超限文件只减不增） | `src/**/*.rs` + `loc-ratchet.toml` | `loc-ratchet.toml` | `python3 scripts/check_loc_ratchet.py` |
 | 本地持久化结构 | `src/cutover_store.rs` | 待补（阶段 2） | — |
 | `status` 输出字段 | `src/runtime.rs` | 待补（阶段 2） | — |
@@ -84,10 +84,10 @@ desk/gap/submission_id/run_id/version、`total` 缩放、成员 uid/login/weight
 
 ## 合并冲突时怎么办
 
-同一批合并里若别的 PR 改了 `src/config.rs`、`src/http_client.rs`、`src/main.rs`，合并后的
+同一批合并里若别的 PR 改了 `src/config.rs`、`src/http_client/`、`src/main.rs`，合并后的
 `contracts/interface.json` 必然过期，CI 的 `interface contract drift` 步骤会红——这是闸在工作，
 不是误报。处理方式只有一条：在合并后的树上重新运行 `python3 tools/contract_dump.py` 与
 `python3 tools/contract_dump.py --check`，审阅 `git diff contracts/` 里新增/删除的 env、路由、
 子命令、透传键或子进程，再提交。
 
-实例：接口迁移涉及 `config.rs` 或 `http_client.rs` 时，合并后的 `dev` CI 会通过契约生成检查发现漂移。处理方式是在合并后的树上重新运行生成脚本，审阅环境变量与出站路由变化。
+实例：接口迁移涉及 `config.rs` 或 `http_client/` 时，合并后的 `dev` CI 会通过契约生成检查发现漂移。处理方式是在合并后的树上重新运行生成脚本，审阅环境变量与出站路由变化。

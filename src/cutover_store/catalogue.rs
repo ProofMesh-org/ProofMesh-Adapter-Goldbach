@@ -1,0 +1,251 @@
+use super::{table_exists, CachedGap, CutoverStore, StoreError, SyncCheckpoint};
+use crate::goldbach_gap::PublicGap;
+use crate::goldbach_report::Roster;
+use crate::goldbach_sync::{Progress, Source};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+impl CutoverStore {
+    pub fn load_sync_checkpoint(&self, source: Source) -> Result<SyncCheckpoint, StoreError> {
+        let db = self.connect()?;
+        if self.read_only && !table_exists(&db, "sync_checkpoints")? {
+            let progress = Progress::read(&Value::Null)
+                .ok_or_else(|| StoreError::Decode("default progress failed".into()))?;
+            return Ok(SyncCheckpoint {
+                source: source.key().to_string(),
+                version: 0,
+                progress,
+            });
+        }
+        let row: Option<(i64, String)> = db
+            .query_row(
+                "SELECT version, progress_json FROM sync_checkpoints WHERE source=?1",
+                [source.key()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((version, raw)) = row else {
+            let progress = Progress::read(&Value::Null)
+                .ok_or_else(|| StoreError::Decode("default progress failed".into()))?;
+            return Ok(SyncCheckpoint {
+                source: source.key().to_string(),
+                version: 0,
+                progress,
+            });
+        };
+        let value: Value = serde_json::from_str(&raw)?;
+        let progress = Progress::read(&value)
+            .ok_or_else(|| StoreError::Decode("unsupported sync checkpoint schema".into()))?;
+        Ok(SyncCheckpoint {
+            source: source.key().to_string(),
+            version,
+            progress,
+        })
+    }
+
+    pub fn save_sync_checkpoint_cas(
+        &self,
+        source: Source,
+        expected_version: i64,
+        progress: &Progress,
+    ) -> Result<i64, StoreError> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw = serde_json::to_string(progress)?;
+        let next_version = expected_version
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Conflict("sync checkpoint version overflow".into()))?;
+        let changed = if expected_version == 0 {
+            tx.execute(
+                "INSERT OR IGNORE INTO sync_checkpoints(source, version, progress_json)
+                 VALUES(?1, 1, ?2)",
+                params![source.key(), raw],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE sync_checkpoints SET version=?3, progress_json=?2
+                 WHERE source=?1 AND version=?4",
+                params![source.key(), raw, next_version, expected_version],
+            )?
+        };
+        if changed != 1 {
+            return Err(StoreError::Conflict("sync checkpoint changed".into()));
+        }
+        tx.commit()?;
+        Ok(next_version)
+    }
+
+    pub fn upsert_catalogue_items(&self, items: &[CachedGap]) -> Result<(), StoreError> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO catalogue_cache
+                    (task_id, problem, revision, listed, points, readiness, gap_json, metadata_json, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(task_id) DO UPDATE SET
+                    problem=excluded.problem,
+                    revision=excluded.revision,
+                    listed=excluded.listed,
+                    points=excluded.points,
+                    readiness=excluded.readiness,
+                    gap_json=COALESCE(excluded.gap_json, catalogue_cache.gap_json),
+                    metadata_json=excluded.metadata_json,
+                    updated_at=excluded.updated_at",
+            )?;
+            for item in items {
+                let gap_json = item.gap.as_ref().map(serde_json::to_string).transpose()?;
+                let meta_json = serde_json::to_string(&item.metadata)?;
+                stmt.execute(params![
+                    item.task_id,
+                    item.problem,
+                    item.revision,
+                    i64::from(item.listed),
+                    item.points,
+                    item.readiness,
+                    gap_json,
+                    meta_json,
+                    item.updated_at
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_catalogue_cache(&self) -> Result<BTreeMap<String, CachedGap>, StoreError> {
+        let db = self.connect()?;
+        let mut stmt = db.prepare(
+            "SELECT task_id, problem, revision, listed, points, readiness, gap_json, metadata_json, updated_at
+             FROM catalogue_cache ORDER BY task_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, f64>(8)?,
+            ))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (
+                task_id,
+                problem,
+                revision,
+                listed,
+                points,
+                readiness,
+                gap_raw,
+                meta_raw,
+                updated_at,
+            ) = row?;
+            let gap = gap_raw
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()?
+                .and_then(|v| {
+                    Some(PublicGap {
+                        task_id: v.get("task_id")?.as_str()?.to_string(),
+                        module_name: v.get("module_name")?.as_str()?.to_string(),
+                        frozen_statement: v.get("frozen_statement")?.as_str()?.to_string(),
+                        imports: v
+                            .get("imports")?
+                            .as_array()?
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect(),
+                    })
+                });
+            let metadata: Value = serde_json::from_str(&meta_raw)?;
+            out.insert(
+                task_id.clone(),
+                CachedGap {
+                    task_id,
+                    problem,
+                    revision,
+                    listed,
+                    points,
+                    readiness,
+                    gap,
+                    metadata,
+                    updated_at,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn imported_gap_ids(&self, project_id: &str) -> Result<BTreeSet<String>, StoreError> {
+        let db = self.connect()?;
+        let mut stmt = db.prepare("SELECT gap_id FROM imported_work WHERE project_id=?1")?;
+        let rows = stmt.query_map([project_id], |r| r.get::<_, String>(0))?;
+        let mut ids = BTreeSet::new();
+        for row in rows {
+            ids.insert(row?);
+        }
+        Ok(ids)
+    }
+
+    pub fn record_imported_work(
+        &self,
+        gap_id: &str,
+        project_id: &str,
+        work_id: &str,
+        now: f64,
+    ) -> Result<(), StoreError> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO imported_work(gap_id, project_id, work_id, imported_at)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![gap_id, project_id, work_id, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_roster(&self, roster: &Roster) -> Result<(), StoreError> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM cluster_roster", [])?;
+        {
+            let mut stmt =
+                tx.prepare("INSERT INTO cluster_roster(member_id, uid, login) VALUES(?1, ?2, ?3)")?;
+            for (member_id, (uid, login)) in roster {
+                stmt.execute(params![member_id, *uid as i64, login])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_roster(&self) -> Result<Roster, StoreError> {
+        let db = self.connect()?;
+        if self.read_only && !table_exists(&db, "cluster_roster")? {
+            return Ok(Roster::new());
+        }
+        let mut stmt = db.prepare("SELECT member_id, uid, login FROM cluster_roster")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut roster = Roster::new();
+        for row in rows {
+            let (member_id, uid, login) = row?;
+            if uid >= 0 {
+                roster.insert(member_id, (uid as u64, login));
+            }
+        }
+        Ok(roster)
+    }
+}
