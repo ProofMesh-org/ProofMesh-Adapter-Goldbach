@@ -20,3 +20,66 @@ jobs:
       - run: cargo test --locked
       - name: interface contract drift
         run: python3 tools/contract_dump.py --check
+
+  staging-build:
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - name: Build staging archive
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+          cargo build --release --locked --target x86_64-unknown-linux-musl --bin pm-goldbach-adapter
+          cd "$RUNNER_TEMP"
+          install -D -m755 "$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/pm-goldbach-adapter" bin/pm-goldbach-adapter
+          strip bin/pm-goldbach-adapter
+          if readelf -l bin/pm-goldbach-adapter | grep INTERP; then exit 1; fi
+          sha256sum bin/pm-goldbach-adapter > bin/pm-goldbach-adapter.sha256
+          tar czf adapter.tgz bin/pm-goldbach-adapter bin/pm-goldbach-adapter.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: staging-adapter
+          path: ${{ runner.temp }}/adapter.tgz
+          if-no-files-found: error
+          retention-days: 2
+
+  staging-deploy:
+    needs: [test, staging-build]
+    if: github.ref == 'refs/heads/dev' && github.event_name != 'pull_request'
+    environment: staging
+    concurrency:
+      group: staging-adapter
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: staging-adapter
+      - name: Deploy adapter to staging Compose
+        env:
+          KEY: ${{ secrets.STAGING_ADAPTER_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.STAGING_ADAPTER_KNOWN_HOSTS }}
+          HOST: ${{ vars.STAGING_ADAPTER_HOST }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -f "$dir/key" "$dir/hosts"; rmdir "$dir"' EXIT
+          printf '%s\n' "$KEY" > "$dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$dir/hosts"
+          ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$dir/hosts" -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+            -i "$dir/key" "proofmesh-deploy@${HOST}" "compose-v1 adapter $GITHUB_SHA" < adapter.tgz
