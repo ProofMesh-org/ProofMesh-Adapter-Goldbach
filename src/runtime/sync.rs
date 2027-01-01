@@ -133,13 +133,15 @@ impl AdapterRuntime {
                     .ok_or_else(|| RuntimeError::Catalogue("list_work: invalid work_id".into()))?;
                 ids.insert(id.to_owned());
             }
-            if page["next_after"].is_null() {
-                return Ok(ids);
+            // Legacy single-page replies omit the cursor. Once pagination
+            // starts, only an explicit null confirms a complete snapshot.
+            let next = match page.get("next_after") {
+                None if after.is_none() => return Ok(ids),
+                Some(Value::Null) => return Ok(ids),
+                cursor => cursor.and_then(Value::as_str),
             }
-            let next = page["next_after"]
-                .as_str()
-                .filter(|cursor| !cursor.trim().is_empty() && !items.is_empty())
-                .ok_or_else(|| RuntimeError::Catalogue("list_work: invalid next_after".into()))?;
+            .filter(|cursor| !cursor.trim().is_empty() && !items.is_empty())
+            .ok_or_else(|| RuntimeError::Catalogue("list_work: invalid next_after".into()))?;
             if !cursors.insert(next.to_owned()) {
                 return Err(RuntimeError::Catalogue(
                     "list_work: repeated next_after".into(),

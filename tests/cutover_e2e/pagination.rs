@@ -43,6 +43,8 @@ async fn incomplete_second_work_page_preserves_monitor_membership_and_checkpoint
         json!({}),
         json!({"items":null}),
         json!({"items":[{}]}),
+        json!({"items":[{"work_id":"L-b"}]}),
+        json!({"items":[]}),
         json!({"items":[{"work_id":"L-b"}],"next_after":"L-a"}),
         json!({"items":[],"next_after":"L-a"}),
         json!({"items":[],"next_after":123}),
