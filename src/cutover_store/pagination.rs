@@ -51,6 +51,7 @@ impl CutoverStore {
     pub(crate) fn pending_passes(
         &self,
         rechecks: &[(&str, &str)],
+        now: f64,
     ) -> Result<PendingPasses, StoreError> {
         // Freezing, retries and metadata repair all change updated_at. Snapshot
         // only the ordered keys under the dispatch lock so none can move ahead
@@ -58,15 +59,25 @@ impl CutoverStore {
         let mut db = self.connect()?;
         db.execute_batch("PRAGMA temp_store=FILE")?;
         let tx = db.transaction()?;
-        tx.execute_batch(&format!(
+        tx.execute_batch(
             "CREATE TEMP TABLE pass_queue (
                 updated_at REAL, desk TEXT, receipt_key TEXT, recheck INTEGER,
                 PRIMARY KEY(updated_at, desk, receipt_key)
-             ) WITHOUT ROWID;
-             INSERT INTO pass_queue
-             SELECT updated_at, desk, receipt_key, 0
-             FROM staged_passes INDEXED BY idx_staged_pending WHERE {PENDING};"
-        ))?;
+             ) WITHOUT ROWID;",
+        )?;
+        // Skip cooled keys before paging their bodies. Explicit rechecks below
+        // bypass only this per-batch delay, never the site-wide Retry-After.
+        tx.execute(
+            &format!(
+                "INSERT INTO pass_queue
+                 SELECT updated_at, desk, receipt_key, 0
+                 FROM staged_passes INDEXED BY idx_staged_pending WHERE {PENDING}
+                 AND NOT EXISTS (SELECT 1 FROM distribution_polls p
+                     WHERE p.desk=staged_passes.desk AND p.receipt_key=staged_passes.receipt_key
+                     AND p.next_poll_at > ?1)"
+            ),
+            [now],
+        )?;
         {
             // Exact primary-key lookups also coalesce duplicates and overlap.
             let mut insert = tx.prepare(

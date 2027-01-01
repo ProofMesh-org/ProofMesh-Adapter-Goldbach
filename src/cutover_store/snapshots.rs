@@ -6,6 +6,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 impl CutoverStore {
+    pub(crate) fn distribution_retry_after(&self) -> Result<f64, StoreError> {
+        Ok(self
+            .load_snapshot("distribution_retry_after")?
+            .unwrap_or(0.))
+    }
+
+    pub(crate) fn defer_distributions(&self, now: f64, delay: f64) -> Result<(), StoreError> {
+        self.save_snapshot("distribution_retry_after", &(now + delay), now)
+    }
+
     pub fn load_congestion_snapshot(&self) -> Result<CongestionSnapshot, StoreError> {
         self.load_snapshot("reflux_congestion")
             .map(|opt| opt.unwrap_or_else(CongestionSnapshot::empty))

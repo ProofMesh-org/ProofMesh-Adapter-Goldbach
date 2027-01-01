@@ -19,6 +19,10 @@ fn persist_staged_pass(
 ) -> Result<(), StoreError> {
     let updated = serde_json::to_string(item)?;
     tx.execute(
+        "DELETE FROM distribution_polls WHERE desk=?1 AND receipt_key=?2",
+        params![desk, submission_id],
+    )?;
+    tx.execute(
         "UPDATE staged_passes SET data_json=?3, updated_at=?4, version=version+1
          WHERE desk=?1 AND receipt_key=?2",
         params![desk, submission_id, updated, now],

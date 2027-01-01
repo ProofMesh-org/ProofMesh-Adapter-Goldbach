@@ -51,6 +51,7 @@ pub(super) fn mock_goldbach_router(state: Arc<Mutex<MockGoldbachState>>) -> Rout
                  headers: HeaderMap,
                  body: Bytes| async move {
                     let mut guard = st.lock().unwrap();
+                    guard.distribution_attempts += 1;
                     if headers
                         .get(header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())

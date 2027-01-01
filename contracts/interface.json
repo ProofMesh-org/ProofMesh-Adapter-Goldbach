@@ -96,6 +96,9 @@
     "PROOFMESH_GOLDBACH_TASK_GATEWAY": [
       "src/config/environment.rs"
     ],
+    "PROOFMESH_GOLDBACH_V4_STATIC_MIRROR": [
+      "src/config/environment.rs"
+    ],
     "PROOFMESH_MANIFEST_VERSION": [
       "src/config/environment.rs"
     ],

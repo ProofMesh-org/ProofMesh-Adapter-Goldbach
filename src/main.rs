@@ -180,7 +180,7 @@ fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
                     .await
                     .map_err(|e| e.to_string())?;
                 let settle = runtime
-                    .settle_tick(&[], s)
+                    .settle_tick(&[], now_secs())
                     .await
                     .map_err(|e| e.to_string())?;
                 let congestion = runtime

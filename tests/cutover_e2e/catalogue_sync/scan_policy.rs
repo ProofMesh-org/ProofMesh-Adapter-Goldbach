@@ -167,3 +167,83 @@ async fn resumed_full_scan_keeps_its_import_limit() {
     assert_eq!(state.lock().unwrap().works.len(), 2);
     assert_eq!(*calls.lock().unwrap(), ["L-open-a", "L-open-b", "L-open-b"]);
 }
+
+#[tokio::test]
+async fn monitor_only_skips_complete_and_compact_gaps_but_keeps_host_withdrawals() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (site, _s) = spawn_router(quota_site(calls.clone(), &[])).await;
+    let state = Arc::new(Mutex::new(MockHostState::default()));
+    let (host, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(tmp.path().join("monitor.db"), &host, &site);
+    cfg.v4_static_mirror = false;
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let bridge =
+        MockGatewayBridge::new(SubmitOutcome::OutcomeUnknown, QueryStatusOutcome::NotFound);
+    assert_eq!(rt.sync_tick(&bridge, 1000.).await.unwrap()["imported"], 0);
+    assert!(state.lock().unwrap().works.is_empty());
+    assert_eq!(rt.status_summary().unwrap()["v4_static_mirror"], false);
+
+    // A legitimate existing Host item must still get detail-based closure checks.
+    state
+        .lock()
+        .unwrap()
+        .works
+        .push(json!({"work_id":"L-first"}));
+    let catalogue = CompactCatalogue {
+        ids: &["L-first", "L-goldbach-cut-unused", "L-erdos-new"],
+        revision: 'b',
+    };
+    let full = rt.sync_tick(&catalogue, 1300.).await.unwrap();
+    assert_eq!(full["imported"], 0);
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(rt.sync_tick(&catalogue, 1320.).await.unwrap()["checked"], 1);
+    assert_eq!(*calls.lock().unwrap(), ["L-first"]);
+    assert!(!rt.store.load_catalogue_cache().unwrap()["L-first"].listed);
+    assert_eq!(state.lock().unwrap().works.len(), 1);
+}
+
+#[tokio::test]
+async fn disabling_mirror_during_a_rate_limited_scan_cannot_resume_imports() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (site, _s) = spawn_router(quota_site(calls.clone(), &[2])).await;
+    let state = Arc::new(Mutex::new(MockHostState::default()));
+    let (host, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(tmp.path().join("upgrade.db"), &host, &site);
+    let catalogue = CompactCatalogue {
+        ids: &["L-open-a", "L-open-b"],
+        revision: 'a',
+    };
+    {
+        let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+        assert_eq!(
+            rt.sync_tick(&catalogue, 1000.).await.unwrap()["state"],
+            "deferred"
+        );
+        assert_eq!(state.lock().unwrap().works.len(), 1);
+    }
+    cfg.v4_static_mirror = false;
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    assert_eq!(
+        rt.sync_tick(&catalogue, 1015.).await.unwrap()["state"],
+        "deferred"
+    );
+    let result = rt.sync_tick(&catalogue, 1030.).await.unwrap();
+    assert_eq!(result["imported"], 0);
+    assert_eq!(*calls.lock().unwrap(), ["L-open-a", "L-open-b"]);
+    rt.sync_tick(&catalogue, 1050.).await.unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["L-open-a", "L-open-b", "L-open-a"]);
+    assert_eq!(state.lock().unwrap().works.len(), 1);
+
+    // The local import history remains after the Host archives a mirror.
+    // It must neither re-create that item nor keep fetching its detail.
+    state.lock().unwrap().works.clear();
+    assert_eq!(
+        rt.sync_tick(&catalogue, 1400.).await.unwrap()["imported"],
+        0
+    );
+    assert_eq!(rt.sync_tick(&catalogue, 1420.).await.unwrap()["checked"], 0);
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    assert!(state.lock().unwrap().works.is_empty());
+}

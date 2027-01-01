@@ -32,7 +32,7 @@ fn pass_pages_match_single_scan_with_ties_rechecks_and_moving_timestamps() {
         (recheck || !(pass.confirmed || pass.reported || pass.report_stuck))
             .then_some((pass, recheck))
     });
-    let mut queue = store.pending_passes(&rechecks).unwrap();
+    let mut queue = store.pending_passes(&rechecks, 100.).unwrap();
     for (index, (pass, recheck)) in expected.enumerate() {
         let (actual, explicit) = queue.next_pass().unwrap().unwrap();
         assert_eq!((&actual, explicit), (pass, recheck));
@@ -133,6 +133,64 @@ fn explicit_recheck_cannot_authorize_another_desk() {
         .unwrap()
         .execute("UPDATE staged_passes SET desk='D2'", [])
         .unwrap();
-    let mut queue = store.pending_passes(&[("D2", "shared")]).unwrap();
+    let mut queue = store.pending_passes(&[("D2", "shared")], 100.).unwrap();
     assert!(matches!(queue.next_pass(), Err(StoreError::Conflict(_))));
+}
+
+#[test]
+fn poll_deadline_is_atomic_with_queue_rotation_and_preserves_the_frozen_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = CutoverStore::open(tmp.path().join("polls.db")).unwrap();
+    let pass = StagedProblemPass {
+        desk: Some("D1".into()),
+        receipt_key: "R".into(),
+        task_id: "L".into(),
+        frozen_request_body: Some(r#"{ "members": [] }"#.into()),
+        report_attempts: 3,
+        ..Default::default()
+    };
+    store.stage_pass(&pass, 1.).unwrap();
+    let db = store.connect().unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_poll BEFORE INSERT ON distribution_polls
+        BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .unwrap();
+    assert!(store.defer_pending_report("D1", "R", 1, 10.).is_err());
+    assert_eq!(store.load_staged_pass("D1", "R").unwrap().unwrap(), pass);
+    db.execute_batch("DROP TRIGGER reject_poll").unwrap();
+
+    store.defer_pending_report("D1", "R", 1, 10.).unwrap();
+    assert!(matches!(
+        store.defer_pending_report("D1", "R", 1, 20.),
+        Err(StoreError::Conflict(_))
+    ));
+    let due: f64 = db
+        .query_row(
+            "SELECT next_poll_at FROM distribution_polls WHERE polls=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!((32.5..=47.5).contains(&due));
+    assert!(store
+        .pending_passes(&[], due - 1.)
+        .unwrap()
+        .next_pass()
+        .unwrap()
+        .is_none());
+    let (ready, explicit) = store
+        .pending_passes(&[], due)
+        .unwrap()
+        .next_pass()
+        .unwrap()
+        .unwrap();
+    assert!(!explicit);
+    assert_eq!(
+        ready,
+        StagedProblemPass {
+            row_version: 2,
+            ..pass
+        }
+    );
 }

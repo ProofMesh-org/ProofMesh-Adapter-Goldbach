@@ -1,6 +1,6 @@
 use super::{AdapterRuntime, RuntimeError};
 use crate::cutover_store::StoreError;
-use crate::goldbach_report::{apply_report_result, ApplyOutcome, ReportOutcome, Roster};
+use crate::goldbach_report::{apply_report_result, ApplyOutcome, ReportOutcome};
 use crate::http_client::TransportError;
 use crate::problem_pass::uid_members_for_body;
 use crate::runtime::MAX_REPORT_ATTEMPTS;
@@ -19,6 +19,10 @@ impl AdapterRuntime {
         recheck_batches: &[(&str, &str)],
         now: f64,
     ) -> Result<Value, RuntimeError> {
+        let started = std::time::Instant::now();
+        // A long queue can outlive the signing window. Use the actual send
+        // and response times relative to the injected tick clock.
+        let current_time = || now + started.elapsed().as_secs_f64();
         let (_lock, _) = self.lock_tick()?;
         let (Some(secret), Some(signer_uid)) = (
             self.config.report_secret.as_deref(),
@@ -32,8 +36,16 @@ impl AdapterRuntime {
                 "host_push_errors": push_errors
             }));
         };
-        let roster: Roster = self.sync_roster_from_host().await?;
-        let mut passes = self.store.pending_passes(recheck_batches)?;
+        // Site throttling pauses even explicit rechecks. Leave the independent
+        // Host ledger drain at the end of the tick available during cooldown.
+        let mut reports = if self.store.distribution_retry_after()? > now {
+            None
+        } else {
+            Some((
+                self.sync_roster_from_host().await?,
+                self.store.pending_passes(recheck_batches, now)?,
+            ))
+        };
 
         let mut applied = 0usize;
         let mut reversed = 0usize;
@@ -42,9 +54,12 @@ impl AdapterRuntime {
         let mut unreportable_passes = 0usize;
         let mut missing_roster_skips = 0usize;
         let mut pending_roster_approvals = 0usize;
-        let mut rate_limited = false;
+        let mut rate_limited = reports.is_none();
 
-        while let Some((pass, explicit_recheck)) = passes.next_pass()? {
+        while let Some((roster, passes)) = reports.as_mut() {
+            let Some((pass, explicit_recheck)) = passes.next_pass()? else {
+                break;
+            };
             let Some(desk) = pass.desk.as_deref() else {
                 continue;
             };
@@ -80,7 +95,7 @@ impl AdapterRuntime {
             let body = if let Some(frozen) = pass.frozen_request_body.clone() {
                 frozen
             } else {
-                let Some(payload) = pass.distribution_payload(&roster) else {
+                let Some(payload) = pass.distribution_payload(roster) else {
                     continue;
                 };
                 if payload.members.is_empty() {
@@ -88,7 +103,7 @@ impl AdapterRuntime {
                     continue;
                 }
                 let encoded = serde_json::to_string(&payload).map_err(StoreError::Json)?;
-                let frozen_uids = uid_members_for_body(&encoded, &roster);
+                let frozen_uids = uid_members_for_body(&encoded, roster);
                 // Persist frozen body & UID mapping BEFORE the first send.
                 if let Some(next_version) = self.store.update_pass_transport(
                     desk,
@@ -106,7 +121,7 @@ impl AdapterRuntime {
                 encoded
             };
 
-            let sign_time = now.max(0.0) as u64;
+            let sign_time = current_time().max(0.0) as u64;
             match self
                 .site
                 .post_distribution(signer_uid, secret, sign_time, &body)
@@ -114,19 +129,23 @@ impl AdapterRuntime {
             {
                 Ok(outcome) => match &outcome {
                     ReportOutcome::Pending => {
-                        attempts = attempts.saturating_add(1);
-                        let stuck = attempts >= MAX_REPORT_ATTEMPTS;
-                        self.store.update_pass_transport(
-                            desk,
-                            &pass.receipt_key,
-                            row_version,
-                            false,
-                            attempts,
-                            stuck,
-                            None,
-                            None,
-                            now,
-                        )?;
+                        // An inconclusive explicit recheck cannot reopen or
+                        // reschedule a terminal or previously stopped pass.
+                        if !pass.confirmed && !pass.reported && !pass.report_stuck {
+                            if let Err(err) = self.store.defer_pending_report(
+                                desk,
+                                &pass.receipt_key,
+                                row_version,
+                                current_time(),
+                            ) {
+                                eprintln!(
+                                    "settle batch ({desk}, {}) failed to save poll delay: {err}",
+                                    pass.receipt_key
+                                );
+                                errors += 1;
+                                continue;
+                            }
+                        }
                         pending += 1;
                     }
                     ReportOutcome::Posted { .. }
@@ -137,7 +156,7 @@ impl AdapterRuntime {
                             desk,
                             &pass.receipt_key,
                             &outcome,
-                            &roster,
+                            roster,
                             now,
                         ) {
                             Ok(ApplyOutcome::Applied) => {
@@ -174,7 +193,9 @@ impl AdapterRuntime {
                         }
                     }
                 },
-                Err(TransportError::RateLimited { .. }) => {
+                Err(TransportError::RateLimited { retry_after_secs }) => {
+                    self.store
+                        .defer_distributions(current_time(), retry_after_secs)?;
                     rate_limited = true;
                     break;
                 }

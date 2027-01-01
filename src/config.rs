@@ -72,6 +72,8 @@ pub struct RuntimeConfig {
     /// Two-tier sync intervals (seconds).
     pub full_sync_interval_secs: f64,
     pub priority_sync_interval_secs: f64,
+    /// Explicit rollback to the legacy Lean catalogue -> v4 work mirror.
+    pub v4_static_mirror: bool,
     /// Maximum gaps imported per sync tick and minimum points filter.
     pub import_max: usize,
     pub import_min_points: i64,

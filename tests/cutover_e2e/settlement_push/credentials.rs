@@ -50,6 +50,9 @@ async fn settle_cli_reads_dedicated_token_and_rejects_blank_without_contacting_h
         .env("PROOFMESH_ADAPTER_DB_PATH", &db)
         .env("PROOFMESH_SETTLEMENT_TOKEN", "")
         .arg("settle");
+    // Winsock needs the Windows system directory even for the loopback mock.
+    #[cfg(windows)]
+    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
     let (mut cmd, invalid) = tokio::task::spawn_blocking(move || {
         let out = cmd.output().unwrap();
         (cmd, out)

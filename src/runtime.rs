@@ -251,7 +251,7 @@ impl AdapterRuntime {
                     check("sync", self.sync_tick(bridge, s).await)?;
                     check("ingest", self.ingest_deliveries_tick(ms).await)?;
                     check("dispatch", self.reconcile_and_dispatch_tick(bridge, ms).await)?;
-                    check("settle", self.settle_tick(&[], s).await)?;
+                    check("settle", self.settle_tick(&[], now_secs()).await)?;
                     check("congestion", self.congestion_tick(s).await)?;
                     check("breaker", self.breaker_tick_from_host(s).await)?;
                 }

@@ -1,4 +1,4 @@
-use super::super::{matches_task, record_block, updated_block};
+use super::super::{matches_task, record_block, updated_block, HOST_WORK};
 use super::{AdapterRuntime, RuntimeError};
 use crate::cutover_store::CachedGap;
 use crate::gateway_catalogue::CatalogueItem;
@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Scan {
+    // History prevents re-imports, but only a current Host item needs polling.
     pub(super) known_imported: BTreeSet<String>,
+    pub(super) host_work: BTreeSet<String>,
     pub(super) completed: Map<String, Value>,
     pub(super) cached_batch: Vec<CachedGap>,
     pub(super) imported: usize,
@@ -43,9 +45,12 @@ impl Scan {
                 .and_then(ExternalState::parse)
                 .is_some_and(|s| s.blocks_listing());
         let mut block = cached.get(task_id).and_then(CachedGap::detail_block);
+        // Existing import budgets are limits, never consent to create v4 work.
+        let known = self.known_imported.contains(task_id);
+        let import_candidate =
+            runtime.config.v4_static_mirror && !known && self.imported < runtime.config.import_max;
         let want_detail = catalogue_open
-            && self.imported < runtime.config.import_max
-            && !self.known_imported.contains(task_id)
+            && import_candidate
             && effective_points.is_none_or(|p| p >= runtime.config.import_min_points);
         let has_full_gap = raw_gap
             .as_ref()
@@ -103,9 +108,9 @@ impl Scan {
         }
         record_block(&mut effective_metadata, block, catalogue_open);
         let listed = catalogue_open && block.is_none();
+        effective_metadata[HOST_WORK] = json!(self.host_work.contains(task_id));
         let can_import = listed
-            && self.imported < runtime.config.import_max
-            && !self.known_imported.contains(task_id)
+            && import_candidate
             && effective_points.unwrap_or(0) >= runtime.config.import_min_points;
         let validated_gap = match raw_gap.as_ref() {
             Some(g) => match public_gap(g) {
@@ -141,20 +146,8 @@ impl Scan {
                 "gap": stored_gap_value,
             }),
         );
-        self.cached_batch.push(CachedGap {
-            task_id: task_id.to_owned(),
-            problem: item.problem.clone(),
-            revision: item.revision.clone(),
-            listed,
-            points: effective_points,
-            readiness: effective_readiness,
-            gap: validated_gap.clone(),
-            metadata: effective_metadata,
-            updated_at: now,
-        });
-
         if can_import {
-            if let Some(gap) = validated_gap {
+            if let Some(gap) = validated_gap.as_ref() {
                 let req = NewWorkRequest {
                     work_id: gap.task_id.clone(),
                     bench_id: runtime.config.bench_id.clone(),
@@ -182,10 +175,23 @@ impl Scan {
                     &gap.task_id,
                     now,
                 )?;
-                self.known_imported.insert(gap.task_id);
+                // An operator can disable the mirror immediately after this tick.
+                effective_metadata[HOST_WORK] = json!(true);
+                self.known_imported.insert(gap.task_id.clone());
                 self.imported += 1;
             }
         }
+        self.cached_batch.push(CachedGap {
+            task_id: task_id.to_owned(),
+            problem: item.problem.clone(),
+            revision: item.revision.clone(),
+            listed,
+            points: effective_points,
+            readiness: effective_readiness,
+            gap: validated_gap,
+            metadata: effective_metadata,
+            updated_at: now,
+        });
         Ok(ScanStep::Complete)
     }
 }

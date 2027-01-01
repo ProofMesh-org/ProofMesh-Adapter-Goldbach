@@ -1,4 +1,4 @@
-use super::{matches_task, record_block, updated_block, AdapterRuntime, RuntimeError};
+use super::{matches_task, record_block, updated_block, AdapterRuntime, RuntimeError, HOST_WORK};
 use crate::cutover_store::SyncCheckpoint;
 use crate::goldbach_gap::public_gap;
 use crate::goldbach_sync::{ExternalState, Source, Tier, Update};
@@ -36,7 +36,11 @@ impl AdapterRuntime {
             .map(|slug| {
                 let mut rows: Vec<_> = cached
                     .iter()
-                    .filter(|(_, g)| g.needs_priority_check() && g.problem == **slug)
+                    .filter(|(_, g)| {
+                        g.needs_priority_check()
+                            && g.problem == **slug
+                            && (self.config.v4_static_mirror || g.metadata[HOST_WORK] != false)
+                    })
                     .collect();
                 // BTreeMap iteration gives task-id order. Resume at the next
                 // eligible id even when the previous task has since disappeared.
@@ -87,6 +91,8 @@ impl AdapterRuntime {
                             metadata.remove(key);
                         }
                         metadata.extend(obj.clone());
+                        // A site response cannot change local Host membership.
+                        metadata.insert(HOST_WORK.into(), entry.metadata[HOST_WORK].clone());
                         next_entry.metadata = Value::Object(metadata);
                     }
                     record_block(&mut next_entry.metadata, block, true);

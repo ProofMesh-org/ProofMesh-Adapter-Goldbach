@@ -1,4 +1,74 @@
 use super::*;
+use pm_goldbach_adapter::goldbach_sync::Source;
+
+#[tokio::test]
+async fn incomplete_second_work_page_preserves_monitor_membership_and_checkpoint() {
+    let second = Arc::new(Mutex::new(json!({
+        "work": [{"work_id":"L-even-prime"}], "next_after":null
+    })));
+    let page = second.clone();
+    let host = Router::new()
+        .route(
+            "/api/v4/projects/{project}",
+            get(|| async { Json(json!({"project_id":"goldbach","benches":[]})) }),
+        )
+        .route(
+            "/api/v4/projects/{project}/work",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let page = page.clone();
+                async move {
+                    Json(match q.get("after").map(String::as_str) {
+                        None => json!({"items":[{"work_id":"L-a"}],"next_after":"L-a"}),
+                        Some("L-a") => page.lock().unwrap().clone(),
+                        other => panic!("unexpected cursor {other:?}"),
+                    })
+                }
+            }),
+        );
+    let (host_url, _h) = spawn_router(host).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(tmp.path().join("sync.db"), &host_url, "http://127.0.0.1:1");
+    cfg.v4_static_mirror = false;
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Unavailable,
+    );
+    rt.sync_tick(&bridge, 1000.).await.unwrap();
+    let cached = rt.store.load_catalogue_cache().unwrap();
+    let checkpoint = rt.store.load_sync_checkpoint(Source::Host).unwrap();
+    assert_eq!(cached["L-even-prime"].metadata["_sync_host_work"], true);
+
+    for bad in [
+        json!({}),
+        json!({"items":null}),
+        json!({"items":[{}]}),
+        json!({"items":[{"work_id":"L-b"}]}),
+        json!({"items":[]}),
+        json!({"items":[{"work_id":"L-b"}],"next_after":"L-a"}),
+        json!({"items":[],"next_after":"L-a"}),
+        json!({"items":[],"next_after":123}),
+    ] {
+        *second.lock().unwrap() = bad.clone();
+        assert!(
+            matches!(
+                rt.sync_tick(&bridge, 1300.).await,
+                Err(RuntimeError::Catalogue(_))
+            ),
+            "accepted invalid second page {bad}"
+        );
+        assert_eq!(rt.store.load_catalogue_cache().unwrap(), cached);
+        assert_eq!(
+            rt.store.load_sync_checkpoint(Source::Host).unwrap(),
+            checkpoint
+        );
+    }
+    // An explicit empty terminal page really does withdraw the old membership.
+    *second.lock().unwrap() = json!({"items":[],"next_after":null});
+    rt.sync_tick(&bridge, 1300.).await.unwrap();
+    let refreshed = rt.store.load_catalogue_cache().unwrap();
+    assert_eq!(refreshed["L-even-prime"].metadata["_sync_host_work"], false);
+}
 
 #[tokio::test]
 async fn pagination_truncation_fails_loud_across_ingest_sync_congestion_and_breaker() {

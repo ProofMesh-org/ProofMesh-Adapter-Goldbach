@@ -191,6 +191,54 @@ impl CutoverStore {
         Ok(true)
     }
 
+    /// Persist the pool's own backoff and rotate the queue atomically,
+    /// leaving the frozen document and error budget intact.
+    pub(crate) fn defer_pending_report(
+        &self,
+        desk: &str,
+        receipt: &str,
+        version: i64,
+        now: f64,
+    ) -> Result<(), StoreError> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next_version = version
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Conflict("staged pass version overflow".into()))?;
+        if tx.execute(
+            "UPDATE staged_passes SET updated_at=?4, version=?5
+             WHERE desk=?1 AND receipt_key=?2 AND version=?3",
+            params![desk, receipt, version, now, next_version],
+        )? != 1
+        {
+            return Err(StoreError::Conflict("pending report changed".into()));
+        }
+        let previous: Option<u32> = tx
+            .query_row(
+                "SELECT polls FROM distribution_polls WHERE desk=?1 AND receipt_key=?2",
+                [desk, receipt],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let polls = previous.unwrap_or(0).saturating_add(1);
+        let policy = crate::goldbach_retry::Backoff {
+            base_seconds: 30.,
+            max_seconds: 900.,
+            ..Default::default()
+        };
+        let sample = f64::from(uuid::Uuid::new_v4().as_fields().0) / f64::from(u32::MAX);
+        let delay = policy
+            .delay(u64::from(polls), sample)
+            .ok_or_else(|| StoreError::Query("invalid pending report backoff".into()))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO distribution_polls(desk,receipt_key,polls,next_poll_at)
+             VALUES(?1,?2,?3,?4)",
+            params![desk, receipt, polls, now + delay],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Update transport counters without replacing a frozen request or settlement.
     #[allow(clippy::too_many_arguments)]
     pub fn update_pass_transport(

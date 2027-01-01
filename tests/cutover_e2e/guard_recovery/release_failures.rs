@@ -40,9 +40,17 @@ async fn guard_release_failure_recovers_without_resubmitting() {
         .unwrap()
         .dispatch_guard_id
         .is_some());
+    let config = rt.config.clone();
+    drop(rt);
+    let status = AdapterRuntime::status_readonly(&config).unwrap();
+    assert_eq!(status["host_delivery_mode"], "v4_delivery");
+    assert_eq!(status["pending_queries"], 0);
+    assert_eq!(status["pending_dispatch_guards"], 1);
+    let mut rt = AdapterRuntime::open(config).unwrap();
     state.lock().unwrap().fail_guard_release = false;
     rt.reconcile_and_dispatch_tick(&bridge, 3).await.unwrap();
     assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rt.status_summary().unwrap()["pending_dispatch_guards"], 0);
     let sub = rt.adapter.submissions.values().next().unwrap();
     assert_eq!(sub.status, SubmissionStatus::Reconciled);
     assert!(

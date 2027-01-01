@@ -170,3 +170,49 @@ async fn dispatch_guard_sends_evidence_level_and_releases_on_query_rejected() {
     assert!(sub.dispatch_guard_id.is_none());
     assert!(state.lock().unwrap().active_guards.is_empty());
 }
+
+#[tokio::test]
+async fn missing_v4_generation_defers_until_guarded_send_after_restart() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        deliveries: vec![accepted_delivery(
+            "goldbach",
+            "L-cutover",
+            "del-v4",
+            1,
+            EVEN_CONTENT,
+        )],
+        ..Default::default()
+    }));
+    let (url, _stop) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().join("generation.db"), &url, "http://127.0.0.1:1");
+    config.v4_static_mirror = false;
+    let mut rt = AdapterRuntime::open(config.clone()).unwrap();
+    assert_eq!(rt.ingest_deliveries_tick(1).await.unwrap()["rechecked"], 1);
+    let bridge = MockGatewayBridge::new(
+        SubmitOutcome::OutcomeUnknown,
+        QueryStatusOutcome::Unavailable,
+    );
+    let work = current_work(&state.lock().unwrap(), "goldbach", "L-cutover");
+    for field in ["lease_epoch", "manifest_version"] {
+        let mut incomplete = work.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        state
+            .lock()
+            .unwrap()
+            .work_overrides
+            .insert("L-cutover".into(), incomplete);
+        let result = rt.reconcile_and_dispatch_tick(&bridge, 2).await.unwrap();
+        assert_eq!(result["deferred"], 1);
+        assert_eq!(rt.adapter.submissions.values().next().unwrap().attempts, 0);
+        assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(state.lock().unwrap().guard_acquire_attempts, 0);
+    }
+    drop(rt);
+    state.lock().unwrap().work_overrides.clear();
+    let mut rt = AdapterRuntime::open(config).unwrap();
+    rt.reconcile_and_dispatch_tick(&bridge, 3).await.unwrap();
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.lock().unwrap().guard_acquires, 1);
+    assert_eq!(rt.status_summary().unwrap()["pending_dispatch_guards"], 1);
+}

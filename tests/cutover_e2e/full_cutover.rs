@@ -8,7 +8,19 @@ async fn full_cutover_sync_dispatch_posted_reversed_corrected_and_host_push() {
         awards: vec![(101, 3), (102, 2)],
         ..Default::default()
     }));
-    let (host_url, _host_stop) = spawn_router(mock_host_router(host_state.clone())).await;
+    // Count even a best-effort legacy request whose 404 the client might ignore.
+    let unexpected = Arc::new(AtomicUsize::new(0));
+    let host = mock_host_router(host_state.clone()).fallback({
+        let calls = unexpected.clone();
+        move || async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "route_retired"})),
+            )
+        }
+    });
+    let (host_url, _host_stop) = spawn_router(host).await;
     let (site_url, _site_stop) = spawn_router(mock_goldbach_router(gb_state.clone())).await;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -78,6 +90,18 @@ async fn full_cutover_sync_dispatch_posted_reversed_corrected_and_host_push() {
     assert_eq!(ingest_replay["ingested"], 0);
     assert_eq!(ingest_replay["rechecked"], 0);
 
+    // A missing v4 detail must never trigger a fallback to the retired Host API.
+    let deliveries = std::mem::take(&mut host_state.lock().unwrap().deliveries);
+    let missing = rt
+        .reconcile_and_dispatch_tick(&bridge, 2_750)
+        .await
+        .unwrap();
+    assert_eq!(missing["deferred"], 1);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(host_state.lock().unwrap().guard_acquire_attempts, 0);
+    assert_eq!(unexpected.load(Ordering::SeqCst), 0);
+    host_state.lock().unwrap().deliveries = deliveries;
+
     // 3. A failed live read falls back to the seeded roster for capture.
     host_state.lock().unwrap().fail_roster = true;
     let dispatch = rt
@@ -94,6 +118,18 @@ async fn full_cutover_sync_dispatch_posted_reversed_corrected_and_host_push() {
         assert!(host.active_guards.is_empty());
     }
     assert!(rt.store.load_staged_pass("D1", "R-1").unwrap().is_some());
+
+    // Restart between receipt and settlement. The persisted receipt must
+    // survive without another submit or an old Host lookup.
+    let config = rt.config.clone();
+    drop(rt);
+    let mut rt = AdapterRuntime::open(config).unwrap();
+    let replay = rt
+        .reconcile_and_dispatch_tick(&bridge, 4_000)
+        .await
+        .unwrap();
+    assert_eq!(replay["sent"], 0);
+    assert_eq!(bridge.submit_calls.load(Ordering::SeqCst), 1);
 
     // 4. First settlement (`posted`): exact `{desk}:{submission_id}:settle:{member}` keys!
     let settle1 = rt.settle_tick(&[], 1100.0).await.unwrap();
@@ -212,4 +248,5 @@ async fn full_cutover_sync_dispatch_posted_reversed_corrected_and_host_push() {
     assert!(!gb_state.lock().unwrap().saw_invalid_hmac);
     assert!(!host_state.lock().unwrap().saw_bad_auth);
     assert_eq!(host_state.lock().unwrap().settlement_events.len(), 10);
+    assert_eq!(unexpected.load(Ordering::SeqCst), 0);
 }

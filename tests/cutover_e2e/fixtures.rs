@@ -108,6 +108,7 @@ fn test_config(db_path: std::path::PathBuf, host_url: &str, site_url: &str) -> R
         writer_epoch: 1,
         full_sync_interval_secs: 300.,
         priority_sync_interval_secs: 15.,
+        v4_static_mirror: true,
         import_max: 25,
         import_min_points: 1,
         daemon_interval_secs: 15,

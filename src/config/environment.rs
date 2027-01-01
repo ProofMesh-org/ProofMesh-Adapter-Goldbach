@@ -121,6 +121,7 @@ impl RuntimeConfig {
                 "PROOFMESH_RUST_GOLDBACH_PRIORITY_INTERVAL_SECS",
                 15,
             ) as f64,
+            v4_static_mirror: parse_bool_env("PROOFMESH_GOLDBACH_V4_STATIC_MIRROR", false),
             import_max: parse_u64_env("PROOFMESH_RUST_GOLDBACH_IMPORT_MAX", 25) as usize,
             import_min_points: parse_i64_env("PROOFMESH_RUST_GOLDBACH_IMPORT_MIN_POINTS", 0),
             daemon_interval_secs: parse_u64_env("PROOFMESH_ADAPTER_DAEMON_INTERVAL_SECS", 15)

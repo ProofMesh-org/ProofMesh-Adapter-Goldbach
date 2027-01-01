@@ -4,7 +4,6 @@ mod recovery;
 mod sender;
 mod submit;
 
-use super::delivery::TargetUse;
 use super::{work_track_id, AdapterRuntime, RuntimeError};
 use crate::adapter::{Adapter, AdapterError, SubmissionStatus};
 use crate::http_client::{GatewayBridge, QueryStatusOutcome};
@@ -74,7 +73,7 @@ impl AdapterRuntime {
 
         // A synchronous receipt may have been safely committed without all
         // settlement metadata. Re-query that exact receipt only; never submit it again.
-        let mut passes = self.store.pending_passes(&[])?;
+        let mut passes = self.store.pending_passes(&[], ts as f64 / 1000.)?;
         while let Some((pass, _)) = passes.next_pass()? {
             if pass.confirmed
                 || pass.reported
@@ -98,15 +97,11 @@ impl AdapterRuntime {
             }) else {
                 continue;
             };
-            let Some(target) = self
-                .build_dispatch_target(&sub.key, TargetUse::Reconcile)
-                .await?
-            else {
+            let Some(target) = self.reconciliation_target(&sub.key).await? else {
                 continue;
             };
-            if target.target.desk_or(&self.config.desk) != expected_desk
-                || (target.target.binding.is_some()
-                    && bridge.check_checkout(&target.target).is_err())
+            if target.desk_or(&self.config.desk) != expected_desk
+                || (target.binding.is_some() && bridge.check_checkout(&target).is_err())
             {
                 continue;
             }
@@ -116,7 +111,7 @@ impl AdapterRuntime {
                 run_id,
                 version,
                 total_points,
-            } = bridge.query_status(&target.target).await
+            } = bridge.query_status(&target).await
             {
                 if receipt_id == pass.receipt_key
                     && source_sha256 == sub.source_sha256

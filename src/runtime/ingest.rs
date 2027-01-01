@@ -1,4 +1,4 @@
-use super::delivery::{allows_root, TargetUse};
+use super::delivery::allows_root;
 use super::{work_track_id, AdapterRuntime, RuntimeError};
 use crate::adapter::{
     AdapterError, Disposition, Effect, EventEnvelope, GatewayEvent, GatewayFact, ProjectGrant,
@@ -249,7 +249,7 @@ impl AdapterRuntime {
             .collect();
 
         for key in awaiting {
-            let Some(candidate) = self.build_dispatch_target(&key, TargetUse::Submit).await? else {
+            let Some(candidate) = self.submit_candidate(&key).await? else {
                 continue;
             };
             let target = candidate.target;

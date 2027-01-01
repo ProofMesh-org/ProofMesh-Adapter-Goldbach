@@ -176,3 +176,192 @@ async fn mock_distribution_endpoint_rejects_contract_violations() {
     assert_eq!(gb.distribution_validation_errors.len(), cases.len());
     assert_eq!(gb.last_distribution_body, Some(base));
 }
+
+fn pool_roster() -> Roster {
+    BTreeMap::from([("alice".into(), (101, "alice-gh".into()))])
+}
+
+fn pool_pass(desk: &str) -> StagedProblemPass {
+    StagedProblemPass {
+        desk: Some(desk.into()),
+        receipt_key: "R-pool".into(),
+        task_id: "L-pool".into(),
+        gap: Some("L-pool".into()),
+        ratio_vector: BTreeMap::from([("alice".into(), 1.0)]),
+        run_id: Some(1),
+        version: Some(1),
+        total_points: Some(5.0),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn pending_pool_survives_the_error_limit_and_restart_then_posts_once() {
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    let site = Arc::new(Mutex::new(MockGoldbachState {
+        force_500: true,
+        ..Default::default()
+    }));
+    let (host_url, _h) = spawn_router(mock_host_router(host.clone())).await;
+    let (site_url, _s) = spawn_router(mock_goldbach_router(site.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path().join("pending.db"), &host_url, &site_url);
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    rt.store.save_roster(&pool_roster()).unwrap();
+    let pass = pool_pass("D1");
+    rt.store.stage_pass(&pass, 1.0).unwrap();
+
+    // A real error still counts. Pending must neither spend nor reset that budget.
+    assert_eq!(rt.settle_tick(&[], 2.0).await.unwrap()["errors"], 1);
+    site.lock().unwrap().force_500 = false;
+    let mut now = 3.0;
+    for i in 0..=MAX_REPORT_ATTEMPTS {
+        let tick = rt.settle_tick(&[], now).await.unwrap();
+        assert_eq!(tick["pending"], 1, "pending poll {i}");
+        assert_eq!(tick["errors"], 0);
+        now += 905.; // Beyond the maximum poll delay.
+    }
+    let saved = rt.store.load_staged_pass("D1", "R-pool").unwrap().unwrap();
+    assert_eq!(saved.report_attempts, 1);
+    assert!(!saved.report_stuck && !saved.reported && !saved.confirmed);
+    assert!(rt.store.list_ledger_events().unwrap().is_empty());
+    drop(rt);
+
+    {
+        let mut gb = site.lock().unwrap();
+        gb.verdict_status = "posted".into();
+        gb.awards = vec![(101, 5)];
+    }
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    assert_eq!(rt.settle_tick(&[], now).await.unwrap()["applied"], 1);
+    assert_eq!(rt.settle_tick(&[], now + 1.).await.unwrap()["applied"], 0);
+    assert_eq!(rt.store.list_ledger_events().unwrap().len(), 1);
+    assert_eq!(host.lock().unwrap().settlement_events.len(), 1);
+    {
+        let mut gb = site.lock().unwrap();
+        let frozen: Value =
+            serde_json::from_str(saved.frozen_request_body.as_ref().unwrap()).unwrap();
+        assert_eq!(gb.distribution_calls, MAX_REPORT_ATTEMPTS as usize + 2);
+        assert!(gb.distribution_bodies.iter().all(|body| *body == frozen));
+        gb.verdict_status = "pending".into();
+    }
+
+    // An inconclusive explicit recheck cannot reopen an already posted pass.
+    let recheck = rt.settle_tick(&[("D1", "R-pool")], now + 2.).await.unwrap();
+    assert_eq!(recheck["pending"], 1);
+    let posted = rt.store.load_staged_pass("D1", "R-pool").unwrap().unwrap();
+    assert!(posted.confirmed && posted.reported && !posted.report_stuck);
+    assert_eq!(posted.report_attempts, 1);
+    assert_eq!(rt.store.list_ledger_events().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pending_cooldown_survives_restart_and_does_not_block_new_work_or_override_429() {
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    let site = Arc::new(Mutex::new(MockGoldbachState::default()));
+    let (host_url, _h) = spawn_router(mock_host_router(host.clone())).await;
+    let (site_url, _s) = spawn_router(mock_goldbach_router(site.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path().join("mixed.db"), &host_url, &site_url);
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    rt.store.save_roster(&pool_roster()).unwrap();
+    rt.store.stage_pass(&pool_pass("D1"), 1.).unwrap();
+    assert_eq!(rt.settle_tick(&[], 10.).await.unwrap()["pending"], 1);
+    drop(rt);
+
+    // Same receipt, different desk. The new batch can progress immediately.
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    rt.store.stage_pass(&pool_pass("D2"), 11.).unwrap();
+    assert_eq!(rt.settle_tick(&[], 25.).await.unwrap()["pending"], 1);
+    {
+        let gb = site.lock().unwrap();
+        assert_eq!(gb.distribution_calls, 2);
+        assert_eq!(gb.distribution_bodies[1]["desk"], "D2");
+    }
+    let key = ("D1", "R-pool");
+    let check = rt.settle_tick(&[key, key], 26.).await.unwrap();
+    assert_eq!(check["pending"], 1);
+    assert_eq!(site.lock().unwrap().distribution_bodies[2]["desk"], "D1");
+    // D1 has now waited twice (minimum second delay 45s). D2's first
+    // delay is at most 37.5s, so only D2 can poll at t=66.
+    assert_eq!(rt.settle_tick(&[], 66.).await.unwrap()["pending"], 1);
+    assert_eq!(site.lock().unwrap().distribution_bodies[3]["desk"], "D2");
+
+    // Both batches are due, but a global Retry-After of 30 seconds must
+    // stop this tick and block even explicit checks after a restart.
+    site.lock().unwrap().force_429 = true;
+    assert_eq!(
+        rt.settle_tick(&[], 200.).await.unwrap()["rate_limited"],
+        true
+    );
+    assert_eq!(site.lock().unwrap().distribution_attempts, 5);
+    drop(rt);
+    seed_pending_events(&cfg.db_path);
+    {
+        let mut gb = site.lock().unwrap();
+        gb.force_429 = false;
+        gb.verdict_status = "no_credit".into();
+    }
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    let before = host.lock().unwrap().requests;
+    let blocked = rt.settle_tick(&[key], 215.).await.unwrap();
+    assert_eq!(blocked["rate_limited"], true);
+    assert_eq!(blocked["host_events_pushed"], 2);
+    // Only the two Host pushes, no roster refresh or distribution attempt.
+    assert_eq!(host.lock().unwrap().requests, before + 2);
+    assert_eq!(site.lock().unwrap().distribution_attempts, 5);
+    let resumed = rt.settle_tick(&[], 235.).await.unwrap();
+    assert_eq!(resumed["rate_limited"], false);
+    assert_eq!(resumed["applied"], 2);
+    for desk in ["D1", "D2"] {
+        let pass = rt.store.load_staged_pass(desk, "R-pool").unwrap().unwrap();
+        assert!(pass.confirmed && pass.reported && !pass.report_stuck);
+        assert_eq!(pass.report_attempts, 0);
+    }
+    let gb = site.lock().unwrap();
+    assert_eq!(gb.distribution_calls, 6);
+    assert_eq!(gb.distribution_bodies[4], gb.distribution_bodies[0]);
+    assert_eq!(gb.distribution_bodies[5], gb.distribution_bodies[1]);
+}
+
+#[tokio::test]
+async fn pending_poll_write_failure_is_local_and_does_not_block_host_drain() {
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    let site = Arc::new(Mutex::new(MockGoldbachState::default()));
+    let (host_url, _h) = spawn_router(mock_host_router(host)).await;
+    let (site_url, _s) = spawn_router(mock_goldbach_router(site.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("poll-failure.db");
+    let mut rt = AdapterRuntime::open(test_config(db.clone(), &host_url, &site_url)).unwrap();
+    let store = seed_pending_events(&db);
+    store.save_roster(&pool_roster()).unwrap();
+    let mut first = pool_pass("D1");
+    first.report_attempts = 3;
+    store.stage_pass(&first, 1.).unwrap();
+    store.stage_pass(&pool_pass("D2"), 2.).unwrap();
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_poll BEFORE INSERT ON distribution_polls
+        WHEN NEW.desk='D1' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .unwrap();
+
+    let tick = rt.settle_tick(&[], 30.).await.unwrap();
+    assert_eq!(tick["errors"], 1);
+    assert_eq!(tick["pending"], 1);
+    assert_eq!(tick["host_events_pushed"], 2);
+    let saved = store.load_staged_pass("D1", "R-pool").unwrap().unwrap();
+    assert_eq!(saved.report_attempts, 3);
+    assert!(!saved.report_stuck);
+    let frozen: Value = serde_json::from_str(saved.frozen_request_body.as_ref().unwrap()).unwrap();
+
+    // D2 is cooling. Only D1 should replay its original frozen request.
+    conn.execute_batch("DROP TRIGGER reject_poll").unwrap();
+    site.lock().unwrap().verdict_status = "no_credit".into();
+    assert_eq!(rt.settle_tick(&[], 31.).await.unwrap()["applied"], 1);
+    let gb = site.lock().unwrap();
+    assert_eq!(gb.distribution_calls, 3);
+    assert_eq!(gb.distribution_bodies[0], frozen);
+    assert_eq!(gb.distribution_bodies[1]["desk"], "D2");
+    assert_eq!(gb.distribution_bodies[2], frozen);
+}

@@ -20,9 +20,12 @@ impl AdapterRuntime {
             };
             return Ok(json!({
                 "db_initialized": false,
+                "host_delivery_mode": "v4_delivery",
+                "pending_dispatch_guards": 0,
                 "project_id": config.project_id,
                 "desk": config.desk,
                 "problems": config.problems(),
+                "v4_static_mirror": config.v4_static_mirror,
                 "writer": writer,
                 "contiguous_position": 0,
                 "submissions": 0,
@@ -57,11 +60,21 @@ impl AdapterRuntime {
         let congestion = store.load_congestion_snapshot()?;
         let breaker = store.load_breaker_snapshot()?;
         let archived = adapter.archived_submission_count()?;
+        // A receipt may be durable while Host release still needs retry.
+        // Count checkpoint IDs independently of pending gateway queries.
+        let pending_guards = adapter
+            .submissions
+            .values()
+            .filter(|sub| sub.dispatch_guard_id.is_some())
+            .count();
         Ok(json!({
             "db_initialized": true,
+            "host_delivery_mode": "v4_delivery",
+            "pending_dispatch_guards": pending_guards,
             "project_id": config.project_id,
             "desk": config.desk,
             "problems": config.problems(),
+            "v4_static_mirror": config.v4_static_mirror,
             "writer": writer,
             "contiguous_position": adapter.contiguous_position,
             "submissions": adapter.submissions.len(),

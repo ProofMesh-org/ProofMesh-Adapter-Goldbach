@@ -53,6 +53,7 @@ struct ExpectedDistribution {
 struct MockGoldbachState {
     verdict_status: String,
     awards: Vec<(u64, u64)>,
+    distribution_attempts: usize,
     distribution_calls: usize,
     force_429: bool,
     force_500: bool,

@@ -1,4 +1,4 @@
-use super::{AdapterRuntime, DispatchProgress, Receipt, RuntimeError, TargetUse};
+use super::{AdapterRuntime, DispatchProgress, Receipt, RuntimeError};
 use crate::adapter::{DispatchGuardPhase, Effect, GatewayFact, SubmissionStatus};
 use crate::http_client::{GatewayBridge, QueryStatusOutcome};
 use std::collections::BTreeSet;
@@ -156,14 +156,10 @@ impl AdapterRuntime {
                 progress.uncertain += 1;
                 continue;
             }
-            let Some(candidate) = self
-                .build_dispatch_target(&key, TargetUse::Reconcile)
-                .await?
-            else {
+            let Some(target) = self.reconciliation_target(&key).await? else {
                 progress.deferred += 1;
                 continue;
             };
-            let target = candidate.target;
             if target.binding.is_some() && bridge.check_checkout(&target).is_err() {
                 progress.deferred += 1;
                 continue;

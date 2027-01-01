@@ -201,6 +201,15 @@ impl CutoverStore {
                 version INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (desk, receipt_key)
             );
+            CREATE TABLE IF NOT EXISTS distribution_polls (
+                desk TEXT NOT NULL,
+                receipt_key TEXT NOT NULL,
+                polls INTEGER NOT NULL,
+                next_poll_at REAL NOT NULL,
+                PRIMARY KEY(desk, receipt_key),
+                FOREIGN KEY(desk, receipt_key) REFERENCES staged_passes(desk, receipt_key)
+                    ON DELETE CASCADE
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS score_ledger_events (
                 event_id TEXT PRIMARY KEY,
                 source TEXT NOT NULL CHECK(source IN ('problem_pass', 'reversal')),

@@ -105,6 +105,8 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 
 ### 在线运行时的边界：网络、凭据、写入、重试
 
+**自 ProofMesh #1494 起，默认停止将 Lean 目录镜像到研究台。** 形式化证明在 `/workbench` 协作，`/projects` 面向实验项目。适配器继续核对已有工单的在列状态并处理交付、回执与结算，不会自动向证明工作台建题。运行 `status` 可核对 `v4_static_mirror`。只有显式设置 `PROOFMESH_GOLDBACH_V4_STATIC_MIRROR=1` 才恢复旧导入行为。切换步骤及在途注意事项见[操作单](docs/CUTOVER_AND_ROLLBACK.md)。
+
 **出站目标与凭据**
 
 - ProofMesh Host（`PROOFMESH_BASE_URL`，`Authorization: Bearer $PROOFMESH_TOKEN`）：`/api/v4/projects` 系列读接口、`POST .../work`、`POST .../work/{work}/dispatch-guard` 与 `.../dispatch-guard/release`。可选的 `PROOFMESH_SETTLEMENT_SINK_URL` 必须与 `PROOFMESH_BASE_URL` 同源，否则配置校验直接拒绝。`PROOFMESH_GOLDBACH_TASK_GATEWAY` 已退役，设置任何非空值都会拒绝启动，并提示迁移到 v4 delivery。
@@ -115,14 +117,16 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 **出站 HTTP 的重试与上限**
 
 - 连接超时 10 秒、单请求 30 秒；响应边读边计数，Host 常规 JSON 上限 1 MiB；`distributions` 请求与响应各 64 KiB。
-- 关闭 reqwest 的自动重试：POST 不会被传输层盲目重发。429 的处理按路径区分：`sync` 读目录/题目时保存 `retry_after`（`Retry-After`，1–3600 秒截断）并返回 `deferred`，到期后再试；`settle` 上报时只置 `rate_limited` 并结束本轮上报、不增加尝试次数，待上报记录会在下一个 daemon 周期（默认 15 秒）再试，不等 `Retry-After`。`settle` 上报遇其它非 2xx（如 5xx）或本地应用失败时不结束本轮也不中断其余批次，而是按批次累加尝试次数并计入 `errors`（`settle_tick` 仍继续处理其它批次与未推送结算事件）；同一批次累计 10 次（`MAX_REPORT_ATTEMPTS`）后置 `report_stuck`，之后不再自动上报。`sync` 等其它路径的非 2xx 才作为本轮错误返回，`daemon` 记日志后在下一轮 tick 继续，不在原地重试。
+- reqwest 已关闭自动重试。`sync` 读取目录或题目遇到 429 后保存 `retry_after`，返回 `deferred`，到期后再试。其他非 2xx 作为本轮错误返回，`daemon` 记日志并在下一轮处理。
+- `settle` 收到 `200 pending` 时，按研究台和回执单独安排下次核对。沿用冻结请求体，失败次数保持不变。退避从 30 秒开始，每次翻倍，加入 ±25% 抖动后最长 15 分钟。收到 429 时结束本轮上报，`rate_limited` 为真。所有批次等待 `Retry-After` 到期，包括 `--recheck`。两个命令均把 `Retry-After` 限制在 1–3600 秒。
+- `settle` 的其他通信错误和本地应用失败按批次累计，计入 `errors`。累计 10 次（`MAX_REPORT_ATTEMPTS`）后置 `report_stuck`，停止该批次的自动上报。其余批次继续处理。主站的等待或限流不阻止向 Host 推送已入账事件。
 - 结果不明（超时、连接中断、CLI 非零退出或输出解析失败）时先对账/查询，再决定是否重试；不确定状态下的 dispatch guard 保留，不靠超时释放。详见 [docs/CUTOVER_AND_ROLLBACK.md](docs/CUTOVER_AND_ROLLBACK.md) 第 5 节。
 
 **写入点（远端 + 本机，就这些）**
 
 | 写入 | 去向 | 触发的命令 |
 | --- | --- | --- |
-| `POST /api/v4/projects/{project}/work` | ProofMesh Host | `sync` / `once` / `daemon`（导入新工单） |
+| `POST /api/v4/projects/{project}/work` | ProofMesh Host | `sync` / `once` / `daemon`（仅显式启用旧镜像时导入新工单） |
 | `POST .../work/{work}/dispatch-guard` 与 `.../dispatch-guard/release` | ProofMesh Host | `reconcile` / `dispatch` / `once` / `daemon` |
 | `POST $PROOFMESH_SETTLEMENT_SINK_URL` | ProofMesh Host（必须同源，可选） | `settle` / `once` / `daemon` |
 | `POST /api/internal/proofmesh/distributions` | Goldbach 主站 | `settle` / `once` / `daemon` |
